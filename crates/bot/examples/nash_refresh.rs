@@ -1861,10 +1861,10 @@ mod tests {
         let own_json = serde_json::to_string(&legal_a).unwrap();
 
         assert_eq!(cache_epoch_tag(Ruleset::PsStadium2), POLICY_EPOCH);
-        assert_eq!(cache_epoch_tag(Ruleset::castle_free()), "castle-policy-v4:castle-free");
+        assert_eq!(cache_epoch_tag(Ruleset::castle_free()), "castle-policy-v5:castle-free");
         assert_eq!(
             cache_epoch_tag(Ruleset::castle_tournament()),
-            "castle-policy-v4:castle-tournament"
+            "castle-policy-v5:castle-tournament"
         );
 
         let make_key = |rs: Ruleset| {

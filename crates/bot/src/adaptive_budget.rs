@@ -51,20 +51,22 @@ impl AdaptiveBattleBudget {
 fn sole_candidate(search: &BlindSearch) -> Option<SearchChoice> {
     let eligible = search.eligible_flags();
     let visits = search.visits();
-    let q = if search.uses_smooth_search_q() {
-        search.root_search_q()
-    } else {
-        search.means()
-    };
+    let eq = search.bayesian_equilibrium();
+    let q = eq
+        .as_ref()
+        .map(|e| e.action_values.clone())
+        .unwrap_or_else(|| search.means());
     let leader = unique_leader(&eligible, visits, &q)?;
-    if search.uses_smooth_search_q() {
-        if let Some(eq) = search.bayesian_equilibrium() {
-            if leader < eq.pure_guarantees.len()
-                && eq.override_value > eq.pure_guarantees[leader] + crate::root_policy::MIN_MIX_MARGIN
-                && eq.policy[leader] < 0.99
-            {
-                return None;
-            }
+    if let Some(eq) = eq {
+        let normal_regime = search.endgame_analysis().is_none_or(|info| {
+            matches!(info.regime, crate::endgame_root::EndgameRegime::Normal)
+        });
+        if normal_regime
+            && leader < eq.pure_guarantees.len()
+            && eq.override_value > eq.pure_guarantees[leader] + crate::root_policy::MIN_MIX_MARGIN
+            && eq.policy[leader] < 0.99
+        {
+            return None;
         }
     }
     let choice = search.actions()[leader];
