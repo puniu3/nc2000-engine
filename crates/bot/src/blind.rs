@@ -4130,6 +4130,9 @@ fn resample_compact_hidden_timers(
 }
 
 #[cfg(test)]
+mod policy_readout_tests;
+
+#[cfg(test)]
 mod mixed_selection_tests {
     use super::*;
 
