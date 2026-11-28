@@ -362,12 +362,15 @@ pub(crate) fn min_equilibrium_visits(max_visits: u32) -> u32 {
     (max_visits / 8).max(4).min(max_visits)
 }
 
-/// One-way latch for LP row admission: matches `max_visits / 8` identically
-/// through `27,000` leader visits (`max_visits <= 27_000`, so all `<= 27k`
-/// searches are 0-ULP unchanged and under-searched moves keep their optimistic
-/// exploration shield), then caps at `EQ_VISIT_CAP = 3375` so refuted secondary
-/// moves stay admitted to the `KAPPA_CELL = 64` LP instead of oscillating at `1/8`,
-/// while genuine 2x2 mixed-Nash support actions remain eligible at readout.
+/// One-way latch for LP row admission: matches `max_visits / 8` through
+/// `27,000` leader visits (`max_visits <= 27_000`) so under-searched moves keep
+/// their optimistic exploration shield during early search, then caps at
+/// `EQ_VISIT_CAP = 3375` so refuted secondary moves stay admitted to the
+/// `KAPPA_CELL = 64` LP instead of oscillating at `1/8`, while genuine 2x2
+/// mixed-Nash support actions remain eligible at readout. (Note: `active_cols`
+/// separately admits reply columns with `>= 16` observations per admitted row,
+/// so `<= 27k` solves can still differ from legacy `policy-v4` when a rare
+/// reply is well-observed across all rows.)
 pub(crate) fn lp_admission_visits(max_visits: u32) -> u32 {
     min_equilibrium_visits(max_visits)
         .min(EQ_VISIT_CAP)
