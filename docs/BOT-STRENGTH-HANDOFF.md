@@ -245,6 +245,20 @@ Reproduce the position screen with `cargo run --release -p nc2000-bot --example 
      - **Measured Latency (`policy-v4` `720k` vs `policy-v3` `240k`)**: clean 1-thread native median **`2,320.7 ms` vs `841.3 ms` (`2.76x`)**; real Node WASM `720k` live Team Preview median **`5,831.6 ms`** (`disc 5,531.5 ms`, `mw 5,831.6 ms`, max `5,966.4 ms`) vs `policy-v3` `2,066.8 ms` (`2.82x`); in-battle latency `0-ULP` unchanged.
    - **Historical `policy-v3` vs `policy-v2` reference (preserved)**: `policy-v3` (`240k, 32i/64t1`) had already beaten unmodified `policy-v2` at `9k` (`58.33%` Pilot H2H, `51.56%` MW, `MAX15` `+49.5 -> +20.3 pp`) and `243k` (`56.77%` Pilot H2H, `MAX15` `+38.0 -> +23.0 pp`).
    - **Remaining future note**: `kind=11` Turn-1 lead-swap NN training remains gated on measuring true signal RMS with replicated CRN blocks (`m >> 8`) before any future training, because existing `m=8` shards sit at the binomial noise floor (`0.1974` vs `0.1984`). Metapool PSRO rebuild, borderline invasions, and okimono audits proceed under frozen `POLICY_EPOCH = "policy-v4"`.
+5. **`policy-v4` Theoretical Ceiling Audit (2026-11-28 — `crates/bot/examples/ceiling_audit.rs` on `barn`, `1,712` CRN games + `437` exact `BoundSolver` endgames)**:
+   - **Probe 1 — In-battle Search-Budget Scaling (`vs v4:adaptive`, 243k cap, shared `27k` preview on `team-pool-v4`)**: Completely flat across a **`27×` budget range** (`27k -> 729k` fixed):
+     - `v4:27k` (`256`g): `126W–130L` (`49.22% ± 2.72%`, **`-5.4 Elo`**, 95% CI `[-43.7, +32.7]`, `z = -0.29`)
+     - `v4:81k` (`256`g): `130W–126L` (`50.78% ± 2.72%`, **`+5.4 Elo`**, 95% CI `[-32.7, +43.7]`, `z = +0.29`)
+     - `v4:243k` fixed (`384`g): `186W–198L` (`48.44% ± 2.36%`, **`-10.9 Elo`**, 95% CI `[-43.7, +21.7]`, `z = -0.66`)
+     - `v4:729k` fixed (`252`g, `126/128` pairs): `123W–129L` (`48.81% ± 2.67%`, **`-8.3 Elo`**, 95% CI `[-44.4, +27.6]`, `z = -0.45`)
+     - **Takeaway**: `adaptive 243k` incurs zero stopping loss vs `fixed 243k` or `fixed 729k`; with fixed `CF-V_net v3 + P_net`, pure in-battle search depth is saturated by `27k–81k`.
+   - **Probe 2A — Model-Independent Certified Exact `BoundSolver` `<= 2v1` Endgame Regret (`437` reached states across `288` `policy-v4` games)**:
+     - Tight certified subset (`val_width <= 0.05`, `N = 57`, mean width `0.0068`): policy regret **`[0.01 pp, 1.12 pp]`** (mid **`0.57 pp`**), identical to clairvoyant `Open-Picks` (**`0.57 pp`**); `1v1` (`N = 17`) **`[0.05 pp, 0.71 pp]`** (mid **`0.38 pp`**, `0/17 > 2 pp`); `2v1` (`N = 40`) **`[0.00 pp, 1.30 pp]`** (mid **`0.65 pp`**). Across all `437` states: **`0/437`** have certified lower bound `v4_loss_lo > 2 pp`, `seed_agree = 89.6%`, `mix_frac = 2.75%`. **Takeaway**: `<= 2v1` endgames are effectively at the mathematical Nash ceiling (`< 1 pp`).
+   - **Probe 3 — Hidden-Information & Belief Upper Bounds (equal `243k` fixed budget)**:
+     - **3A In-Pool Clairvoyant (`open-picks:243k` knowing all 6 sets + exact 3-mon opponent pick vs `v4:243k`, `256`g)**: `127W–129L` (`49.61% ± 2.63%`, **`-2.7 Elo`**, 95% CI `[-38.2, +32.7]`, `z = -0.15`) -> **in-pool belief/information gap is statistically zero (`~0 Elo`)**.
+     - **3B Off-Pool Cold-Start (`open-sets:243k` vs `v4-offpool:243k` with opponent shell stripped from `belief-pool-v3`, `256`g)**: `142W–114L` (`55.47% ± 2.79%`, **`+38.2 Elo`**, 95% CI `[0.0, +77.2]`, `z = +1.96`) -> **real `~+38 Elo` theoretical upper bound on off-pool cold-start belief calibration**.
+   - **Remaining / Paused Wave 2 Probes (resumable via `/tmp/ceiling_w2/ledger.jsonl`, `152/512` shards collected)**:
+     - **4A Blind Zero-Cheating `Shadow-BR` (interim `52`g / `26/128` pairs, `876` contested turns)**: `28W–24L` (`53.85% ± 6.75%`, `+26.8 Elo`, `z = +0.57`, 95% CI `[-67.7, +125.4]`; `def_mix_rate = 7.42%`, `pred_top1_hit = 67.58%`). Too noisy at `52`g to call; **4B Clairvoyant `Live-Policy BR`** and **2B Independent `8r BlindSpotLeaf 243k`** remain unrun (`0/128` pairs) and can be resumed on updated `barn` to bound `3v3`/`3v2` `CF-V_net` evaluator bias and in-battle unilateral exploitability.
 
 ---
 

@@ -1,0 +1,1618 @@
+//! `policy-v4` Theoretical Ceiling Audit (`ceiling_audit`):
+//!
+//! Quantifies distance to the Bayes-Nash theoretical ceiling across 4 independent axes:
+//!   1. `duel`: Search-budget scaling (`9k/27k/81k/fixed-243k/fixed-729k` vs `adaptive-243k`),
+//!      independent evaluator (`8r BlindSpotLeaf`), and information/belief upper bounds
+//!      (`Open-KnownSets`, `Open-ClairvoyantPicks`, `Blind-OffPool` vs production `policy-v4`).
+//!   2. `endgame-audit`: Model-independent certified exact minimax/Nash regret (`BoundSolver`)
+//!      on real `<= 2v2` (`1v1`, `2v1`, `2v2`) states reached in `policy-v4` (`adaptive 243k`) play.
+//!   3. `br-duel`: In-battle unilateral exploitability against production `policy-v4` via
+//!      fresh-RNG Live Policy-Oracle Best Response (`blind` zero-cheating & `clairvoyant`).
+//!
+//! Strict M2M output: single compact JSON summary line on stdout; per-game / per-state JSONL
+//! written to `--out`.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use conformance::fixture::repo_root;
+use conformance::load_dex;
+use nc2000_bot::accounting::LeafSettlementMode;
+use nc2000_bot::adaptive_budget::BATTLE_CAP;
+use nc2000_bot::belief::Belief;
+use nc2000_bot::blind::{BlindSearch, OpenAgent};
+use nc2000_bot::bounds::{BoundConfig, BoundSolver};
+use nc2000_bot::observe::Observer;
+use nc2000_bot::player_state::LocalPlayer;
+use nc2000_bot::preview::{action_index, load_meta_pool, preview_actions, MetaPool};
+use nc2000_bot::root_policy::MIN_MIX_MARGIN;
+use nc2000_bot::runner::{play_game, GameResult};
+use nc2000_bot::smmcts::{RmConfig, SelRule};
+use nc2000_bot::{Agent, BlindAgent, SplitMix64};
+use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
+use nc2000_engine::dex::Dex;
+use nc2000_engine::state::Battle;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[derive(Deserialize)]
+struct WeightedCatalog {
+    teams: Vec<WeightedTeam>,
+}
+
+#[derive(Deserialize)]
+struct WeightedTeam {
+    sets: Vec<PokemonSet>,
+    #[serde(rename = "drawWeight")]
+    draw_weight: Option<f64>,
+}
+
+fn one_hot_preview_policy(triple: [u8; 3]) -> Option<Vec<f64>> {
+    if triple[2] == 0 {
+        return None;
+    }
+    let canon = if triple[1] > triple[2] {
+        [triple[0], triple[2], triple[1]]
+    } else {
+        triple
+    };
+    let acts = preview_actions();
+    let idx = action_index(&acts, canon)?;
+    let mut pol = vec![0.0; acts.len()];
+    pol[idx] = 1.0;
+    Some(pol)
+}
+
+fn public_shell(sets: &[PokemonSet]) -> Vec<(String, u8)> {
+    let mut v: Vec<(String, u8)> = sets
+        .iter()
+        .map(|s| (s.species.to_ascii_lowercase(), s.level))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+fn strip_opp_shell_pool(pool: &MetaPool, opp_sets: &[PokemonSet]) -> Arc<MetaPool> {
+    let sh = public_shell(opp_sets);
+    let filtered = pool
+        .teams
+        .iter()
+        .filter(|t| public_shell(&t.sets) != sh)
+        .cloned()
+        .collect();
+    Arc::new(MetaPool { teams: filtered })
+}
+
+fn step_adaptive_v4(
+    search: &mut BlindSearch,
+    dex: &Dex,
+    belief: &Belief,
+    obs: &Observer,
+    cap: u32,
+) -> u32 {
+    const INTERVAL: u32 = 13_500;
+    const MIN_GAP: f64 = 0.01;
+    let (elig0, _) = search.root_policy_evidence();
+    if elig0.iter().filter(|&&ok| ok).count() <= 1 {
+        return 0;
+    }
+    let mut done = 0u32;
+    let mut prev: Option<(u32, SearchChoice)> = None;
+    while done < cap {
+        let next = cap.min(done + INTERVAL - (done % INTERVAL));
+        done = search.step(dex, belief, obs, next - done);
+        if done < cap && done % INTERVAL == 0 {
+            let (elig, _) = search.root_policy_evidence();
+            let visits = search.visits();
+            let means = search.means();
+            let cand = (0..visits.len())
+                .filter(|&i| elig[i])
+                .max_by_key(|&i| visits[i])
+                .and_then(|leader| {
+                    let vl = visits[leader];
+                    let cutoff = (vl / 8).max(4).min(vl);
+                    for i in 0..visits.len() {
+                        if i != leader
+                            && elig[i]
+                            && (visits[i] == 0
+                                || visits[i] >= cutoff
+                                || means[leader] - means[i] < MIN_GAP)
+                        {
+                            return None;
+                        }
+                    }
+                    let ch = search.actions()[leader];
+                    (search.best() == Some(ch)).then_some(ch)
+                });
+            if cand.is_some() && prev == Some((done - INTERVAL, cand.unwrap())) {
+                break;
+            }
+            prev = cand.map(|c| (done, c));
+        }
+    }
+    done
+}
+
+/// Extract exact live execution probability distribution of a finished `BlindSearch`
+/// (matching `BlindSearch::best()`'s `bayesian_equilibrium` override threshold!).
+fn extract_search_policy(bs: &BlindSearch) -> (Vec<(SearchChoice, f64)>, bool) {
+    let acts = bs.actions();
+    if acts.is_empty() {
+        return (Vec::new(), false);
+    }
+    let best = bs.best().unwrap_or(acts[0]);
+    let (elig, _) = bs.root_policy_evidence();
+    let visits = bs.visits();
+    let base_idx = (0..acts.len())
+        .filter(|&i| elig[i])
+        .max_by_key(|&i| visits[i])
+        .unwrap_or(0);
+    if bs.visits().iter().sum::<u32>() >= 64 {
+        if let Some(eq) = bs.bayesian_equilibrium() {
+            if base_idx < eq.pure_guarantees.len()
+                && eq.override_value > eq.pure_guarantees[base_idx] + MIN_MIX_MARGIN
+            {
+                let mut dist: Vec<(SearchChoice, f64)> = acts
+                    .iter()
+                    .copied()
+                    .zip(eq.policy.iter().copied())
+                    .filter(|&(_, p)| p > 1e-6)
+                    .collect();
+                let s: f64 = dist.iter().map(|x| x.1).sum();
+                if s > 1e-12 && dist.len() > 1 {
+                    for x in &mut dist {
+                        x.1 /= s;
+                    }
+                    return (dist, true);
+                }
+            }
+        }
+    }
+    (vec![(best, 1.0)], false)
+}
+
+fn sample_dist(dist: &[(SearchChoice, f64)], rng: &mut SplitMix64) -> Option<SearchChoice> {
+    if dist.is_empty() {
+        return None;
+    }
+    let mut r = rng.next_f64();
+    for &(ch, p) in dist {
+        r -= p;
+        if r <= 0.0 {
+            return Some(ch);
+        }
+    }
+    Some(dist.last().unwrap().0)
+}
+
+fn bootstrap_ci(vals: &[f64], seed: u64) -> (f64, f64, f64) {
+    let n = vals.len();
+    if n == 0 {
+        return (0.5, 0.0, 1.0);
+    }
+    let mean = vals.iter().sum::<f64>() / (n as f64);
+    let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+    const B: usize = 2000;
+    let mut boot = Vec::with_capacity(B);
+    for _ in 0..B {
+        let mut s = 0.0;
+        for _ in 0..n {
+            s += vals[rng.below(n)];
+        }
+        boot.push(s / (n as f64));
+    }
+    boot.sort_by(|a, b| a.total_cmp(b));
+    (mean, boot[B * 25 / 1000], boot[B * 975 / 1000])
+}
+
+fn percentile_ms(ns: &[u64], pct: usize) -> f64 {
+    if ns.is_empty() {
+        return 0.0;
+    }
+    let mut v = ns.to_vec();
+    v.sort_unstable();
+    let idx = ((v.len() - 1) * pct) / 100;
+    (v[idx] as f64) / 1e6
+}
+
+fn elo_diff(score: f64) -> f64 {
+    let p = score.clamp(1e-4, 1.0 - 1e-4);
+    -400.0 * ((1.0 / p) - 1.0).log10()
+}
+
+fn r4(x: f64) -> f64 {
+    (x * 10_000.0).round() / 10_000.0
+}
+
+fn r2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+struct TimedWrap {
+    inner: Box<dyn Agent>,
+    own_preview: [u8; 3],
+    battle_ns: Vec<u64>,
+}
+
+impl TimedWrap {
+    fn new(inner: Box<dyn Agent>, own_preview: [u8; 3]) -> Self {
+        Self {
+            inner,
+            own_preview,
+            battle_ns: Vec::new(),
+        }
+    }
+}
+
+impl Agent for TimedWrap {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+    fn requires_player_log(&self) -> bool {
+        self.inner.requires_player_log()
+    }
+    fn choose(
+        &mut self,
+        battle: &Battle,
+        dex: &Dex,
+        side: usize,
+        choices: &[SearchChoice],
+    ) -> SearchChoice {
+        let is_preview = choices.first().is_some_and(|c| matches!(c, SearchChoice::Team(_)));
+        let t0 = Instant::now();
+        let ch = self.inner.choose(battle, dex, side, choices);
+        let ns = t0.elapsed().as_nanos() as u64;
+        if is_preview {
+            let target = SearchChoice::Team(self.own_preview);
+            if choices.contains(&target) {
+                return target;
+            }
+            return ch;
+        }
+        if choices.len() > 1 {
+            self.battle_ns.push(ns);
+        }
+        ch
+    }
+}
+
+fn build_arm(
+    spec: &str,
+    pool: &Arc<MetaPool>,
+    opp_sets: &[PokemonSet],
+    own_triple: [u8; 3],
+    opp_triple: [u8; 3],
+    seed: u64,
+) -> Box<dyn Agent> {
+    let pol_own = one_hot_preview_policy(own_triple);
+    if let Some(rest) = spec.strip_prefix("v4:") {
+        let (iters, adaptive) = if rest == "adaptive" {
+            (BATTLE_CAP, true)
+        } else {
+            (rest.parse::<u32>().expect("bad v4 iters"), false)
+        };
+        let cfg = RmConfig {
+            iterations: iters,
+            rule: SelRule::Ucb,
+            c: 0.4,
+            settlement: LeafSettlementMode::CfValuePuct,
+            ..Default::default()
+        };
+        let mut ag = BlindAgent::new(cfg, pool.clone(), None, seed);
+        if adaptive {
+            ag = ag.with_adaptive_battle_budget();
+        }
+        if let Some(p) = pol_own {
+            ag = ag.with_own_preview_policy(p);
+        }
+        Box::new(ag)
+    } else if let Some(rest) = spec.strip_prefix("v4-offpool:") {
+        let (iters, adaptive) = if rest == "adaptive" {
+            (BATTLE_CAP, true)
+        } else {
+            (rest.parse::<u32>().expect("bad v4-offpool iters"), false)
+        };
+        let stripped = strip_opp_shell_pool(pool, opp_sets);
+        let cfg = RmConfig {
+            iterations: iters,
+            rule: SelRule::Ucb,
+            c: 0.4,
+            settlement: LeafSettlementMode::CfValuePuct,
+            ..Default::default()
+        };
+        let mut ag = BlindAgent::new(cfg, stripped, None, seed);
+        if adaptive {
+            ag = ag.with_adaptive_battle_budget();
+        }
+        if let Some(p) = pol_own {
+            ag = ag.with_own_preview_policy(p);
+        }
+        Box::new(ag)
+    } else if let Some(rest) = spec.strip_prefix("r8:") {
+        let (iters, adaptive) = if rest == "adaptive" {
+            (BATTLE_CAP, true)
+        } else {
+            (rest.parse::<u32>().expect("bad r8 iters"), false)
+        };
+        let cfg = RmConfig {
+            iterations: iters,
+            rule: SelRule::Ucb,
+            c: 0.4,
+            settlement: LeafSettlementMode::BlindSpotLeaf,
+            ..Default::default()
+        };
+        let mut ag = BlindAgent::new(cfg, pool.clone(), None, seed);
+        if adaptive {
+            ag = ag.with_adaptive_battle_budget();
+        }
+        if let Some(p) = pol_own {
+            ag = ag.with_own_preview_policy(p);
+        }
+        Box::new(ag)
+    } else if let Some(rest) = spec.strip_prefix("open-sets:") {
+        let iters: u32 = rest.parse().expect("bad open-sets iters");
+        let cfg = RmConfig {
+            iterations: iters,
+            rule: SelRule::Ucb,
+            c: 0.4,
+            settlement: LeafSettlementMode::CfValuePuct,
+            ..Default::default()
+        };
+        let mut ag = OpenAgent::new(cfg, None, seed).with_opponent_sets(opp_sets.to_vec());
+        if let Some(p) = pol_own {
+            ag = ag.with_own_preview_policy(p);
+        }
+        Box::new(ag)
+    } else if let Some(rest) = spec.strip_prefix("open-picks:") {
+        let iters: u32 = rest.parse().expect("bad open-picks iters");
+        let cfg = RmConfig {
+            iterations: iters,
+            rule: SelRule::Ucb,
+            c: 0.4,
+            settlement: LeafSettlementMode::CfValuePuct,
+            ..Default::default()
+        };
+        let mut ag = OpenAgent::new(cfg, None, seed).with_opponent_sets(opp_sets.to_vec());
+        if let Some(p) = pol_own {
+            ag = ag.with_own_preview_policy(p);
+        }
+        if let Some(op) = one_hot_preview_policy(opp_triple) {
+            ag = ag.with_opponent_pick_policy(op, 0.0);
+        }
+        Box::new(ag)
+    } else {
+        panic!("unknown arm spec: {spec}");
+    }
+}
+
+fn compute_shared_preview_triple(
+    dex: &Dex,
+    b: &Battle,
+    side: usize,
+    own_sets: &[PokemonSet],
+    pool: &Arc<MetaPool>,
+    preview_iters: u32,
+    seed: u64,
+) -> [u8; 3] {
+    let cfg = RmConfig {
+        iterations: preview_iters,
+        rule: SelRule::Ucb,
+        c: 0.4,
+        settlement: LeafSettlementMode::LegacyRollout,
+        ..Default::default()
+    };
+    let (mut lp, mut obs) = LocalPlayer::new_with_own_sets(b, dex, side, own_sets.to_vec()).unwrap();
+    lp.observe(b, dex, &mut obs).unwrap();
+    let mut belief = Belief::new(dex, pool, &obs);
+    belief.sync(dex, &obs);
+    let mut rng = SplitMix64::new(seed);
+    let pos = lp.position(dex, &mut belief, &obs, &mut rng).unwrap();
+    let mut bs = BlindSearch::from_observation(&pos, dex, cfg, side, rng.next());
+    bs.prune_preview_aliases(dex);
+    bs.step(dex, &belief, &obs, preview_iters);
+    match bs.best().expect("preview choice") {
+        SearchChoice::Team(t) => t,
+        _ => [1, 2, 3],
+    }
+}
+
+fn load_catalog_and_schedule(
+    catalog_path: &str,
+    total_pairs: usize,
+    seed: u64,
+) -> (WeightedCatalog, Vec<(usize, usize, String, u64, u64, u64, u64)>) {
+    let root = repo_root();
+    let cat_txt = std::fs::read_to_string(root.join(catalog_path))
+        .unwrap_or_else(|e| panic!("read {catalog_path}: {e}"));
+    let catalog: WeightedCatalog = serde_json::from_str(&cat_txt).unwrap();
+    let weights: Vec<f64> = catalog
+        .teams
+        .iter()
+        .map(|t| t.draw_weight.unwrap_or(1.0))
+        .collect();
+    let total_w: f64 = weights.iter().sum();
+    let mut rng = SplitMix64::new(seed);
+    let sample_w = |r_rng: &mut SplitMix64| -> usize {
+        let mut r = r_rng.next_f64() * total_w;
+        for (i, &w) in weights.iter().enumerate() {
+            if r < w {
+                return i;
+            }
+            r -= w;
+        }
+        weights.len() - 1
+    };
+    let mut scheds = Vec::with_capacity(total_pairs);
+    for _ in 0..total_pairs {
+        let ta = sample_w(&mut rng);
+        let mut tb = sample_w(&mut rng);
+        if tb == ta && catalog.teams.len() > 1 {
+            tb = (ta + 1) % catalog.teams.len();
+        }
+        let bseed = rng.battle_seed();
+        let pseed_a = rng.next();
+        let pseed_b = rng.next();
+        let sseed_p1 = rng.next();
+        let sseed_p2 = rng.next();
+        scheds.push((ta, tb, bseed, pseed_a, pseed_b, sseed_p1, sseed_p2));
+    }
+    (catalog, scheds)
+}
+
+fn run_duel(dex: &Dex, args: &[String]) {
+    let flag = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let arm_a = flag("--arm-a").unwrap_or_else(|| "v4:729000".into());
+    let arm_b = flag("--arm-b").unwrap_or_else(|| "v4:adaptive".into());
+    let catalog_path = flag("--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
+    let pair_start: usize = flag("--pair-start").map_or(0, |v| v.parse().unwrap());
+    let pairs: usize = flag("--pairs").map_or(16, |v| v.parse().unwrap());
+    let preview_iters: u32 = flag("--preview-iters").map_or(27_000, |v| v.parse().unwrap());
+    let seed: u64 = flag("--seed").map_or(2026112801, |v| v.parse().unwrap());
+    let threads: usize = flag("--threads").map_or(8, |v| v.parse().unwrap()).max(1);
+    let max_turns: u16 = flag("--max-turns").map_or(500, |v| v.parse().unwrap());
+    let out_path = flag("--out").map(PathBuf::from);
+
+    let root = repo_root();
+    let pool = Arc::new(load_meta_pool(&root.join("data/belief-pool-v3/belief-pool.json")));
+    let total_pairs = pair_start + pairs;
+    let (catalog, scheds) = load_catalog_and_schedule(&catalog_path, total_pairs, seed);
+
+    let t0 = Instant::now();
+    // Precompute shared previews ONLY for `pair_start..total_pairs`.
+    let prev_cursor = AtomicUsize::new(0);
+    let previews: HashMap<usize, ([u8; 3], [u8; 3])> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(pairs).max(1) {
+            let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &prev_cursor);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                loop {
+                    let k = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if k >= pairs {
+                        break;
+                    }
+                    let pi = pair_start + k;
+                    let (ta, tb, ref bseed, psa, psb, _, _) = sch_r[pi];
+                    let mut b = Battle::from_fixture(
+                        dex,
+                        bseed,
+                        &cat_r.teams[ta].sets,
+                        &cat_r.teams[tb].sets,
+                    )
+                    .unwrap();
+                    b.set_log_enabled(true);
+                    let pa = compute_shared_preview_triple(
+                        dex,
+                        &b,
+                        0,
+                        &cat_r.teams[ta].sets,
+                        pool_r,
+                        preview_iters,
+                        psa,
+                    );
+                    let pb = compute_shared_preview_triple(
+                        dex,
+                        &b,
+                        1,
+                        &cat_r.teams[tb].sets,
+                        pool_r,
+                        preview_iters,
+                        psb,
+                    );
+                    loc.push((pi, (pa, pb)));
+                }
+                loc
+            }));
+        }
+        let mut map = HashMap::with_capacity(pairs);
+        for h in hs {
+            for (k, v) in h.join().unwrap() {
+                map.insert(k, v);
+            }
+        }
+        map
+    });
+
+    struct GOut {
+        game_idx: usize,
+        pair_idx: usize,
+        a_is_p1: bool,
+        a_score: f64,
+        turns: u16,
+        turn_cap: bool,
+        a_ns: Vec<u64>,
+        b_ns: Vec<u64>,
+    }
+
+    let total_games = pairs * 2;
+    let cursor = AtomicUsize::new(0);
+    let results: Vec<GOut> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(total_games).max(1) {
+            let (cat_r, pool_r, sch_r, prev_r, cur_r, aa, ab) =
+                (&catalog, &pool, &scheds, &previews, &cursor, &arm_a, &arm_b);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                loop {
+                    let local_gi = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if local_gi >= total_games {
+                        break;
+                    }
+                    let pi = pair_start + local_gi / 2;
+                    let gi = pi * 2 + (local_gi % 2);
+                    let a_is_p1 = gi % 2 == 0;
+                    let (ta, tb, ref bseed, _, _, sp1, sp2) = sch_r[pi];
+                    let (pa, pb) = prev_r[&pi];
+                    let sets1 = &cat_r.teams[ta].sets;
+                    let sets2 = &cat_r.teams[tb].sets;
+                    let mut b = Battle::from_fixture(dex, bseed, sets1, sets2).unwrap();
+                    b.set_log_enabled(true);
+
+                    let (spec1, spec2) = if a_is_p1 {
+                        (aa.as_str(), ab.as_str())
+                    } else {
+                        (ab.as_str(), aa.as_str())
+                    };
+                    let mut p1 = TimedWrap::new(build_arm(spec1, pool_r, sets2, pa, pb, sp1), pa);
+                    let mut p2 = TimedWrap::new(build_arm(spec2, pool_r, sets1, pb, pa, sp2), pb);
+                    let res = play_game(dex, &mut b, &mut [&mut p1, &mut p2], max_turns).unwrap();
+                    let p1_score = match res {
+                        GameResult::Outcome(Outcome::P1Win) => 1.0,
+                        GameResult::Outcome(Outcome::P2Win) => 0.0,
+                        _ => 0.5,
+                    };
+                    let a_score = if a_is_p1 { p1_score } else { 1.0 - p1_score };
+                    let (a_ns, b_ns) = if a_is_p1 {
+                        (p1.battle_ns, p2.battle_ns)
+                    } else {
+                        (p2.battle_ns, p1.battle_ns)
+                    };
+                    loc.push(GOut {
+                        game_idx: gi,
+                        pair_idx: pi,
+                        a_is_p1,
+                        a_score,
+                        turns: b.turn,
+                        turn_cap: matches!(res, GameResult::TurnCapped),
+                        a_ns,
+                        b_ns,
+                    });
+                }
+                loc
+            }));
+        }
+        let mut merged = Vec::with_capacity(total_games);
+        for h in hs {
+            merged.extend(h.join().unwrap());
+        }
+        merged
+    });
+
+    let by_idx: HashMap<usize, GOut> = results.into_iter().map(|r| (r.game_idx, r)).collect();
+    if let Some(ref op) = out_path {
+        if let Some(parent) = op.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+        }
+        let mut f = BufWriter::new(File::create(op).unwrap());
+        for pi in pair_start..total_pairs {
+            for gi in [pi * 2, pi * 2 + 1] {
+                let g = &by_idx[&gi];
+                let row = json!({
+                    "game_idx": g.game_idx,
+                    "pair_idx": g.pair_idx,
+                    "a_is_p1": g.a_is_p1,
+                    "a_score": g.a_score,
+                    "turns": g.turns,
+                    "turn_cap": g.turn_cap,
+                    "a_ns": g.a_ns,
+                    "b_ns": g.b_ns,
+                });
+                serde_json::to_writer(&mut f, &row).unwrap();
+                writeln!(f).unwrap();
+            }
+        }
+        f.flush().unwrap();
+    }
+
+    let mut pair_scores = Vec::with_capacity(pairs);
+    let (mut wins, mut losses, mut ties, mut caps, mut turns_sum) = (0usize, 0usize, 0usize, 0usize, 0u64);
+    let mut a_ns_all = Vec::new();
+    let mut b_ns_all = Vec::new();
+    for pi in pair_start..total_pairs {
+        let g0 = &by_idx[&(pi * 2)];
+        let g1 = &by_idx[&(pi * 2 + 1)];
+        pair_scores.push(0.5 * (g0.a_score + g1.a_score));
+        for g in [g0, g1] {
+            if g.a_score == 1.0 {
+                wins += 1;
+            } else if g.a_score == 0.0 {
+                losses += 1;
+            } else {
+                ties += 1;
+            }
+            if g.turn_cap {
+                caps += 1;
+            }
+            turns_sum += u64::from(g.turns);
+            a_ns_all.extend_from_slice(&g.a_ns);
+            b_ns_all.extend_from_slice(&g.b_ns);
+        }
+    }
+    let (mean, lo, hi) = bootstrap_ci(&pair_scores, seed);
+    let ma = percentile_ms(&a_ns_all, 50);
+    let mb = percentile_ms(&b_ns_all, 50);
+    println!(
+        "{}",
+        json!({
+            "cmd": "duel",
+            "arm_a": arm_a,
+            "arm_b": arm_b,
+            "pairs": pairs,
+            "games": total_games,
+            "wins": wins,
+            "losses": losses,
+            "ties": ties,
+            "turn_caps": caps,
+            "score": r4(mean),
+            "ci95": [r4(lo), r4(hi)],
+            "elo_diff": (elo_diff(mean) * 10.0).round() / 10.0,
+            "avg_turns": (turns_sum as f64 / total_games.max(1) as f64 * 10.0).round() / 10.0,
+            "a_med_ms": r2(ma),
+            "b_med_ms": r2(mb),
+            "time_ratio": (ma / mb.max(0.01) * 1000.0).round() / 1000.0,
+            "wall_s": r2(t0.elapsed().as_secs_f64()),
+        })
+    );
+}
+
+fn alive_count(b: &Battle, side: usize) -> usize {
+    b.sides[side]
+        .party
+        .iter()
+        .filter(|&&slot| {
+            let p = &b.sides[side].roster[slot as usize];
+            !p.fainted && p.hp > 0
+        })
+        .count()
+}
+
+/// Probe 2A: Certified exact `BoundSolver` endgame regret on real `<= 2v2` states reached
+/// in `policy-v4` (`adaptive 243k`) self-play!
+fn run_endgame_audit(dex: &Dex, args: &[String]) {
+    let flag = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let catalog_path = flag("--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
+    let game_start: usize = flag("--game-start").map_or(0, |v| v.parse().unwrap());
+    let games: usize = flag("--games").map_or(8, |v| v.parse().unwrap());
+    let max_per_game: usize = flag("--max-per-game").map_or(3, |v| v.parse().unwrap());
+    let play_iters: u32 = flag("--play-iters").map_or(27_000, |v| v.parse().unwrap());
+    let eval_cap: u32 = flag("--eval-cap").map_or(BATTLE_CAP, |v| v.parse().unwrap());
+    let k_seeds: usize = flag("--k-seeds").map_or(4, |v| v.parse().unwrap());
+    let solver_ms: u64 = flag("--solver-ms").map_or(2500, |v| v.parse().unwrap());
+    let seed: u64 = flag("--seed").map_or(2026112820, |v| v.parse().unwrap());
+    let threads: usize = flag("--threads").map_or(8, |v| v.parse().unwrap()).max(1);
+    let out_path = flag("--out").map(PathBuf::from);
+
+    let root = repo_root();
+    let pool = Arc::new(load_meta_pool(&root.join("data/belief-pool-v3/belief-pool.json")));
+    let total_games = game_start + games;
+    let (catalog, scheds) = load_catalog_and_schedule(&catalog_path, total_games, seed);
+
+    let t0 = Instant::now();
+    let cursor = AtomicUsize::new(0);
+    let records: Vec<Value> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(games).max(1) {
+            let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &cursor);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                loop {
+                    let k = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if k >= games {
+                        break;
+                    }
+                    let gi = game_start + k;
+                    let (ta, tb, ref bseed, psa, psb, sp1, sp2) = sch_r[gi];
+                    let sets = [&cat_r.teams[ta].sets, &cat_r.teams[tb].sets];
+                    let mut b = Battle::from_fixture(dex, bseed, sets[0], sets[1]).unwrap();
+                    b.set_log_enabled(true);
+
+                    let pa = compute_shared_preview_triple(dex, &b, 0, sets[0], pool_r, 27_000, psa);
+                    let pb = compute_shared_preview_triple(dex, &b, 1, sets[1], pool_r, 27_000, psb);
+                    let picks = [pa, pb];
+
+                    let (mut lp0, mut obs0) =
+                        LocalPlayer::new_with_own_sets(&b, dex, 0, sets[0].clone()).unwrap();
+                    let (mut lp1, mut obs1) =
+                        LocalPlayer::new_with_own_sets(&b, dex, 1, sets[1].clone()).unwrap();
+                    lp0.observe(&b, dex, &mut obs0).unwrap();
+                    lp1.observe(&b, dex, &mut obs1).unwrap();
+                    let mut bel0 = Belief::new(dex, pool_r, &obs0);
+                    let mut bel1 = Belief::new(dex, pool_r, &obs1);
+                    bel0.sync(dex, &obs0);
+                    bel1.sync(dex, &obs1);
+
+                    b.apply_choices(dex, [Some(SearchChoice::Team(pa)), Some(SearchChoice::Team(pb))])
+                        .unwrap();
+
+                    let mut lps = [lp0, lp1];
+                    let mut obss = [obs0, obs1];
+                    let mut bels = [bel0, bel1];
+                    let mut rngs = [SplitMix64::new(sp1), SplitMix64::new(sp2)];
+                    let mut sampled = 0usize;
+                    let mut last_sampled_turn = 0u16;
+
+                    for _step in 0..400usize {
+                        if b.outcome().is_some() || b.turn >= 450 {
+                            break;
+                        }
+                        let needs = b.needs_choice();
+                        if !needs[0] && !needs[1] {
+                            break;
+                        }
+                        for side in 0..2 {
+                            lps[side].observe(&b, dex, &mut obss[side]).unwrap();
+                            bels[side].sync(dex, &obss[side]);
+                        }
+                        let a0 = alive_count(&b, 0);
+                        let a1 = alive_count(&b, 1);
+
+                        // Sample real reached `<= 2v1` (`a0 + a1 <= 3`) endgame states (spaced >= 2 turns apart).
+                        if a0 + a1 <= 3
+                            && a0 > 0
+                            && a1 > 0
+                            && sampled < max_per_game
+                            && b.turn >= last_sampled_turn.saturating_add(2)
+                        {
+                            let audit_side = (gi + sampled) % 2;
+                            if needs[audit_side] {
+                                let mut b_snap = b.clone();
+                                b_snap.set_log_enabled(false);
+                                let legal = b_snap.legal_choices(dex, audit_side);
+                                if legal.len() >= 2 {
+                                    // 1. Evaluate production `policy-v4` (`adaptive 243k`) over `k_seeds` fresh seeds!
+                                    let mut v4_pol = vec![0.0f64; legal.len()];
+                                    let mut open_pol = vec![0.0f64; legal.len()];
+                                    let mut seed_top = Vec::with_capacity(k_seeds);
+                                    let mut mixed_cnt = 0usize;
+                                    let opp = 1 - audit_side;
+
+                                    let mut open_bel = Belief::pinned_from_sets(
+                                        dex,
+                                        "open",
+                                        sets[opp],
+                                        &obss[audit_side],
+                                    )
+                                    .unwrap();
+                                    open_bel.sync(dex, &obss[audit_side]);
+                                    if let Some(op_pol) = one_hot_preview_policy(picks[opp]) {
+                                        open_bel.condition_canonical_pick_policy(
+                                            &op_pol,
+                                            0.0,
+                                            &obss[audit_side],
+                                        );
+                                    }
+
+                                    let mut valid = true;
+                                    for si in 0..k_seeds {
+                                        let s_seed = seed
+                                            ^ ((gi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                            ^ ((sampled as u64).wrapping_mul(0xBF58_476D))
+                                            ^ (si as u64);
+                                        let mut prng = SplitMix64::new(s_seed);
+                                        let pos_v4 = lps[audit_side]
+                                            .position(dex, &mut bels[audit_side], &obss[audit_side], &mut prng)
+                                            .unwrap();
+                                        let cfg = RmConfig {
+                                            iterations: eval_cap,
+                                            rule: SelRule::Ucb,
+                                            c: 0.4,
+                                            settlement: LeafSettlementMode::CfValuePuct,
+                                            ..Default::default()
+                                        };
+                                        let mut bs = BlindSearch::from_observation(
+                                            &pos_v4,
+                                            dex,
+                                            cfg.clone(),
+                                            audit_side,
+                                            prng.next(),
+                                        );
+                                        if bs.actions() != legal.as_slice() {
+                                            valid = false;
+                                            break;
+                                        }
+                                        step_adaptive_v4(
+                                            &mut bs,
+                                            dex,
+                                            &bels[audit_side],
+                                            &obss[audit_side],
+                                            eval_cap,
+                                        );
+                                        let (dist, is_mix) = extract_search_policy(&bs);
+                                        if is_mix {
+                                            mixed_cnt += 1;
+                                        }
+                                        let top_ch = dist
+                                            .iter()
+                                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                                            .map(|x| x.0)
+                                            .unwrap();
+                                        seed_top.push(top_ch);
+                                        for (ch, p) in dist {
+                                            if let Some(idx) = legal.iter().position(|&c| c == ch) {
+                                                v4_pol[idx] += p / (k_seeds as f64);
+                                            }
+                                        }
+
+                                        // Open-Picks 243k on the exact same board!
+                                        let mut orng = SplitMix64::new(s_seed ^ 0x517C_C1B7);
+                                        let pos_op = lps[audit_side]
+                                            .position(dex, &mut open_bel, &obss[audit_side], &mut orng)
+                                            .unwrap();
+                                        let mut bs_op = BlindSearch::from_observation(
+                                            &pos_op,
+                                            dex,
+                                            cfg,
+                                            audit_side,
+                                            orng.next(),
+                                        );
+                                        if bs_op.actions() == legal.as_slice() {
+                                            step_adaptive_v4(
+                                                &mut bs_op,
+                                                dex,
+                                                &open_bel,
+                                                &obss[audit_side],
+                                                eval_cap,
+                                            );
+                                            let (odist, _) = extract_search_policy(&bs_op);
+                                            for (ch, p) in odist {
+                                                if let Some(idx) = legal.iter().position(|&c| c == ch) {
+                                                    open_pol[idx] += p / (k_seeds as f64);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if valid && open_pol.iter().sum::<f64>() > 0.99 {
+                                        let mut solver = BoundSolver::new(
+                                            dex,
+                                            BoundConfig {
+                                                time_budget: Some(Duration::from_millis(solver_ms)),
+                                                work_budget: 400_000,
+                                                node_budget: 120_000,
+                                                trial_depth: 24,
+                                                cell_cap: 4096,
+                                                resource_closure_nodes: Some(9000),
+                                                eps: 0.005,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        let targets = vec![
+                                            (audit_side, v4_pol.clone()),
+                                            (audit_side, open_pol.clone()),
+                                        ];
+                                        let rep = solver.solve_policy_losses(&b_snap, &targets, 0.005);
+                                        if let Some(mat) = solver.root_payoffs(&b_snap) {
+                                            if mat.actions[audit_side].len() == legal.len() {
+                                                let lv4 = mat.policy_loss(audit_side, &v4_pol);
+                                                let lop = mat.policy_loss(audit_side, &open_pol);
+                                                let agree = if seed_top.len() > 1 {
+                                                    let first = seed_top[0];
+                                                    seed_top.iter().filter(|&&c| c == first).count() as f64
+                                                        / (seed_top.len() as f64)
+                                                } else {
+                                                    1.0
+                                                };
+                                                loc.push(json!({
+                                                    "game_idx": gi,
+                                                    "sample_idx": sampled,
+                                                    "turn": b.turn,
+                                                    "side": audit_side,
+                                                    "alive": [a0, a1],
+                                                    "n_legal": legal.len(),
+                                                    "val_lo": r4(mat.value.lo),
+                                                    "val_hi": r4(mat.value.hi),
+                                                    "val_width": r4(mat.value.width()),
+                                                    "v4_loss_lo": r4(lv4.lo),
+                                                    "v4_loss_hi": r4(lv4.hi),
+                                                    "v4_loss_mid": r4(lv4.mid()),
+                                                    "open_loss_lo": r4(lop.lo),
+                                                    "open_loss_hi": r4(lop.hi),
+                                                    "open_loss_mid": r4(lop.mid()),
+                                                    "v4_seed_agree": r4(agree),
+                                                    "v4_mixed_frac": r4(mixed_cnt as f64 / (k_seeds as f64)),
+                                                    "solver_runs": rep.runs,
+                                                    "solver_stop": format!("{:?}", rep.stop),
+                                                }));
+                                                sampled += 1;
+                                                last_sampled_turn = b.turn;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Advance game with fast `policy-v4` (`play_iters`).
+                        let mut joint = [None, None];
+                        for side in 0..2 {
+                            if !needs[side] {
+                                continue;
+                            }
+                            let legal = b.legal_choices(dex, side);
+                            if legal.len() == 1 {
+                                joint[side] = Some(legal[0]);
+                                continue;
+                            }
+                            let pos = lps[side]
+                                .position(dex, &mut bels[side], &obss[side], &mut rngs[side])
+                                .unwrap();
+                            let cfg = RmConfig {
+                                iterations: play_iters,
+                                rule: SelRule::Ucb,
+                                c: 0.4,
+                                settlement: LeafSettlementMode::CfValuePuct,
+                                ..Default::default()
+                            };
+                            let mut bs =
+                                BlindSearch::from_observation(&pos, dex, cfg, side, rngs[side].next());
+                            bs.step(dex, &bels[side], &obss[side], play_iters);
+                            joint[side] = Some(bs.best().unwrap_or(legal[0]));
+                        }
+                        if b.apply_choices(dex, joint).is_err() {
+                            break;
+                        }
+                    }
+                }
+                loc
+            }));
+        }
+        let mut all = Vec::new();
+        for h in hs {
+            all.extend(h.join().unwrap());
+        }
+        all
+    });
+
+    if let Some(ref op) = out_path {
+        if let Some(parent) = op.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+        }
+        let mut f = BufWriter::new(File::create(op).unwrap());
+        for r in &records {
+            serde_json::to_writer(&mut f, r).unwrap();
+            writeln!(f).unwrap();
+        }
+        f.flush().unwrap();
+    }
+
+    let n = records.len();
+    let tight: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["val_width"].as_f64().unwrap_or(1.0) <= 0.05)
+        .collect();
+    let avg = |arr: &[&Value], key: &str| -> f64 {
+        if arr.is_empty() {
+            return 0.0;
+        }
+        arr.iter().filter_map(|r| r[key].as_f64()).sum::<f64>() / (arr.len() as f64)
+    };
+    let all_refs: Vec<&Value> = records.iter().collect();
+    println!(
+        "{}",
+        json!({
+            "cmd": "endgame-audit",
+            "games": games,
+            "states": n,
+            "tight_w05": tight.len(),
+            "avg_val_width": r4(avg(&all_refs, "val_width")),
+            "tight_v4_loss_lo": r4(avg(&tight, "v4_loss_lo")),
+            "tight_v4_loss_mid": r4(avg(&tight, "v4_loss_mid")),
+            "tight_v4_loss_hi": r4(avg(&tight, "v4_loss_hi")),
+            "tight_open_loss_mid": r4(avg(&tight, "open_loss_mid")),
+            "v4_seed_agree": r4(avg(&all_refs, "v4_seed_agree")),
+            "v4_mixed_frac": r4(avg(&all_refs, "v4_mixed_frac")),
+            "wall_s": r2(t0.elapsed().as_secs_f64()),
+        })
+    );
+}
+
+/// Probe 4A & 4B: In-battle Unilateral Exploitability via Live Policy-Oracle Best Response!
+fn run_br_duel(dex: &Dex, args: &[String]) {
+    let flag = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let br_mode = flag("--br-mode").unwrap_or_else(|| "blind".into()); // "blind" | "clairvoyant"
+    assert!(br_mode == "blind" || br_mode == "clairvoyant");
+    let catalog_path = flag("--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
+    let pair_start: usize = flag("--pair-start").map_or(0, |v| v.parse().unwrap());
+    let pairs: usize = flag("--pairs").map_or(8, |v| v.parse().unwrap());
+    let def_cap: u32 = flag("--def-cap").map_or(BATTLE_CAP, |v| v.parse().unwrap());
+    let br_iters: u32 = flag("--br-iters").map_or(243_000, |v| v.parse().unwrap());
+    let shadow_cap: u32 = flag("--shadow-cap").map_or(81_000, |v| v.parse().unwrap());
+    let preview_iters: u32 = flag("--preview-iters").map_or(27_000, |v| v.parse().unwrap());
+    let seed: u64 = flag("--seed").map_or(2026112840, |v| v.parse().unwrap());
+    let threads: usize = flag("--threads").map_or(8, |v| v.parse().unwrap()).max(1);
+    let max_turns: u16 = flag("--max-turns").map_or(500, |v| v.parse().unwrap());
+    let out_path = flag("--out").map(PathBuf::from);
+
+    let root = repo_root();
+    let pool = Arc::new(load_meta_pool(&root.join("data/belief-pool-v3/belief-pool.json")));
+    let total_pairs = pair_start + pairs;
+    let (catalog, scheds) = load_catalog_and_schedule(&catalog_path, total_pairs, seed);
+    let t0 = Instant::now();
+
+    let prev_cursor = AtomicUsize::new(0);
+    let previews: HashMap<usize, ([u8; 3], [u8; 3])> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(pairs).max(1) {
+            let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &prev_cursor);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                loop {
+                    let k = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if k >= pairs {
+                        break;
+                    }
+                    let pi = pair_start + k;
+                    let (ta, tb, ref bseed, psa, psb, _, _) = sch_r[pi];
+                    let mut b = Battle::from_fixture(
+                        dex,
+                        bseed,
+                        &cat_r.teams[ta].sets,
+                        &cat_r.teams[tb].sets,
+                    )
+                    .unwrap();
+                    b.set_log_enabled(true);
+                    let pa = compute_shared_preview_triple(
+                        dex,
+                        &b,
+                        0,
+                        &cat_r.teams[ta].sets,
+                        pool_r,
+                        preview_iters,
+                        psa,
+                    );
+                    let pb = compute_shared_preview_triple(
+                        dex,
+                        &b,
+                        1,
+                        &cat_r.teams[tb].sets,
+                        pool_r,
+                        preview_iters,
+                        psb,
+                    );
+                    loc.push((pi, (pa, pb)));
+                }
+                loc
+            }));
+        }
+        let mut map = HashMap::with_capacity(pairs);
+        for h in hs {
+            for (k, v) in h.join().unwrap() {
+                map.insert(k, v);
+            }
+        }
+        map
+    });
+
+    struct BrGameOut {
+        game_idx: usize,
+        pair_idx: usize,
+        att_is_p1: bool,
+        att_score: f64,
+        turns: u16,
+        turn_cap: bool,
+        contested_turns: u32,
+        def_mixed_turns: u32,
+        pred_top1_hits: u32,
+        pred_prob_sum: f64,
+    }
+
+    let total_games = pairs * 2;
+    let cursor = AtomicUsize::new(0);
+    let results: Vec<BrGameOut> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(total_games).max(1) {
+            let (cat_r, pool_r, sch_r, prev_r, cur_r, mode_r) =
+                (&catalog, &pool, &scheds, &previews, &cursor, &br_mode);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                let is_clairvoyant = mode_r == "clairvoyant";
+                loop {
+                    let local_gi = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if local_gi >= total_games {
+                        break;
+                    }
+                    let pi = pair_start + local_gi / 2;
+                    let gi = pi * 2 + (local_gi % 2);
+                    let att_is_p1 = gi % 2 == 0;
+                    let att_side = if att_is_p1 { 0 } else { 1 };
+                    let def_side = 1 - att_side;
+                    let (ta, tb, ref bseed, _, _, sp1, sp2) = sch_r[pi];
+                    let (pa, pb) = prev_r[&pi];
+                    let picks = [pa, pb];
+                    let sets = [&cat_r.teams[ta].sets, &cat_r.teams[tb].sets];
+
+                    let mut b = Battle::from_fixture(dex, bseed, sets[0], sets[1]).unwrap();
+                    b.set_log_enabled(true);
+
+                    let (mut lp0, mut obs0) =
+                        LocalPlayer::new_with_own_sets(&b, dex, 0, sets[0].clone()).unwrap();
+                    let (mut lp1, mut obs1) =
+                        LocalPlayer::new_with_own_sets(&b, dex, 1, sets[1].clone()).unwrap();
+                    lp0.observe(&b, dex, &mut obs0).unwrap();
+                    lp1.observe(&b, dex, &mut obs1).unwrap();
+
+                    let mut bel_def = Belief::new(dex, pool_r, if def_side == 0 { &obs0 } else { &obs1 });
+                    bel_def.sync(dex, if def_side == 0 { &obs0 } else { &obs1 });
+
+                    let mut bel_att = if is_clairvoyant {
+                        let att_obs = if att_side == 0 { &obs0 } else { &obs1 };
+                        let mut ob =
+                            Belief::pinned_from_sets(dex, "open", sets[def_side], att_obs).unwrap();
+                        ob.sync(dex, att_obs);
+                        if let Some(op) = one_hot_preview_policy(picks[def_side]) {
+                            ob.condition_canonical_pick_policy(&op, 0.0, att_obs);
+                        }
+                        ob
+                    } else {
+                        let att_obs = if att_side == 0 { &obs0 } else { &obs1 };
+                        let mut bb = Belief::new(dex, pool_r, att_obs);
+                        bb.sync(dex, att_obs);
+                        bb
+                    };
+
+                    b.apply_choices(dex, [Some(SearchChoice::Team(pa)), Some(SearchChoice::Team(pb))])
+                        .unwrap();
+
+                    let mut lps = [lp0, lp1];
+                    let mut obss = [obs0, obs1];
+                    let mut rng_def = SplitMix64::new(if def_side == 0 { sp1 } else { sp2 });
+                    let mut rng_att = SplitMix64::new(if att_side == 0 { sp1 } else { sp2 });
+                    let mut rng_shadow = SplitMix64::new((sp1 ^ sp2).wrapping_add(0x9E37_79B9_7F4A_7C15));
+
+                    let mut contested_turns = 0u32;
+                    let mut def_mixed_turns = 0u32;
+                    let mut pred_top1_hits = 0u32;
+                    let mut pred_prob_sum = 0.0f64;
+
+                    let mut turn_cap_hit = false;
+                    loop {
+                        if b.outcome().is_some() {
+                            break;
+                        }
+                        if b.turn >= max_turns {
+                            turn_cap_hit = true;
+                            break;
+                        }
+                        let needs = b.needs_choice();
+                        if !needs[0] && !needs[1] {
+                            break;
+                        }
+                        for side in 0..2 {
+                            lps[side].observe(&b, dex, &mut obss[side]).unwrap();
+                        }
+                        bel_def.sync(dex, &obss[def_side]);
+                        bel_att.sync(dex, &obss[att_side]);
+                        if is_clairvoyant {
+                            if let Some(op) = one_hot_preview_policy(picks[def_side]) {
+                                bel_att.condition_canonical_pick_policy(&op, 0.0, &obss[att_side]);
+                            }
+                        }
+
+                        let def_legal = if needs[def_side] {
+                            b.legal_choices(dex, def_side)
+                        } else {
+                            Vec::new()
+                        };
+                        let att_legal = if needs[att_side] {
+                            b.legal_choices(dex, att_side)
+                        } else {
+                            Vec::new()
+                        };
+
+                        // 1. Defender chooses via exact production `policy-v4` (`adaptive 243k`).
+                        let def_choice = if !needs[def_side] {
+                            None
+                        } else if def_legal.len() == 1 {
+                            Some(def_legal[0])
+                        } else {
+                            let pos_def = lps[def_side]
+                                .position(dex, &mut bel_def, &obss[def_side], &mut rng_def)
+                                .unwrap();
+                            let cfg = RmConfig {
+                                iterations: def_cap,
+                                rule: SelRule::Ucb,
+                                c: 0.4,
+                                settlement: LeafSettlementMode::CfValuePuct,
+                                ..Default::default()
+                            };
+                            let mut bs = BlindSearch::from_observation(
+                                &pos_def,
+                                dex,
+                                cfg,
+                                def_side,
+                                rng_def.next(),
+                            );
+                            step_adaptive_v4(&mut bs, dex, &bel_def, &obss[def_side], def_cap);
+                            let (_, is_mix) = extract_search_policy(&bs);
+                            if needs[att_side] && att_legal.len() >= 2 && is_mix {
+                                def_mixed_turns += 1;
+                            }
+                            Some(bs.best().unwrap_or(def_legal[0]))
+                        };
+
+                        // 2. Attacker chooses via Best Response against fresh-RNG shadow prediction of `policy-v4`!
+                        let att_choice = if !needs[att_side] {
+                            None
+                        } else if att_legal.len() == 1 {
+                            Some(att_legal[0])
+                        } else if !needs[def_side] || def_legal.len() <= 1 {
+                            // Forced switch / single opp move: ordinary `adaptive 243k` search.
+                            let pos_att = lps[att_side]
+                                .position(dex, &mut bel_att, &obss[att_side], &mut rng_att)
+                                .unwrap();
+                            let cfg = RmConfig {
+                                iterations: br_iters,
+                                rule: SelRule::Ucb,
+                                c: 0.4,
+                                settlement: LeafSettlementMode::CfValuePuct,
+                                ..Default::default()
+                            };
+                            let mut bs = BlindSearch::from_observation(
+                                &pos_att,
+                                dex,
+                                cfg,
+                                att_side,
+                                rng_att.next(),
+                            );
+                            step_adaptive_v4(&mut bs, dex, &bel_att, &obss[att_side], br_iters);
+                            Some(bs.best().unwrap_or(att_legal[0]))
+                        } else {
+                            contested_turns += 1;
+                            // Step 2a: Predict Defender's fresh-RNG `policy-v4` distribution!
+                            let mut pred_map: HashMap<SearchChoice, f64> = HashMap::new();
+                            let n_worlds = if is_clairvoyant { 1usize } else { 2usize };
+                            for _ in 0..n_worlds {
+                                let sh_cfg = RmConfig {
+                                    iterations: shadow_cap,
+                                    rule: SelRule::Ucb,
+                                    c: 0.4,
+                                    settlement: LeafSettlementMode::CfValuePuct,
+                                    ..Default::default()
+                                };
+                                let mut sh_bs = if is_clairvoyant {
+                                    // True Defender observation, FRESH independent RNG seed!
+                                    let pos_d = lps[def_side]
+                                        .position(dex, &mut bel_def, &obss[def_side], &mut rng_shadow)
+                                        .unwrap();
+                                    BlindSearch::from_observation(
+                                        &pos_d,
+                                        dex,
+                                        sh_cfg,
+                                        def_side,
+                                        rng_shadow.next(),
+                                    )
+                                } else {
+                                    // 100% ZERO-CHEATING: determinize Defender's hidden bench/sets
+                                    // strictly from Attacker's OWN `bel_att` + `obss[att_side]`!
+                                    let pos_a = lps[att_side]
+                                        .position(dex, &mut bel_att, &obss[att_side], &mut rng_shadow)
+                                        .unwrap();
+                                    let mut model_b = pos_a.model().clone();
+                                    model_b.set_log_enabled(false);
+                                    BlindSearch::new(&model_b, dex, sh_cfg, def_side, rng_shadow.next())
+                                };
+                                step_adaptive_v4(
+                                    &mut sh_bs,
+                                    dex,
+                                    &bel_def,
+                                    &obss[def_side],
+                                    shadow_cap,
+                                );
+                                let (dist, _) = extract_search_policy(&sh_bs);
+                                for (ch, p) in dist {
+                                    *pred_map.entry(ch).or_insert(0.0) += p / (n_worlds as f64);
+                                }
+                            }
+                            let mut pred_dist: Vec<(SearchChoice, f64)> = pred_map.into_iter().collect();
+                            let psum: f64 = pred_dist.iter().map(|x| x.1).sum();
+                            if psum > 1e-12 {
+                                for x in &mut pred_dist {
+                                    x.1 /= psum;
+                                }
+                            }
+                            if let Some(dc) = def_choice {
+                                let top_pred = pred_dist
+                                    .iter()
+                                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                                    .map(|x| x.0);
+                                if top_pred == Some(dc) {
+                                    pred_top1_hits += 1;
+                                }
+                                let p_on_actual = pred_dist
+                                    .iter()
+                                    .find(|&&(c, _)| c == dc)
+                                    .map(|x| x.1)
+                                    .unwrap_or(0.0);
+                                pred_prob_sum += p_on_actual;
+                            }
+
+                            // Step 2b: Attacker runs UCB1 Best-Response forcing Defender reply ~ pred_dist!
+                            let pos_att = lps[att_side]
+                                .position(dex, &mut bel_att, &obss[att_side], &mut rng_att)
+                                .unwrap();
+                            let cfg = RmConfig {
+                                iterations: br_iters,
+                                rule: SelRule::Ucb,
+                                c: 0.4,
+                                settlement: LeafSettlementMode::CfValuePuct,
+                                ..Default::default()
+                            };
+                            let mut bs = BlindSearch::from_observation(
+                                &pos_att,
+                                dex,
+                                cfg,
+                                att_side,
+                                rng_att.next(),
+                            );
+                            let (elig, _) = bs.root_policy_evidence();
+                            let elig_idxs: Vec<usize> = (0..bs.actions().len())
+                                .filter(|&i| elig[i])
+                                .collect();
+                            if elig_idxs.len() <= 1 || pred_dist.is_empty() {
+                                Some(
+                                    elig_idxs
+                                        .first()
+                                        .map(|&i| bs.actions()[i])
+                                        .unwrap_or(att_legal[0]),
+                                )
+                            } else {
+                                let k_el = elig_idxs.len();
+                                let mut br_n = vec![0u32; k_el];
+                                let mut br_w = vec![0.0f64; k_el];
+                                let mut br_rng = SplitMix64::new(rng_att.next());
+                                const BR_CHECK: u32 = 13_500;
+                                let mut prev_lead: Option<(u32, usize)> = None;
+                                for it in 1..=br_iters {
+                                    let pick_k = if (it as usize) <= k_el {
+                                        (it as usize) - 1
+                                    } else {
+                                        let ln_t = f64::from(it - 1).ln();
+                                        let mut best_k = 0usize;
+                                        let mut best_u = f64::NEG_INFINITY;
+                                        for kk in 0..k_el {
+                                            let nk = f64::from(br_n[kk]);
+                                            let u = (br_w[kk] / nk) + 0.4 * (ln_t / nk).sqrt();
+                                            if u > best_u {
+                                                best_u = u;
+                                                best_k = kk;
+                                            }
+                                        }
+                                        best_k
+                                    };
+                                    let my_idx = elig_idxs[pick_k];
+                                    let reply = sample_dist(&pred_dist, &mut br_rng).unwrap();
+                                    let r0 = bs.step_forced_joint(
+                                        dex,
+                                        &bel_att,
+                                        &obss[att_side],
+                                        my_idx,
+                                        reply,
+                                    );
+                                    let r_mine = if att_side == 0 { r0 } else { 1.0 - r0 };
+                                    br_n[pick_k] += 1;
+                                    br_w[pick_k] += r_mine;
+
+                                    // Early stop identically to adaptive budget once BR leader is clear.
+                                    if it < br_iters && it % BR_CHECK == 0 && it >= 2 * BR_CHECK {
+                                        let lead = (0..k_el)
+                                            .max_by_key(|&kk| br_n[kk])
+                                            .unwrap();
+                                        let ml = br_w[lead] / f64::from(br_n[lead].max(1));
+                                        let clear = (0..k_el).all(|kk| {
+                                            kk == lead
+                                                || (br_n[kk] > 0
+                                                    && br_n[kk] < (br_n[lead] / 8).max(4)
+                                                    && ml - (br_w[kk] / f64::from(br_n[kk])) >= 0.01)
+                                        });
+                                        if clear && prev_lead == Some((it - BR_CHECK, lead)) {
+                                            break;
+                                        }
+                                        prev_lead = if clear { Some((it, lead)) } else { None };
+                                    }
+                                }
+                                let best_k = (0..k_el)
+                                    .max_by(|&a, &b| {
+                                        let ma = br_w[a] / f64::from(br_n[a].max(1));
+                                        let mb = br_w[b] / f64::from(br_n[b].max(1));
+                                        ma.total_cmp(&mb)
+                                    })
+                                    .unwrap();
+                                Some(bs.actions()[elig_idxs[best_k]])
+                            }
+                        };
+
+                        let mut joint = [None, None];
+                        joint[def_side] = def_choice;
+                        joint[att_side] = att_choice;
+                        if b.apply_choices(dex, joint).is_err() {
+                            break;
+                        }
+                    }
+
+                    let p1_score = match b.outcome() {
+                        Some(Outcome::P1Win) => 1.0,
+                        Some(Outcome::P2Win) => 0.0,
+                        _ => 0.5,
+                    };
+                    let att_score = if att_is_p1 { p1_score } else { 1.0 - p1_score };
+                    loc.push(BrGameOut {
+                        game_idx: gi,
+                        pair_idx: pi,
+                        att_is_p1,
+                        att_score,
+                        turns: b.turn,
+                        turn_cap: turn_cap_hit,
+                        contested_turns,
+                        def_mixed_turns,
+                        pred_top1_hits,
+                        pred_prob_sum,
+                    });
+                }
+                loc
+            }));
+        }
+        let mut merged = Vec::with_capacity(total_games);
+        for h in hs {
+            merged.extend(h.join().unwrap());
+        }
+        merged
+    });
+
+    let by_idx: HashMap<usize, BrGameOut> = results.into_iter().map(|r| (r.game_idx, r)).collect();
+    if let Some(ref op) = out_path {
+        if let Some(parent) = op.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+        }
+        let mut f = BufWriter::new(File::create(op).unwrap());
+        for pi in pair_start..total_pairs {
+            for gi in [pi * 2, pi * 2 + 1] {
+                let g = &by_idx[&gi];
+                let row = json!({
+                    "game_idx": g.game_idx,
+                    "pair_idx": g.pair_idx,
+                    "att_is_p1": g.att_is_p1,
+                    "att_score": g.att_score,
+                    "turns": g.turns,
+                    "turn_cap": g.turn_cap,
+                    "contested_turns": g.contested_turns,
+                    "def_mixed_turns": g.def_mixed_turns,
+                    "pred_top1_hits": g.pred_top1_hits,
+                    "pred_prob_sum": g.pred_prob_sum,
+                });
+                serde_json::to_writer(&mut f, &row).unwrap();
+                writeln!(f).unwrap();
+            }
+        }
+        f.flush().unwrap();
+    }
+
+    let mut pair_scores = Vec::with_capacity(pairs);
+    let (mut wins, mut losses, mut ties, mut ct, mut mt, mut hits) = (0usize, 0usize, 0usize, 0u64, 0u64, 0u64);
+    let mut psum = 0.0f64;
+    for pi in pair_start..total_pairs {
+        let g0 = &by_idx[&(pi * 2)];
+        let g1 = &by_idx[&(pi * 2 + 1)];
+        pair_scores.push(0.5 * (g0.att_score + g1.att_score));
+        for g in [g0, g1] {
+            if g.att_score == 1.0 {
+                wins += 1;
+            } else if g.att_score == 0.0 {
+                losses += 1;
+            } else {
+                ties += 1;
+            }
+            ct += u64::from(g.contested_turns);
+            mt += u64::from(g.def_mixed_turns);
+            hits += u64::from(g.pred_top1_hits);
+            psum += g.pred_prob_sum;
+        }
+    }
+    let (mean, lo, hi) = bootstrap_ci(&pair_scores, seed);
+    let ct_f = ct.max(1) as f64;
+    println!(
+        "{}",
+        json!({
+            "cmd": "br-duel",
+            "br_mode": br_mode,
+            "pairs": pairs,
+            "games": total_games,
+            "att_wins": wins,
+            "att_losses": losses,
+            "ties": ties,
+            "att_score": r4(mean),
+            "ci95": [r4(lo), r4(hi)],
+            "att_elo": (elo_diff(mean) * 10.0).round() / 10.0,
+            "contested_turns": ct,
+            "def_mix_rate": r4(mt as f64 / ct_f),
+            "pred_top1_hit_rate": r4(hits as f64 / ct_f),
+            "pred_prob_on_actual": r4(psum / ct_f),
+            "wall_s": r2(t0.elapsed().as_secs_f64()),
+        })
+    );
+}
+
+fn dispatch_subcmd(dex: &Dex, args: &[String]) {
+    match args.first().map(|s| s.as_str()) {
+        Some("duel") => run_duel(dex, &args[1..]),
+        Some("endgame-audit") => run_endgame_audit(dex, &args[1..]),
+        Some("br-duel") => run_br_duel(dex, &args[1..]),
+        other => panic!(
+            "unknown subcommand {:?} (expected duel | endgame-audit | br-duel | run-spec)",
+            other
+        ),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dex = load_dex();
+    if args.first().map(|s| s.as_str()) == Some("run-spec") {
+        let spec_path = args.get(1).expect("run-spec requires <spec.json>");
+        let txt = std::fs::read_to_string(spec_path)
+            .unwrap_or_else(|e| panic!("read spec {spec_path}: {e}"));
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        let mut full: Vec<String> = v["args"]
+            .as_array()
+            .expect("spec.args array")
+            .iter()
+            .map(|x| x.as_str().expect("arg str").to_string())
+            .collect();
+        full.extend_from_slice(&args[2..]);
+        dispatch_subcmd(&dex, &full);
+    } else {
+        dispatch_subcmd(&dex, &args);
+    }
+}
