@@ -640,6 +640,314 @@ pub fn solve_bayesian_equilibrium_with_priors(
 /// Extended Stage-2 Bayesian equilibrium result returning the exact per-type opponent equilibrium
 /// distribution `y*(t, j)`, active columns, and unblocked search-guidance values for all eligible
 /// own actions while keeping readout LCB gating strictly free of 1-ply prior pseudo-counts.
+pub(crate) const EQ_VISIT_CAP: u32 = 2048;
+
+/// Extended Bayesian root equilibrium solver with two opt-in fixes:
+/// - `smooth_search_q`: caps the LP row admission threshold at `EQ_VISIT_CAP = 2048`
+///   (`min_own_v = min_equilibrium_visits(max_v).min(2048)`), creating a one-way latch:
+///   below `16,384` leader visits it is 100% bit-identical to baseline (preserving early
+///   optimistic exploration of deep moves), and once any challenger reaches `2,048` visits
+///   it stays permanently admitted to the `KAPPA_CELL = 64` LP instead of being repeatedly
+///   ejected as `max_v / 8` rises, eliminating the `1/8` UCB1 limit-cycle oscillation.
+/// - `admit_verified_cols`: also admits any opponent reply `j` explicitly verified
+///   `>= 24` times (per-type or pooled) across every LP-admitted row, preventing
+///   decoupled-UCB1 column starvation from hiding fatal counters during mix overrides.
+///
+/// When both flags are `false`, delegates verbatim to `solve_bayesian_equilibrium_with_priors`
+/// (0-ULP bit-identical).
+pub fn solve_bayesian_equilibrium_ext(
+    eligible: &[bool],
+    global_visits: &[u32],
+    global_means: &[f64],
+    types: &[RootType],
+    pooled_priors: &[Vec<RootCell>],
+    smooth_search_q: bool,
+    admit_verified_cols: bool,
+) -> Option<(BayesianEquilibrium, Vec<f64>)> {
+    if !smooth_search_q && !admit_verified_cols {
+        let eq = solve_bayesian_equilibrium_with_priors(
+            eligible,
+            global_visits,
+            global_means,
+            types,
+            pooled_priors,
+        )?;
+        let sq = eq.action_values.clone();
+        return Some((eq, sq));
+    }
+    let k_total = eligible.len();
+    if k_total == 0
+        || global_visits.len() != k_total
+        || global_means.len() != k_total
+        || types.is_empty()
+    {
+        return None;
+    }
+    let all_elig: Vec<usize> = (0..k_total).filter(|&i| eligible[i]).collect();
+    if all_elig.is_empty() {
+        return None;
+    }
+    let singleton_result = |only: usize| {
+        let mut policy = vec![0.0; k_total];
+        policy[only] = 1.0;
+        let v = global_means[only];
+        let eq = BayesianEquilibrium {
+            policy,
+            action_values: global_means.to_vec(),
+            pure_guarantees: global_means.to_vec(),
+            equilibrium_value: v,
+            override_value: v,
+            best_pure_value: v,
+            best_pure_action: only,
+        };
+        let sq = eq.action_values.clone();
+        (eq, sq)
+    };
+    if all_elig.len() == 1 {
+        return Some(singleton_result(all_elig[0]));
+    }
+    let max_v = all_elig
+        .iter()
+        .map(|&i| global_visits[i])
+        .max()
+        .unwrap_or(0);
+    let min_own_v = if smooth_search_q {
+        min_equilibrium_visits(max_v).min(EQ_VISIT_CAP).min(max_v)
+    } else {
+        min_equilibrium_visits(max_v)
+    };
+    let mut actions: Vec<usize> = all_elig
+        .iter()
+        .copied()
+        .filter(|&i| global_visits[i] >= min_own_v)
+        .collect();
+    if actions.len() == 1 {
+        return Some(singleton_result(actions[0]));
+    }
+    if actions.is_empty() {
+        actions = all_elig.clone();
+    }
+    let n = actions.len();
+
+    let mut raw_worlds: Vec<(f64, usize, Vec<f64>, Vec<f64>)> = Vec::with_capacity(types.len());
+    let mut total_weight = 0.0_f64;
+
+    for (t_idx, t) in types.iter().enumerate() {
+        let m = t.replies;
+        if t.samples == 0 || m == 0 || t.cells.is_empty() {
+            continue;
+        }
+        let mut cell_n = vec![0u32; n * m];
+        let mut cell_w = vec![0.0f64; n * m];
+        let mut row_n = vec![0u32; n];
+        let mut row_w = vec![0.0f64; n];
+        let mut col_n = vec![0u32; m];
+        let mut col_w = vec![0.0f64; m];
+        let mut world_n = 0u32;
+        let mut world_w = 0.0f64;
+
+        for cell in &t.cells {
+            if cell.reply >= m || cell.samples == 0 || !cell.mean.is_finite() {
+                continue;
+            }
+            let Some(r) = actions.iter().position(|&own| own == cell.own) else {
+                continue;
+            };
+            let s = cell.samples;
+            let w = f64::from(s) * cell.mean.clamp(0.0, 1.0);
+            cell_n[r * m + cell.reply] += s;
+            cell_w[r * m + cell.reply] += w;
+            row_n[r] += s;
+            row_w[r] += w;
+            col_n[cell.reply] += s;
+            col_w[cell.reply] += w;
+            world_n += s;
+            world_w += w;
+        }
+        if world_n == 0 {
+            continue;
+        }
+        let mut prior_n = vec![0u32; n * m];
+        let mut prior_mean = vec![0.0f64; n * m];
+        if let Some(priors) = pooled_priors.get(t_idx) {
+            for cell in priors {
+                if cell.reply >= m || cell.samples == 0 || !cell.mean.is_finite() {
+                    continue;
+                }
+                if let Some(r) = actions.iter().position(|&own| own == cell.own) {
+                    prior_n[r * m + cell.reply] = cell.samples;
+                    prior_mean[r * m + cell.reply] = cell.mean.clamp(0.0, 1.0);
+                }
+            }
+        }
+        let world_mean = world_w / f64::from(world_n);
+        let max_col_n = col_n.iter().copied().max().unwrap_or(0);
+        let min_col_n = (world_n / (2 * m as u32))
+            .max(max_col_n / 5)
+            .clamp(4, 96)
+            .min(max_col_n);
+        let mut active_cols: Vec<usize> = (0..m)
+            .filter(|&j| {
+                if col_n[j] >= min_col_n {
+                    return true;
+                }
+                if admit_verified_cols && col_n[j] > 0 {
+                    return (0..n).all(|r| cell_n[r * m + j].max(prior_n[r * m + j]) >= 24);
+                }
+                false
+            })
+            .collect();
+        if active_cols.is_empty() {
+            active_cols = (0..m).filter(|&j| col_n[j] > 0).collect();
+        }
+        if active_cols.is_empty() {
+            continue;
+        }
+        let m_act = active_cols.len();
+        let mut values = vec![0.5f64; n * m_act];
+        let mut lcb_values = vec![0.0f64; n * m_act];
+        const KAPPA_ROW: f64 = 16.0;
+        const KAPPA_COL: f64 = 8.0;
+        const KAPPA_CELL: f64 = 64.0;
+        const KAPPA_LCB: f64 = 8.0;
+        for r in 0..n {
+            let own = actions[r];
+            let g_mean = global_means[own].clamp(0.0, 1.0);
+            let mu_row = (row_w[r] + KAPPA_ROW * g_mean) / (f64::from(row_n[r]) + KAPPA_ROW);
+            for (c_idx, &j) in active_cols.iter().enumerate() {
+                let mu_col =
+                    (col_w[j] + KAPPA_COL * world_mean) / (f64::from(col_n[j]) + KAPPA_COL);
+                let col_delta = mu_col - world_mean;
+                let additive_prior = (mu_row + col_delta).clamp(0.0, 1.0);
+                let p_n = f64::from(prior_n[r * m + j]);
+                let mu_prior = if p_n > 0.0 {
+                    let pooled_val = prior_mean[r * m + j].clamp(0.0, 1.0);
+                    (p_n * pooled_val + 8.0 * additive_prior) / (p_n + 8.0)
+                } else {
+                    additive_prior
+                };
+                let cn = f64::from(cell_n[r * m + j]);
+                let cw = cell_w[r * m + j];
+                values[r * m_act + c_idx] = (cw + KAPPA_CELL * mu_prior) / (cn + KAPPA_CELL);
+
+                let lcb_est = (cw + KAPPA_LCB * mu_prior) / (cn + KAPPA_LCB);
+                let eff_n = cn + 0.25 * p_n;
+                let se = (lcb_est * (1.0 - lcb_est) / (eff_n + 1.0)
+                    + 0.25 / (eff_n + 1.0).powi(2))
+                .sqrt();
+                lcb_values[r * m_act + c_idx] = (lcb_est - se).clamp(0.0, 1.0);
+            }
+        }
+        let w_k = f64::from(world_n);
+        total_weight += w_k;
+        raw_worlds.push((w_k, m_act, values, lcb_values));
+    }
+
+    if raw_worlds.is_empty() || total_weight <= 0.0 {
+        return None;
+    }
+
+    let mut type_matrices: Vec<TypeMatrix> = Vec::with_capacity(raw_worlds.len());
+    let mut lcb_type_matrices: Vec<TypeMatrix> = Vec::with_capacity(raw_worlds.len());
+    for (w_k, replies, values, lcb_values) in raw_worlds {
+        let weight = w_k / total_weight;
+        type_matrices.push(TypeMatrix {
+            weight,
+            replies,
+            values,
+        });
+        lcb_type_matrices.push(TypeMatrix {
+            weight,
+            replies,
+            values: lcb_values,
+        });
+    }
+
+    let mut pure_guarantees = global_means.to_vec();
+    for (&own, pg) in actions.iter().zip(row_pure_guarantees(&type_matrices, n)) {
+        pure_guarantees[own] = pg;
+    }
+    let best_pure_sub = (0..n)
+        .max_by(|&a, &b| {
+            pure_guarantees[actions[a]]
+                .total_cmp(&pure_guarantees[actions[b]])
+                .then_with(|| global_visits[actions[a]].cmp(&global_visits[actions[b]]))
+                .then_with(|| actions[b].cmp(&actions[a]))
+        })
+        .unwrap_or(0);
+    let best_pure_action = actions[best_pure_sub];
+    let best_pure_value = pure_guarantees[best_pure_action];
+
+    let col_sol = solve_bayesian_columns(&type_matrices, n, Some(best_pure_sub), false)?;
+    let BayesianColumnSolution {
+        x: best_x,
+        y: best_y,
+        columns,
+        col_replies: _,
+        used_cols: best_cols_len,
+    } = col_sol;
+
+    let mut action_values = pure_guarantees.clone();
+    if best_y.len() == best_cols_len && best_cols_len <= columns.len() {
+        let y_sum: f64 = best_y.iter().map(|&y| y.max(0.0)).sum();
+        if y_sum > 0.0 {
+            for (r, &own) in actions.iter().enumerate() {
+                let eq_v: f64 = (0..best_cols_len)
+                    .map(|c| (best_y[c].max(0.0) / y_sum) * columns[c][r])
+                    .sum();
+                action_values[own] = 0.5 * eq_v + 0.5 * pure_guarantees[own];
+            }
+        }
+    }
+
+    let max_p = best_x.iter().copied().fold(0.0_f64, f64::max);
+    let mut purified_x: Vec<f64> = best_x
+        .iter()
+        .map(|&p| if p >= 0.05 * max_p { p } else { 0.0 })
+        .collect();
+    let p_sum: f64 = purified_x.iter().sum();
+    if p_sum > 0.0 {
+        purified_x.iter_mut().for_each(|p| *p /= p_sum);
+    } else {
+        purified_x = vec![0.0; n];
+        purified_x[best_pure_sub] = 1.0;
+    }
+
+    let eq_guarantee = guarantee(&type_matrices, &purified_x);
+    let mut policy = vec![0.0; k_total];
+    let eq = if eq_guarantee > best_pure_value + 0.005 {
+        let override_value = guarantee(&lcb_type_matrices, &purified_x);
+        for (r, &own) in actions.iter().enumerate() {
+            policy[own] = purified_x[r];
+        }
+        BayesianEquilibrium {
+            policy,
+            action_values,
+            pure_guarantees,
+            equilibrium_value: eq_guarantee,
+            override_value,
+            best_pure_value,
+            best_pure_action,
+        }
+    } else {
+        policy[best_pure_action] = 1.0;
+        let mut pure_policy = vec![0.0; n];
+        pure_policy[best_pure_sub] = 1.0;
+        let override_value = guarantee(&lcb_type_matrices, &pure_policy);
+        BayesianEquilibrium {
+            policy,
+            action_values,
+            pure_guarantees,
+            equilibrium_value: best_pure_value,
+            override_value,
+            best_pure_value,
+            best_pure_action,
+        }
+    };
+    let sq = eq.action_values.clone();
+    Some((eq, sq))
+}
+
 #[derive(Clone, Debug)]
 pub struct Stage2BayesianEquilibrium {
     pub eq: BayesianEquilibrium,

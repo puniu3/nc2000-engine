@@ -120,6 +120,12 @@ pub struct RmConfig {
     pub solve_sweeps: u32,
     /// Leaf tactical settlement & evaluation mode.
     pub settlement: crate::accounting::LeafSettlementMode,
+    /// Evaluate `bayesian_row_q` smoothly across all eligible actions (removing the
+    /// `max_v / 8` UCB1 discontinuity and singleton jump).
+    pub smooth_search_q: bool,
+    /// Zero-tax on-demand verification of sparse opponent replies right before firing
+    /// a root Bayesian equilibrium override (`override_value > pure_guarantee + 0.02`).
+    pub verify_mix_override: bool,
 }
 
 impl RmConfig {
@@ -146,6 +152,8 @@ impl Default for RmConfig {
             hp_buckets: 16,
             solve_sweeps: 2000,
             settlement: crate::accounting::LeafSettlementMode::CfValuePuct,
+            smooth_search_q: false,
+            verify_mix_override: false,
         }
     }
 }

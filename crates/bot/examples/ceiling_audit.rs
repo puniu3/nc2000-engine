@@ -109,7 +109,11 @@ fn step_adaptive_v4(
         if done < cap && done % INTERVAL == 0 {
             let (elig, _) = search.root_policy_evidence();
             let visits = search.visits();
-            let means = search.means();
+            let means = if search.uses_smooth_search_q() {
+                search.root_search_q()
+            } else {
+                search.means()
+            };
             let cand = (0..visits.len())
                 .filter(|&i| elig[i])
                 .max_by_key(|&i| visits[i])
@@ -126,6 +130,17 @@ fn step_adaptive_v4(
                             return None;
                         }
                     }
+                    if search.uses_smooth_search_q() {
+                        if let Some(eq) = search.bayesian_equilibrium() {
+                            if leader < eq.pure_guarantees.len()
+                                && eq.override_value
+                                    > eq.pure_guarantees[leader] + MIN_MIX_MARGIN
+                                && eq.policy[leader] < 0.99
+                            {
+                                return None;
+                            }
+                        }
+                    }
                     let ch = search.actions()[leader];
                     (search.best() == Some(ch)).then_some(ch)
                 });
@@ -135,6 +150,7 @@ fn step_adaptive_v4(
             prev = cand.map(|c| (done, c));
         }
     }
+    search.verify_mixed_override(dex, belief, obs);
     done
 }
 
@@ -301,6 +317,34 @@ fn build_arm(
             rule: SelRule::Ucb,
             c: 0.4,
             settlement: LeafSettlementMode::CfValuePuct,
+            ..Default::default()
+        };
+        let mut ag = BlindAgent::new(cfg, pool.clone(), None, seed);
+        if adaptive {
+            ag = ag.with_adaptive_battle_budget();
+        }
+        if let Some(p) = pol_own {
+            ag = ag.with_own_preview_policy(p);
+        }
+        Box::new(ag)
+    } else if let Some((prefix, rest)) = spec
+        .strip_prefix("v4-b:")
+        .map(|r| ("b", r))
+        .or_else(|| spec.strip_prefix("v4-a:").map(|r| ("a", r)))
+        .or_else(|| spec.strip_prefix("v4-ab:").map(|r| ("ab", r)))
+    {
+        let (iters, adaptive) = if rest == "adaptive" {
+            (BATTLE_CAP, true)
+        } else {
+            (rest.parse::<u32>().expect("bad v4-ab iters"), false)
+        };
+        let cfg = RmConfig {
+            iterations: iters,
+            rule: SelRule::Ucb,
+            c: 0.4,
+            settlement: LeafSettlementMode::CfValuePuct,
+            smooth_search_q: prefix.contains('b'),
+            verify_mix_override: prefix.contains('a'),
             ..Default::default()
         };
         let mut ag = BlindAgent::new(cfg, pool.clone(), None, seed);
@@ -1708,6 +1752,8 @@ fn run_trace_selfplay(dex: &Dex, args: &[String]) {
     let games: usize = flag("--games").map_or(24, |v| v.parse().unwrap());
     let preview_iters: u32 = flag("--preview-iters").map_or(720_000, |v| v.parse().unwrap());
     let battle_cap: u32 = flag("--battle-cap").map_or(BATTLE_CAP, |v| v.parse().unwrap());
+    let smooth_q = args.iter().any(|a| a == "--smooth-q");
+    let verify_mix = args.iter().any(|a| a == "--verify-mix");
     let seed: u64 = flag("--seed").map_or(2026112901, |v| v.parse().unwrap());
     let threads: usize = flag("--threads").map_or(10, |v| v.parse().unwrap()).max(1);
     let max_turns: u16 = flag("--max-turns").map_or(200, |v| v.parse().unwrap());
@@ -1805,6 +1851,8 @@ fn run_trace_selfplay(dex: &Dex, args: &[String]) {
                                 rule: SelRule::Ucb,
                                 c: 0.4,
                                 settlement: LeafSettlementMode::CfValuePuct,
+                                smooth_search_q: smooth_q,
+                                verify_mix_override: verify_mix,
                                 ..Default::default()
                             };
                             let mut bs = BlindSearch::from_observation(
@@ -2386,6 +2434,8 @@ fn run_inspect_root(dex: &Dex, args: &[String]) {
     let target_step: usize = flag("--step-idx").expect("--step-idx required").parse().unwrap();
     let target_side: usize = flag("--side").expect("--side required").parse().unwrap();
     let battle_cap: u32 = flag("--battle-cap").map_or(BATTLE_CAP, |v| v.parse().unwrap());
+    let smooth_q = args.iter().any(|a| a == "--smooth-q");
+    let verify_mix = args.iter().any(|a| a == "--verify-mix");
     let seed: u64 = flag("--seed").map_or(2026112901, |v| v.parse().unwrap());
 
     let root = repo_root();
@@ -2465,6 +2515,8 @@ fn run_inspect_root(dex: &Dex, args: &[String]) {
         rule: SelRule::Ucb,
         c: 0.4,
         settlement: LeafSettlementMode::CfValuePuct,
+        smooth_search_q: smooth_q,
+        verify_mix_override: verify_mix,
         ..Default::default()
     };
     let mut bs = BlindSearch::from_observation(&pos, dex, cfg, target_side, rng.next());

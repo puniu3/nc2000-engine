@@ -362,6 +362,9 @@ impl ImperfectInfoCore {
             } else {
                 bs.step(dex, &g.belief, &g.observer, cfg.iterations);
             }
+            if !is_preview {
+                bs.verify_mixed_override(dex, &g.belief, &g.observer);
+            }
             bs.best()
                 .expect("search called with a non-empty choice list")
         };
@@ -975,6 +978,7 @@ pub struct BlindSearch {
     planned_obs_rev: Option<u64>,
     max_worlds_override: Option<usize>,
     bayesian_row_q: Option<Vec<f64>>,
+    verified_mix: bool,
     turn_cap: u16,
     side: usize,
     /// The public own-side choice list — the information-set root.
@@ -1222,6 +1226,7 @@ impl BlindSearch {
             planned_obs_rev: None,
             max_worlds_override: None,
             bayesian_row_q: None,
+            verified_mix: false,
             turn_cap,
             side,
             my_n: vec![0; my_acts.len()],
@@ -2136,8 +2141,8 @@ impl BlindSearch {
             self.cfg.settlement = crate::accounting::LeafSettlementMode::LegacyRollout;
         }
         if !self.is_preview() && self.done >= 512 && self.done % 256 == 0 {
-            if let Some(eq) = self.bayesian_equilibrium() {
-                self.bayesian_row_q = Some(eq.action_values);
+            if let Some((_, sq)) = self.bayesian_equilibrium_with_search_q() {
+                self.bayesian_row_q = Some(sq);
             }
         }
         let (world, root, type_index, pick) = self.next_determinized_world(dex, belief, obs);
@@ -2344,8 +2349,8 @@ impl BlindSearch {
             );
         }
         if !self.is_preview() && self.done >= 4096 && self.done % 512 == 0 {
-            if let Some(eq) = self.bayesian_equilibrium() {
-                self.bayesian_row_q = Some(eq.action_values);
+            if let Some((_, sq)) = self.bayesian_equilibrium_with_search_q() {
+                self.bayesian_row_q = Some(sq);
             }
         }
         let (world, root, type_index, pick) = self.next_determinized_world(dex, belief, obs);
@@ -3147,7 +3152,148 @@ impl BlindSearch {
         unreachable!("non-preview roots return above")
     }
 
+    pub fn uses_smooth_search_q(&self) -> bool {
+        self.cfg.smooth_search_q
+    }
+
+    pub fn root_search_q(&self) -> Vec<f64> {
+        self.bayesian_row_q.clone().unwrap_or_else(|| self.means())
+    }
+
+    /// Zero-tax on-demand verification right before firing a mixed/rival override:
+    /// no-op (`0` iters) unless `cfg.verify_mix_override` is enabled AND the current
+    /// root is `Normal` with `eq.override_value > eq.pure_guarantees[base_idx] + MIN_MIX_MARGIN`.
+    /// When triggered (~5% of turns), runs up to 768 targeted forced-joint probes over
+    /// sparse `(support_own, opp_reply)` pairs so starved fatal replies (e.g. Cloyster
+    /// `Ice Beam` vs Zapdos) are observed before committing a mixed override.
+    pub fn verify_mixed_override(&mut self, dex: &Dex, belief: &Belief, obs: &Observer) -> u32 {
+        if !self.cfg.verify_mix_override
+            || self.verified_mix
+            || self.is_preview()
+            || self.done < 512
+            || self.nodes.is_empty()
+        {
+            return 0;
+        }
+        let Some(info) = self.endgame_analysis() else {
+            return 0;
+        };
+        if !matches!(info.regime, crate::endgame_root::EndgameRegime::Normal) {
+            return 0;
+        }
+        let base_idx = info.chosen_idx;
+        let Some(eq) = self.bayesian_equilibrium() else {
+            return 0;
+        };
+        if base_idx >= eq.pure_guarantees.len()
+            || eq.override_value <= eq.pure_guarantees[base_idx] + crate::root_policy::MIN_MIX_MARGIN
+        {
+            return 0;
+        }
+        let eligible = self.eligible_flags();
+        let (_, eff_n) = self.effective_visits(|i| eligible[i]);
+        let max_v = (0..self.my_acts.len())
+            .filter(|&i| eligible[i])
+            .map(|i| eff_n[i])
+            .max()
+            .unwrap_or(0);
+        let min_own_v = if self.cfg.smooth_search_q {
+            crate::root_policy::min_equilibrium_visits(max_v)
+                .min(crate::root_policy::EQ_VISIT_CAP)
+                .min(max_v)
+        } else {
+            crate::root_policy::min_equilibrium_visits(max_v)
+        };
+        let mut verify_rows: Vec<usize> = (0..self.my_acts.len())
+            .filter(|&i| eligible[i] && (eff_n[i] >= min_own_v || eq.policy[i] >= 0.05 || i == base_idx))
+            .collect();
+        verify_rows.sort_unstable();
+        verify_rows.dedup();
+        if verify_rows.len() < 2 {
+            return 0;
+        }
+
+        const MAX_VERIFY_ITERS: u32 = 1024;
+        const TARGET_LOCAL_N: u32 = 48;
+        const TARGET_POOLED_N: u32 = 64;
+        let mut spent = 0u32;
+        let mut satisfied_streak = 0u32;
+
+        while spent < MAX_VERIFY_ITERS {
+            let (world, root, type_index, pick) = self.next_determinized_world(dex, belief, obs);
+            let opp = 1 - self.side;
+            let opp_acts = self.nodes[root].acts[opp].clone();
+            let replies = opp_acts.len();
+            if replies == 0 {
+                satisfied_streak += 1;
+                if satisfied_streak >= 24 {
+                    break;
+                }
+                continue;
+            }
+            let total_late: u64 = self.root_types.iter().map(|t| u64::from(t.late_samples)).sum();
+            let use_late = total_late >= 512;
+            let stats = &self.root_types[type_index];
+            let src_cells = if use_late && stats.late_samples >= 16 {
+                &stats.late_cells
+            } else {
+                &stats.cells
+            };
+            let mut best_pair: Option<((u32, u32), usize, usize)> = None;
+            for &own in &verify_rows {
+                for (reply_idx, &opp_act) in opp_acts.iter().enumerate() {
+                    let local_n = src_cells
+                        .get(own * replies + reply_idx)
+                        .map_or(0, |&(n, _)| n);
+                    let pooled_n = self
+                        .joint_index
+                        .get(&(own, opp_act))
+                        .map_or(0, |&ji| self.joint[ji].2);
+                    if local_n >= TARGET_LOCAL_N || pooled_n >= TARGET_POOLED_N {
+                        continue;
+                    }
+                    let key = (local_n, pooled_n);
+                    if best_pair.map_or(true, |(bk, _, _)| key < bk) {
+                        best_pair = Some((key, own, reply_idx));
+                    }
+                }
+            }
+            let Some((_, own_pick, reply_pick)) = best_pair else {
+                satisfied_streak += 1;
+                if satisfied_streak >= 24 {
+                    break;
+                }
+                continue;
+            };
+            satisfied_streak = 0;
+            self.my_n[own_pick] += 1;
+            self.joint_probe_n[own_pick] += 1;
+            let mut force = [None, None];
+            force[self.side] = Some(own_pick);
+            force[opp] = Some(reply_pick);
+            let _ = pick;
+            let mut joint = [0usize; 2];
+            let r = self.run_world_iteration(dex, world, root, force, &mut joint, None, None, None);
+            self.record_joint(root, type_index, own_pick, joint, r);
+            self.my_w[own_pick] += if self.side == 0 { r } else { 1.0 - r };
+            self.done += 1;
+            spent += 1;
+        }
+
+        self.verified_mix = true;
+        if let Some((_, sq)) = self.bayesian_equilibrium_with_search_q() {
+            self.bayesian_row_q = Some(sq);
+        }
+        spent
+    }
+
     pub fn bayesian_equilibrium(&self) -> Option<crate::root_policy::BayesianEquilibrium> {
+        self.bayesian_equilibrium_with_search_q().map(|(eq, _)| eq)
+    }
+
+    fn bayesian_equilibrium_with_search_q(
+        &self,
+    ) -> Option<(crate::root_policy::BayesianEquilibrium, Vec<f64>)> {
         if self.is_preview() || self.root_types.is_empty() {
             return None;
         }
@@ -3249,12 +3395,14 @@ impl BlindSearch {
                 }
             }
         }
-        crate::root_policy::solve_bayesian_equilibrium_with_priors(
+        crate::root_policy::solve_bayesian_equilibrium_ext(
             &eligible,
             &eff_n,
             &means,
             &types,
             &pooled_priors,
+            self.cfg.smooth_search_q,
+            self.verified_mix,
         )
     }
 
