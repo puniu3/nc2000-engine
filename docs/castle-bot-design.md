@@ -49,7 +49,7 @@ To avoid maintaining two full research lines, Castle playing-strength optimizati
 
 1. **`PS.cgi` software default**: All 13 live PBS rooms (`C`–`O` on `psense.lib.net`) present `<input name="L_TURN" size="2" value="0">(０で制限無し）` and `<input name="TLIMIT" size="2" value="0">(０で制限無し）`. No room enforces a server-side turn limit; players enter `L_TURN` manually per match.
 2. **Community practice** (verified across `1,234` real PBS logs + official Castle manuals and tournament records):
-   - **Casual / free play (`野試合`, Discord rooms `C`–`H`)**: Default is `L_TURN = 0` (*Gym Leaders' Castle Manual* §2.1). Across `711` unique logs in [`data/pbs-castle-logs/`](../data/pbs-castle-logs/README.md), `9` of `10` games reaching turn 80 continued past turn 80 (up to `134` turns) and finished by normal KO.
+   - **Casual / free play (`野試合`, Discord rooms `C`–`H`)**: Default is `L_TURN = 0` (*Gym Leaders' Castle Manual* §2.1). Across `711` unique logs in `data/pbs-castle-logs/` (local, gitignored), `9` of `10` games reaching turn 80 continued past turn 80 (up to `134` turns) and finished by normal KO.
    - **Tournaments & weekly meetups (`翼門祭`, `突発対戦会`, BO3 practice)**: Manually set `L_TURN = 80` (`14 / 523` archived tournament games = `2.68%` hit turn-80 adjudication), which remains representable via explicit `"castle-tournament"` for historical replay / conformance verification.
 3. **Live empirical verification of `L_TURN = 0` on `psense.lib.net` Room K (`2026-11-23`)**:
    - Directly probed `http://psense.lib.net/PBS/_/K/PS.cgi` with `L_TURN = 0, TLIMIT = 0` through Turn `1,050` alternating switches and normal KO cleanup at **Turn `1,076`** (`LLOG.html` = `351,043` bytes, `1,077` `<hr>` separators).

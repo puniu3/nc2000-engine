@@ -11,9 +11,9 @@ Rust battle engine, imperfect-information search bot, and WebAssembly/Preact cli
 - **Operational Sleep Clause (`crates/engine/tests/sleep_clause.rs`)**: Normal engine, bot, solver, and WASM construction enforce operational sleep-forfeit: if a side already has a living sleeping Pokémon (including from Rest), an opponent action that inflicts sleep on that side causes immediate loss by the inflictor (curing berries, Encore, Metronome, or switches do not exempt it; Rest itself never forfeits). Freeze prevents a second freeze on the same side; one sleeping and one frozen Pokémon may coexist.
 - **PS reference parity (`crates/conformance`)**: Frozen PS fixtures (`fixtures/corpus-v1/`) use the older prevention-based Sleep Clause via `conformance::ps_reference_battle`. Every snapshot immediately following a log-growing choice must match PS bit-for-bit on state, `prngSeed` (Gen 5 64-bit LCG four-limb seed), and protocol log.
 - **Total-destructure drift guards**: `Battle::state_key*` (`crates/engine/src/battle/search.rs`) and `Belief::determinize` (`crates/bot/src/belief.rs`) destructure state structs exhaustively. Any new state field must fail compilation until classified for state hashing and public/hidden determinization.
-- **Compact replay & preview epochs (`crates/engine/src/replay.rs`, `crates/bot/src/compiled_preview.rs`, `web/vite.config.ts`)**:
-  - `replay::ENGINE_EPOCH` (`1`) tracks structural compatibility for compact `NC2-…` replays (`crates/conformance/tests/kifu.rs`, `crates/conformance/tests/replay.rs`).
-  - `compiled_preview::POLICY_EPOCH` (`"policy-v5"`) identifies policy compatibility for the server-side preview cache (`crates/wasm/src/preview_cache.rs`, `tools/preview-cache.js`) and evaluator builds (`web/vite.config.ts`). Browser Team Preview runs live search directly without a pre-baked table.
+- **2-axis compatibility epochs (`crates/engine/src/replay.rs`, `crates/bot/src/compiled_preview.rs`, `web/vite.config.ts`)**:
+  - `replay::ENGINE_EPOCH` tracks structural compatibility for compact `NC2-…` replays (`crates/conformance/tests/kifu.rs`, `crates/conformance/tests/replay.rs`).
+  - `compiled_preview::POLICY_EPOCH` / `CASTLE_POLICY_EPOCH` identify policy compatibility for the server-side preview cache (`crates/wasm/src/preview_cache.rs`, `tools/preview-cache.js`) and evaluator builds (`web/vite.config.ts`).
 
 ### 2. Imperfect-Information Search & Data Roles (`crates/bot`)
 - **Blind information policy**: Live Web search receives only the submitted own team and filtered player frames. Evaluation, PS play, native `BlindAgent`, and the legacy WASM facade reconstruct their search roots through the same protocol importer (`crates/bot/tests/suite/player_boundary.rs`). `ObservedPosition` restricts the product search API to reconstructed input; full-world research APIs remain explicit. Every candidate preserves the announced HP bucket, and root exclusions in `crates/bot/src/mask.rs` are strictly limited to turn-order-independent public and own-certain facts.
@@ -44,7 +44,7 @@ Rust battle engine, imperfect-information search bot, and WebAssembly/Preact cli
 
 ### Specifications & Reference Docs
 - Playing-strength architecture, measured-null ledger & open frontiers: [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md)
-- Team catalog, belief prior & Nash rebuild protocol: [`docs/TEAM-POOL-REBUILD-PLAN.md`](docs/TEAM-POOL-REBUILD-PLAN.md)
+- Team catalog & opponent prior architecture: [`docs/TEAM-POOL-REBUILD-PLAN.md`](docs/TEAM-POOL-REBUILD-PLAN.md)
 - Opt-in ladder priors (`BeliefPrior` & `PickPrior`): [`docs/community-belief-prior-design.md`](docs/community-belief-prior-design.md)
 - Gym Leader's Castle (`PS.cgi`) bot design decisions: [`docs/castle-bot-design.md`](docs/castle-bot-design.md)
 - Server-side preview cache specification: [`docs/PREVIEW-CACHE.md`](docs/PREVIEW-CACHE.md) (rendered by [`tools/render-preview-cache-doc.py`](tools/render-preview-cache-doc.py))
@@ -60,7 +60,7 @@ cargo test
 
 # WASM Node build + parity/contract suites (mirrors .github/workflows/pages.yml)
 crates/wasm/build.sh nodejs
-for suite in smoke determinism parity kifu fork solver endgame destiny-bond priority-heal residual-wait own-recovery-wait preview-cache; do
+for suite in smoke determinism parity kifu fork solver endgame destiny-bond priority-heal residual-wait own-recovery-wait preview-cache castle-ruleset; do
   node "crates/wasm/tests-node/$suite.js"
 done
 

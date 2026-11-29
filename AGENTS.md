@@ -1,23 +1,20 @@
 # Agent & Contributor Guide (`nc2000-engine`)
 
-## 1. Fast Build & Test Workflows
+Canonical invariants, codebase map, and full WASM/Web verification commands live in [`README.md`](README.md).
 
-- **Rust workspace (fast dev/test profile in `.cargo/config.toml`)**:
-  - `cargo t` (alias for `cargo test --workspace --lib --tests`, skipping 0-test doc-test discovery)
-  - `cargo test -p nc2000-engine` / `cargo test -p conformance` / `cargo test -p nc2000-bot`
-  - CI contract binaries preserved: `crates/engine/tests/sleep_clause.rs`, `crates/conformance/tests/kifu.rs`, `crates/conformance/tests/replay.rs`, `crates/conformance/tests/conformance_suite.rs`, and `crates/bot/tests/bot_suite.rs`.
-- **WASM & Web**:
-  - `crates/wasm/build.sh nodejs` + `for s in smoke determinism parity kifu fork solver endgame destiny-bond priority-heal residual-wait own-recovery-wait preview-cache; do node "crates/wasm/tests-node/$s.js"; done`
-  - `crates/wasm/build.sh && cd web && npm run build && npm run test:worker && npm run test:evaluate-worker && npm run test:policy && npm run test:e2e`
+## 1. Fast Local Workflows
 
-## 2. Epoch & Cache Versioning
+- Use `cargo t` (`.cargo/config.toml` alias for `cargo test --workspace --lib --tests`, skipping 0-test doc-test discovery) or crate-scoped `cargo test -p nc2000-engine` / `conformance` / `nc2000-bot`.
+- For WASM Node parity suites (`crates/wasm/tests-node/`) and Web/Playwright gates, follow [`README.md`](README.md#canonical-verification-commands) (which mirrors [`.github/workflows/pages.yml`](.github/workflows/pages.yml)).
 
-- **2-axis epoch tracking**:
-  - `ENGINE_EPOCH = 1` in `crates/engine/src/replay.rs` governs compact replay (`NC2-…`) and kifu structural compatibility; bump only on breaking mechanics or replay format changes.
-  - `POLICY_EPOCH = "policy-v5"` (`CASTLE_POLICY_EPOCH = "castle-policy-v5"`) in `crates/bot/src/compiled_preview.rs` governs server-side preview cache identity (`crates/wasm/src/preview_cache.rs`, `tools/preview-cache.js`) and evaluator build versioning (`web/vite.config.ts`). Browser Team Preview runs live search directly (no pre-baked preview table).
-- `tools/bundle-core-sdk.js` writes `dist/nc2000-core-sdk/engine-manifest.json` (untracked).
+## 2. 2-Axis Epoch Discipline
 
-## 3. Research & Strength Roadmap
+Keep literal epoch values in code only (do not hardcode them in docs):
 
-- Playing-strength architecture, measured-null dead ends, and open `81k` frontiers: see [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md).
+- Bump `replay::ENGINE_EPOCH` ([`crates/engine/src/replay.rs`](crates/engine/src/replay.rs)) only on breaking mechanics or `NC2-…` replay format changes.
+- Bump `compiled_preview::POLICY_EPOCH` / `CASTLE_POLICY_EPOCH` ([`crates/bot/src/compiled_preview.rs`](crates/bot/src/compiled_preview.rs)) when search or policy changes (governs server-side preview cache identity and evaluator builds).
+
+## 3. Playing-Strength & Source Hygiene
+
+- Current search/belief architecture, ceiling benchmarks, measured-null dead ends, and open frontiers: [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md).
 - Do NOT consult gitignored local scratch/archive directories (`findings/`, `tmp/`, `.git/sota/`) for current architecture or open bottlenecks; verify claims directly against [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md) and live code under `crates/`.

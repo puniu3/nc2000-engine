@@ -1,7 +1,5 @@
 # Repo-local Cargo build & test optimization profile.
-# Keeps Cargo.toml / Cargo.lock / crates/*/src byte-identical (preserving
-# compiled-preview-v1.json and M17E_SOLVER_BUILD_FINGERPRINT SHA-256 locks).
-# Also disables any broken global rustc-wrapper (e.g. sandboxed sccache os error 1).
+# Disables any broken global rustc-wrapper (e.g. sandboxed sccache os error 1).
 
 [build]
 rustc-wrapper = ""

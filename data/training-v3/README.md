@@ -3,7 +3,8 @@
 Implemented locally on 2026-11-03 after the owner's request to normalize the
 playable pool, align the prior and adversarially check every distributed spread.
 The original repair was local. The owner subsequently authorized deployment
-after [recomputing and verifying preview tables](../preview-training-v3/README.md).
+after recomputing and verifying the then-used preview tables (since retired in
+`ba9a2513` in favor of live `SteppedCfPreview` search).
 
 ## Policy
 
@@ -67,7 +68,7 @@ rosters. A legal played Rain Dance turn also verifies the original failure path.
 node tools/build-training-products.js
 cargo run --quiet -p nc2000-bot --example verify_training -- data/training-v3/verification.json
 node --test tools/normalize-training.test.js tools/optimize-low-attack.test.js
-cargo test -p nc2000-bot --test blind
+cargo test -p nc2000-bot --test bot_suite blind::
 ```
 
 Rebuilding must leave product bytes unchanged. The JS tests check the native
@@ -88,11 +89,10 @@ adversary detects the known old defects; their expectations were not weakened.
 ## Preview and measurement compatibility
 
 The original repair retired the old preview computations rather than relabeling
-their provenance. The [replacement bake](../preview-training-v3/README.md) now
-restores caching with freshly computed policies for the corrected sets and prior.
-It covers all 1,089 catalog pairs / 990 unique keys. Production worker verification
-checks both sides of every pair with zero online search, plus rejection controls
-for changed own sets, prior bytes and public opponent facts.
+their provenance. A replacement pre-baked table temporarily restored caching for
+the corrected sets and prior (`1,089` catalog pairs / `990` unique keys) before
+pre-baked preview tables were retired in `ba9a2513` in favor of live
+`CompactBattle` Team Preview search.
 
 Historical selection measurements and Nash weights retain their original
 fingerprints and are labelled not remeasured. Their numbers are not certified

@@ -1,6 +1,6 @@
 # Blind Product and Team-Pool Architecture (`team-pool-rebuild`)
 
-This document defines the three-role team-data architecture and offline build
+This document defines the two-role team-data architecture and offline build
 pipeline for blind play (`search-profiles.json`).
 
 ## Two distinct team-data roles
@@ -40,7 +40,7 @@ The offline pipeline is split into explicit versioned directories and tools:
    [`data/team-selection-v2/PROTOCOL.md`](../data/team-selection-v2/PROTOCOL.md),
    [`data/team-selection-v2/README.md`](../data/team-selection-v2/README.md), and
    [`data/meta-nash-v3/README.md`](../data/meta-nash-v3/README.md).
-4. **Product generation & verification (step 6)** (`tools/build-team-products-v2.js`, `tools/build-team-products-v3.js`):
+4. **Product generation & verification (step 6)** (`tools/build-team-products-v4.js`; historical `v2`/`v3`):
    Assembles the shipped catalog and checks memberships, canonical sets, draw
    weights, and prior/training alignment. Browser Team Preview now runs live
    search directly on `CompactBattle` (the former pre-baked `compiled-preview-v1.json`
@@ -48,10 +48,12 @@ The offline pipeline is split into explicit versioned directories and tools:
 
 ## Progress
 
-The blind rebuild (`c = 0.4`, unified catalog + broad opponent prior) and
-subsequent `training-v3` normalization and prior expansion are complete and live.
-For current artifact counts, fingerprints, and verification outputs, consult the
-authoritative data directories directly rather than duplicating snapshots here:
+The blind rebuild (`c = 0.4`, unified catalog + broad opponent prior),
+`training-v3` normalization, prior expansion, and `team-pool-v4` curation
+(10-shell equal-weight strong pool + 32-shell preserved environment) are
+complete and live. For current artifact counts, fingerprints, and verification
+outputs, consult the authoritative data directories directly rather than
+duplicating snapshots here:
 
 - Catalog: [`data/team-pool-v4/README.md`](../data/team-pool-v4/README.md)
 - Opponent prior: [`data/belief-pool-v3/README.md`](../data/belief-pool-v3/README.md)

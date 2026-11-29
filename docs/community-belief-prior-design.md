@@ -45,9 +45,9 @@
 
 ## 3. Code & Tooling Pointers
 
-- **Native parsers & belief integration**: [`crates/bot/src/prior.rs`](../crates/bot/src/prior.rs), [`crates/bot/src/pick_prior.rs`](../crates/bot/src/pick_prior.rs), [`crates/bot/src/belief.rs`](../crates/bot/src/belief.rs), [`crates/bot/src/blind.rs`](../crates/bot/src/blind.rs), [`crates/bot/src/import.rs`](../crates/bot/src/import.rs)
+- **Native parsers & belief integration**: [`crates/bot/src/prior.rs`](../crates/bot/src/prior.rs), [`crates/bot/src/pick_prior.rs`](../crates/bot/src/pick_prior.rs), [`crates/bot/src/belief.rs`](../crates/bot/src/belief.rs), [`crates/bot/src/blind.rs`](../crates/bot/src/blind.rs), [`crates/bot/src/preview_search.rs`](../crates/bot/src/preview_search.rs), [`crates/bot/src/import.rs`](../crates/bot/src/import.rs)
 - **WASM & Web wiring**: `setBeliefPrior` / `beliefPriorInfo` and `setPickPrior` / `pickPriorInfo` in [`crates/wasm/src/lib.rs`](../crates/wasm/src/lib.rs) and [`web/src/belief-prior.ts`](../web/src/belief-prior.ts) (`pinOpponent` clears installed priors).
 - **Showdown client CLI flags**: `tools/ps-client.js --belief-prior <FILE> --pick-prior <FILE>` (refused when combined with `--mode open` or `--random`).
-- **Offline counters & safety gates**:
+- **Offline counters & regression suites**:
   - Marginal counter: [`crates/bot/examples/count_belief_prior.rs`](../crates/bot/examples/count_belief_prior.rs)
-  - Reveal-dominance gate: [`crates/bot/examples/reveal_dominance_gate.rs`](../crates/bot/examples/reveal_dominance_gate.rs)
+  - Reveal-dominance & prior tests: [`crates/bot/src/prior.rs`](../crates/bot/src/prior.rs), [`crates/bot/src/pick_prior.rs`](../crates/bot/src/pick_prior.rs), [`crates/bot/tests/suite/blind.rs`](../crates/bot/tests/suite/blind.rs), [`crates/bot/tests/suite/import.rs`](../crates/bot/tests/suite/import.rs)
