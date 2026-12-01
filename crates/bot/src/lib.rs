@@ -62,6 +62,9 @@ pub mod preview_search;
 pub mod prior;
 pub mod relay;
 pub mod rng;
+pub(crate) mod root_do;
+#[cfg(test)]
+mod root_do_tests;
 pub mod root_policy;
 pub mod runner;
 pub mod smmcts;

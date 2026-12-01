@@ -1080,6 +1080,9 @@ pub struct BlindSearch {
     /// only this tells them apart.
     avail: Vec<(SearchChoice, u32)>,
     endgame: crate::smmcts::EndgameRootStats,
+    /// Finalized uncapped Bayesian Root Double-Oracle decision when driven by
+    /// `AdaptiveBattleBudget` / `SteppedRootDo` (`policy-v7`).
+    root_do_result: Option<RootDoResult>,
 }
 
 impl BlindSearch {
@@ -1306,6 +1309,7 @@ impl BlindSearch {
             root_type_index: FxHashMap::default(),
             avail: Vec::new(),
             endgame,
+            root_do_result: None,
         }
     }
 
@@ -2133,6 +2137,7 @@ impl BlindSearch {
         leaf: Option<&mut dyn FnMut(&mut Battle, &mut SplitMix64, bool) -> f64>,
         trace: Option<&mut dyn FnMut(crate::smmcts::SearchTrace<'_>)>,
     ) -> f64 {
+        self.root_do_result = None;
         if self.is_preview()
             && self.cfg.settlement.uses_cf_value_puct()
             && !self.cf_preview_disabled
@@ -2385,6 +2390,7 @@ impl BlindSearch {
         trace: Option<&mut dyn FnMut(crate::smmcts::SearchTrace<'_>)>,
         root_child_value: Option<&mut dyn FnMut(&Battle) -> Option<f64>>,
     ) -> f64 {
+        self.root_do_result = None;
         if self.is_preview() {
             self.cf_preview = None;
             self.cf_preview_disabled = true;
@@ -3156,7 +3162,48 @@ impl BlindSearch {
         )
     }
 
+    /// Finalized uncapped Bayesian Root Double-Oracle result when driven via
+    /// `AdaptiveBattleBudget` / `run_root_double_oracle` (`policy-v7`).
+    pub fn root_do_result(&self) -> Option<&RootDoResult> {
+        self.root_do_result.as_ref()
+    }
+
+    pub(crate) fn set_root_do_result(&mut self, res: Option<RootDoResult>) {
+        self.root_do_result = res;
+    }
+
+    pub(crate) fn decision_seed(&self) -> u64 {
+        self.decision_seed
+    }
+
+    pub(crate) fn root_type_summary(&self) -> (Vec<usize>, Vec<u32>) {
+        (
+            self.root_types.iter().map(|rt| rt.replies).collect(),
+            self.root_types.iter().map(|rt| rt.samples).collect(),
+        )
+    }
+
+    pub(crate) fn root_type_fallback_reply(&self, t: usize, own_idx: usize) -> usize {
+        let Some(rt) = self.root_types.get(t) else {
+            return 0;
+        };
+        let m = rt.replies;
+        (0..m)
+            .filter(|&j| rt.cells.get(own_idx * m + j).is_some_and(|&(n, _)| n > 0))
+            .min_by(|&a, &b| {
+                let (na, wa) = rt.cells[own_idx * m + a];
+                let (nb, wb) = rt.cells[own_idx * m + b];
+                (wa / f64::from(na)).total_cmp(&(wb / f64::from(nb)))
+            })
+            .unwrap_or(0)
+    }
+
     pub fn best(&self) -> Option<SearchChoice> {
+        if !self.is_preview() {
+            if let Some(ref res) = self.root_do_result {
+                return Some(res.choice);
+            }
+        }
         let has_safe = self.has_undominated_allowed();
         let eligible = |i: usize| self.is_eligible(i, has_safe);
         let (_, eff_n) = self.effective_visits(eligible);
@@ -3241,14 +3288,11 @@ impl BlindSearch {
         obs: &Observer,
         cfg: RootDoConfig,
     ) -> RootDoResult {
-        let elig_flags = self.eligible_flags();
-        let elig_idxs: Vec<usize> = (0..self.my_acts.len())
-            .filter(|&i| elig_flags[i])
-            .collect();
-        if self.is_preview() || elig_idxs.len() <= 1 {
-            let ch = elig_idxs
-                .first()
-                .map(|&i| self.my_acts[i])
+        if self.is_preview() {
+            let elig_flags = self.eligible_flags();
+            let ch = (0..self.my_acts.len())
+                .find(|&i| elig_flags[i])
+                .map(|i| self.my_acts[i])
                 .unwrap_or_else(|| self.my_acts[0]);
             return RootDoResult {
                 choice: ch,
@@ -3266,869 +3310,26 @@ impl BlindSearch {
                 converged: true,
             };
         }
-
-        // Phase 1a: standard UCB1 search (early-stop if settled endgame or single-side forced switch).
-        let p1a_first = cfg.phase1a.min(27_000).max(256);
-        self.step(dex, belief, obs, p1a_first);
-        let single_side_switch =
-            self.root_types.is_empty() || self.root_types.iter().all(|rt| rt.replies <= 1);
-        let settled_endgame = self.endgame_analysis().is_some_and(|info| {
-            !matches!(info.regime, crate::endgame_root::EndgameRegime::Normal)
-        });
-        if single_side_switch || settled_endgame {
-            let rem_cap = cfg.total_cap.saturating_sub(self.done);
-            if rem_cap > 0 {
-                let mut budget = crate::adaptive_budget::AdaptiveBattleBudget::default();
-                budget.step(self, dex, belief, obs, rem_cap);
-            }
-            let ch = self.best().unwrap_or(self.my_acts[elig_idxs[0]]);
-            let m = self
-                .my_acts
-                .iter()
-                .position(|&a| a == ch)
-                .map_or(0.5, |i| self.means()[i]);
-            return RootDoResult {
+        let mut driver = crate::root_do::SteppedRootDo::new(cfg);
+        driver.step(self, dex, belief, obs, cfg.total_cap);
+        driver.result().cloned().unwrap_or_else(|| {
+            let ch = self.best().unwrap_or(self.my_acts[0]);
+            RootDoResult {
                 choice: ch,
                 policy: vec![(ch, 1.0)],
                 total_iters: self.done,
                 phase_reached: 1,
                 is_mix: false,
-                eq_val: m,
-                pure1_val: m,
-                pure2_val: m,
+                eq_val: 0.5,
+                pure1_val: 0.5,
+                pure2_val: 0.5,
                 support_a: 1,
                 max_support_b: 1,
                 policy_support: 1,
                 do_rounds: 0,
-                converged: true,
-            };
-        }
-        if cfg.phase1a > self.done {
-            self.step(dex, belief, obs, cfg.phase1a - self.done);
-        }
-
-        // Pick Phase-1a candidate leader `a1` (best eligible by visits, tie-break by mean).
-        let a1 = elig_idxs
-            .iter()
-            .copied()
-            .max_by(|&a, &b| {
-                self.my_n[a]
-                    .cmp(&self.my_n[b])
-                    .then_with(|| self.means()[a].total_cmp(&self.means()[b]))
-                    .then_with(|| b.cmp(&a))
-            })
-            .unwrap();
-        let ch1 = self.my_acts[a1];
-
-        let n_own_total = self.my_acts.len();
-        let n_types = self.root_types.len();
-        let type_replies: Vec<usize> = self.root_types.iter().map(|rt| rt.replies).collect();
-        let type_samples: Vec<u32> = self.root_types.iter().map(|rt| rt.samples).collect();
-        let total_type_s: f64 = type_samples.iter().map(|&s| f64::from(s)).sum::<f64>().max(1.0);
-        let type_weights: Vec<f64> = type_samples
-            .iter()
-            .map(|&s| f64::from(s) / total_type_s)
-            .collect();
-
-        // Helper: opponent minimizing UCB1 oracle against an arbitrary own mixture `(own_acts, probs)`.
-        // Uses per-(type, reply) deterministic discrepancy stratification over `probs` to eliminate
-        // mixture-sampling variance. Returns `(n_op[t][j], mean_op[t][j], best_reply[t])`.
-        let run_opp_br_mixed = |this: &mut BlindSearch,
-                                own_acts: &[usize],
-                                probs: &[f64],
-                                iters: u32|
-         -> (Vec<Vec<u32>>, Vec<Vec<f64>>, Vec<usize>) {
-            let mut pos_entries: Vec<(usize, f64)> = own_acts
-                .iter()
-                .copied()
-                .zip(probs.iter().copied())
-                .filter(|&(_, p)| p > 1e-4)
-                .collect();
-            if pos_entries.is_empty() {
-                pos_entries.push((own_acts[0], 1.0));
-            } else {
-                let s: f64 = pos_entries.iter().map(|&(_, p)| p).sum();
-                for (_, p) in &mut pos_entries {
-                    *p /= s;
-                }
+                converged: false,
             }
-            let k_pos = pos_entries.len();
-            let mut n_op: Vec<Vec<u32>> = type_replies.iter().map(|&m| vec![0u32; m]).collect();
-            let mut w_op: Vec<Vec<f64>> = type_replies.iter().map(|&m| vec![0.0f64; m]).collect();
-            let mut n_pair: Vec<Vec<Vec<u32>>> = type_replies
-                .iter()
-                .map(|&m| vec![vec![0u32; k_pos]; m])
-                .collect();
-            let mut w_pair: Vec<Vec<Vec<f64>>> = type_replies
-                .iter()
-                .map(|&m| vec![vec![0.0f64; k_pos]; m])
-                .collect();
-            let mut n_tot: Vec<u32> = vec![0u32; n_types];
-
-            for _ in 0..iters {
-                let mut chosen_pos = 0usize;
-                let (t_idx, rep_j, r_mine) = this.step_do_probe(dex, belief, obs, |t, opp_acts| {
-                    if t >= n_types || opp_acts.is_empty() {
-                        chosen_pos = 0;
-                        return (pos_entries[0].0, None);
-                    }
-                    let m = opp_acts.len().min(n_op[t].len());
-                    if m == 0 {
-                        chosen_pos = 0;
-                        return (pos_entries[0].0, None);
-                    }
-                    let nt = n_tot[t];
-                    let pick_j = if m == 1 {
-                        0
-                    } else if (nt as usize) < m * k_pos.min(2) {
-                        (nt as usize) % m
-                    } else {
-                        let ln_t = f64::from(nt).ln();
-                        let mut best_j = 0usize;
-                        let mut best_lcb = f64::INFINITY;
-                        for j in 0..m {
-                            let nj = f64::from(n_op[t][j].max(1));
-                            let lcb = (w_op[t][j] / nj) - 0.4 * (ln_t / nj).sqrt();
-                            if lcb < best_lcb {
-                                best_lcb = lcb;
-                                best_j = j;
-                            }
-                        }
-                        best_j
-                    };
-                    // Stratified pick of own action index `pi` proportional to `pos_entries[pi].1`.
-                    let pi = if k_pos == 1 {
-                        0
-                    } else {
-                        let next_n = f64::from(n_op[t][pick_j] + 1);
-                        let mut best_p = 0usize;
-                        let mut best_def = f64::NEG_INFINITY;
-                        for (idx, &(_, p)) in pos_entries.iter().enumerate() {
-                            let def = p * next_n - f64::from(n_pair[t][pick_j][idx]);
-                            if def > best_def {
-                                best_def = def;
-                                best_p = idx;
-                            }
-                        }
-                        best_p
-                    };
-                    chosen_pos = pi;
-                    (pos_entries[pi].0, Some(pick_j))
-                });
-                if t_idx < n_types && rep_j < n_op[t_idx].len() {
-                    n_op[t_idx][rep_j] += 1;
-                    w_op[t_idx][rep_j] += r_mine;
-                    n_pair[t_idx][rep_j][chosen_pos] += 1;
-                    w_pair[t_idx][rep_j][chosen_pos] += r_mine;
-                    n_tot[t_idx] += 1;
-                }
-            }
-
-            let mut means_op: Vec<Vec<f64>> = type_replies.iter().map(|&m| vec![0.5; m]).collect();
-            let mut best_rep: Vec<usize> = vec![0; n_types];
-            for t in 0..n_types {
-                let m = n_op[t].len();
-                if m <= 1 {
-                    if m == 1 && n_op[t][0] > 0 {
-                        means_op[t][0] = w_op[t][0] / f64::from(n_op[t][0]);
-                    }
-                    best_rep[t] = 0;
-                    continue;
-                }
-                let mut best_j = 0usize;
-                let mut best_mean = f64::INFINITY;
-                let mut any = false;
-                for j in 0..m {
-                    if n_op[t][j] > 0 {
-                        any = true;
-                        let mean = if k_pos == 1 {
-                            w_op[t][j] / f64::from(n_op[t][j])
-                        } else {
-                            let mut w_sum = 0.0;
-                            let mut p_sum = 0.0;
-                            for (idx, &(_, p)) in pos_entries.iter().enumerate() {
-                                let np = n_pair[t][j][idx];
-                                if np > 0 {
-                                    w_sum += p * (w_pair[t][j][idx] / f64::from(np));
-                                    p_sum += p;
-                                }
-                            }
-                            if p_sum > 0.0 {
-                                w_sum / p_sum
-                            } else {
-                                w_op[t][j] / f64::from(n_op[t][j])
-                            }
-                        };
-                        means_op[t][j] = mean;
-                        if mean < best_mean {
-                            best_mean = mean;
-                            best_j = j;
-                        }
-                    }
-                }
-                if any {
-                    best_rep[t] = best_j;
-                } else {
-                    // Fallback to Phase-1a cells for unvisited rare type.
-                    let rt = &this.root_types[t];
-                    let anchor_own = pos_entries[0].0;
-                    best_rep[t] = (0..m)
-                        .filter(|&j| rt.cells.get(anchor_own * m + j).is_some_and(|&(n, _)| n > 0))
-                        .min_by(|&a, &b| {
-                            let (na, wa) = rt.cells[anchor_own * m + a];
-                            let (nb, wb) = rt.cells[anchor_own * m + b];
-                            (wa / f64::from(na)).total_cmp(&(wb / f64::from(nb)))
-                        })
-                        .unwrap_or(0);
-                }
-            }
-            (n_op, means_op, best_rep)
-        };
-
-        // Helper: own maximizing UCB1 oracle over ALL `elig_idxs` against per-type opponent marginals
-        // `(active_b[t], opp_marginals[t])`, with per-(own, type) deterministic stratification.
-        let run_own_br_mixed = |this: &mut BlindSearch,
-                                active_b: &[Vec<usize>],
-                                opp_marginals: &[Vec<f64>],
-                                iters: u32|
-         -> (Vec<u32>, Vec<f64>) {
-            let k_el = elig_idxs.len();
-            let mut o_n = vec![0u32; k_el];
-            let mut o_w = vec![0.0f64; k_el];
-            let mut n_rep: Vec<Vec<Vec<u32>>> = (0..k_el)
-                .map(|_| {
-                    active_b
-                        .iter()
-                        .map(|cols| vec![0u32; cols.len().max(1)])
-                        .collect()
-                })
-                .collect();
-            let mut n_rep_tot: Vec<Vec<u32>> = vec![vec![0u32; n_types]; k_el];
-
-            for it in 0..iters {
-                let pick_k = if (it as usize) < k_el {
-                    it as usize
-                } else {
-                    let ln_t = f64::from(it).ln();
-                    let mut best_k = 0usize;
-                    let mut best_u = f64::NEG_INFINITY;
-                    for kk in 0..k_el {
-                        let nk = f64::from(o_n[kk].max(1));
-                        let u = (o_w[kk] / nk) + 0.4 * (ln_t / nk).sqrt();
-                        if u > best_u {
-                            best_u = u;
-                            best_k = kk;
-                        }
-                    }
-                    best_k
-                };
-                let own_idx = elig_idxs[pick_k];
-                let mut chosen_col_pos = 0usize;
-                let (t_idx, _, r_mine) = this.step_do_probe(dex, belief, obs, |t, opp_acts| {
-                    if t >= n_types || opp_acts.is_empty() || active_b[t].is_empty() {
-                        chosen_col_pos = 0;
-                        return (own_idx, None);
-                    }
-                    let cols = &active_b[t];
-                    let marg = &opp_marginals[t];
-                    let col_pos = if cols.len() == 1 {
-                        0
-                    } else {
-                        let next_n = f64::from(n_rep_tot[pick_k][t] + 1);
-                        let mut best_c = 0usize;
-                        let mut best_def = f64::NEG_INFINITY;
-                        for (c_idx, &p) in marg.iter().enumerate() {
-                            if p <= 1e-6 {
-                                continue;
-                            }
-                            let def = p * next_n - f64::from(n_rep[pick_k][t][c_idx]);
-                            if def > best_def {
-                                best_def = def;
-                                best_c = c_idx;
-                            }
-                        }
-                        best_c
-                    };
-                    chosen_col_pos = col_pos;
-                    let rep = cols[col_pos];
-                    let rep_opt = (rep < opp_acts.len()).then_some(rep);
-                    (own_idx, rep_opt)
-                });
-                o_n[pick_k] += 1;
-                o_w[pick_k] += r_mine;
-                if t_idx < n_types && chosen_col_pos < n_rep[pick_k][t_idx].len() {
-                    n_rep[pick_k][t_idx][chosen_col_pos] += 1;
-                    n_rep_tot[pick_k][t_idx] += 1;
-                }
-            }
-            let o_m: Vec<f64> = (0..k_el)
-                .map(|kk| if o_n[kk] > 0 { o_w[kk] / f64::from(o_n[kk]) } else { 0.5 })
-                .collect();
-            (o_n, o_m)
-        };
-
-        // Phase 1b: discover adversarial best response `b1[t]` against `a1`.
-        let p1b_iters = cfg.oracle_iters.min(cfg.total_cap.saturating_sub(self.done));
-        let (_, _, b1) = run_opp_br_mixed(self, &[a1], &[1.0], p1b_iters);
-        let mut active_a: Vec<usize> = vec![a1];
-        let mut active_b: Vec<Vec<usize>> = b1.iter().map(|&j| vec![j]).collect();
-        let mut pure_opp_br_done: u64 = 1u64 << a1;
-
-        // Phase 2: fix `opp = b1[t]` per type, search own UCB1 over ALL `elig_idxs` (including `a1`
-        // as matched-depth anchor) to find best counter-partner `a2 != a1`.
-        let b1_marg: Vec<Vec<f64>> = vec![vec![1.0]; n_types];
-        let p2_iters = cfg.phase2.min(cfg.total_cap.saturating_sub(self.done));
-        let (p2_n, p2_m) = run_own_br_mixed(self, &active_b, &b1_marg, p2_iters);
-
-        let k_el = elig_idxs.len();
-        let a1_pos = elig_idxs.iter().position(|&i| i == a1).unwrap_or(0);
-        let v1_p2 = p2_m[a1_pos];
-        let best_alt = (0..k_el)
-            .filter(|&kk| kk != a1_pos && p2_n[kk] >= 16)
-            .max_by(|&a, &b| p2_m[a].total_cmp(&p2_m[b]));
-
-        let Some(a2_pos) = best_alt else {
-            return RootDoResult {
-                choice: ch1,
-                policy: vec![(ch1, 1.0)],
-                total_iters: self.done,
-                phase_reached: 2,
-                is_mix: false,
-                eq_val: v1_p2,
-                pure1_val: v1_p2,
-                pure2_val: v1_p2,
-                support_a: 1,
-                max_support_b: 1,
-                policy_support: 1,
-                do_rounds: 0,
-                converged: true,
-            };
-        };
-        let v2_p2 = p2_m[a2_pos];
-        let se_21 = (0.25 / f64::from(p2_n[a1_pos].max(1))
-            + 0.25 / f64::from(p2_n[a2_pos].max(1)))
-        .sqrt();
-        let adv_21 = v2_p2 - v1_p2;
-
-        // Pure-Nash Certificate Gate (`1×1` collapse): if even against opponent's exact BR `b1[t]`
-        // no alternative clearly beats `a1`, stop immediately with zero randomization.
-        if adv_21 <= cfg.pure_gate_margin || adv_21 <= cfg.pure_gate_z * se_21 {
-            return RootDoResult {
-                choice: ch1,
-                policy: vec![(ch1, 1.0)],
-                total_iters: self.done,
-                phase_reached: 2,
-                is_mix: false,
-                eq_val: v1_p2,
-                pure1_val: v1_p2,
-                pure2_val: v2_p2,
-                support_a: 1,
-                max_support_b: 1,
-                policy_support: 1,
-                do_rounds: 0,
-                converged: true,
-            };
-        }
-
-        let a2 = elig_idxs[a2_pos];
-        active_a.push(a2);
-
-        // Phase 3a: discover adversarial best response `b2[t]` against newly added `a2`.
-        let p3a_iters = cfg.oracle_iters.min(cfg.total_cap.saturating_sub(self.done));
-        if p3a_iters > 0 {
-            let (_, _, b2) = run_opp_br_mixed(self, &[a2], &[1.0], p3a_iters);
-            pure_opp_br_done |= 1u64 << a2;
-            for t in 0..n_types {
-                if !active_b[t].contains(&b2[t]) {
-                    active_b[t].push(b2[t]);
-                }
-            }
-        }
-
-        // Unbiased equal-allocation polish table indexed `[t][own_idx * type_replies[t] + opp_j]`.
-        // Fed exclusively by equal-allocation polish iterations (zero UCB1 selection bias).
-        let mut cell_n: Vec<Vec<u32>> = type_replies
-            .iter()
-            .map(|&m| vec![0u32; n_own_total * m])
-            .collect();
-        let mut cell_w: Vec<Vec<f64>> = type_replies
-            .iter()
-            .map(|&m| vec![0.0f64; n_own_total * m])
-            .collect();
-
-        let min_polish_budget = (cfg.polish_unit / 2).max(256);
-        let min_oracle_budget = (cfg.oracle_iters / 3).max(512);
-        let mut pending_cell_units: f64 = (0..n_types)
-            .map(|t| type_weights[t] * (active_a.len() * active_b[t].len()) as f64)
-            .sum::<f64>()
-            .max(1.0);
-        let mut do_rounds: u8 = 0;
-        let mut converged = false;
-
-        struct ActiveTypeMat {
-            type_idx: usize,
-            weight: f64,
-            cols: usize,
-            means: Vec<f64>,
-            counts: Vec<u32>,
-        }
-        let mut last_active_mats: Vec<ActiveTypeMat> = Vec::new();
-        let mut last_x: Vec<f64> = vec![1.0 / active_a.len() as f64; active_a.len()];
-
-        // Uncapped Double-Oracle Loop: dynamically expands `active_a × active_b[t]` up to the
-        // full `|E| × |B_t|` game (max `6×6`), terminating on exact Nash convergence or `total_cap`.
-        loop {
-            // 1. Equal-allocation polish of newly added cells in `active_a × active_b[t]`.
-            let rem_for_polish = cfg.total_cap.saturating_sub(self.done);
-            let polish_iters = ((f64::from(cfg.polish_unit) * pending_cell_units).round() as u32)
-                .max(min_polish_budget)
-                .min(rem_for_polish);
-            for _ in 0..polish_iters {
-                let mut chosen_own = active_a[0];
-                let mut chosen_rep = 0usize;
-                let (t_idx, _, r_mine) = self.step_do_probe(dex, belief, obs, |t, opp_acts| {
-                    if t >= n_types || opp_acts.is_empty() || active_b[t].is_empty() {
-                        chosen_own = active_a[0];
-                        chosen_rep = 0;
-                        return (active_a[0], None);
-                    }
-                    let m = type_replies[t];
-                    let mut best_own = active_a[0];
-                    let mut best_rep = active_b[t][0].min(opp_acts.len() - 1);
-                    let mut best_cnt = u32::MAX;
-                    for &own_i in &active_a {
-                        for &raw_j in &active_b[t] {
-                            let j = raw_j.min(opp_acts.len() - 1);
-                            let cnt = cell_n[t][own_i * m + j];
-                            if cnt < best_cnt {
-                                best_cnt = cnt;
-                                best_own = own_i;
-                                best_rep = j;
-                            }
-                        }
-                    }
-                    chosen_own = best_own;
-                    chosen_rep = best_rep;
-                    (best_own, Some(best_rep))
-                });
-                if t_idx < n_types {
-                    let m = type_replies[t_idx];
-                    if chosen_rep < m {
-                        let idx = chosen_own * m + chosen_rep;
-                        cell_n[t_idx][idx] += 1;
-                        cell_w[t_idx][idx] += r_mine;
-                    }
-                }
-            }
-
-            // 2. Build active per-type subgame matrices and solve exact Bayesian LP.
-            let k_a = active_a.len();
-            let mut active_mats: Vec<ActiveTypeMat> = Vec::with_capacity(n_types);
-            let mut w_active = 0.0f64;
-            for t in 0..n_types {
-                let m = type_replies[t];
-                let cols = active_b[t].len();
-                if cols == 0 {
-                    continue;
-                }
-                let mut ok = true;
-                let mut means = Vec::with_capacity(k_a * cols);
-                let mut counts = Vec::with_capacity(k_a * cols);
-                for &own_i in &active_a {
-                    for &j in &active_b[t] {
-                        let idx = own_i * m + j;
-                        let n = cell_n[t][idx];
-                        if n == 0 {
-                            ok = false;
-                            break;
-                        }
-                        means.push(cell_w[t][idx] / f64::from(n));
-                        counts.push(n);
-                    }
-                    if !ok {
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                w_active += type_weights[t];
-                active_mats.push(ActiveTypeMat {
-                    type_idx: t,
-                    weight: type_weights[t],
-                    cols,
-                    means,
-                    counts,
-                });
-            }
-            if active_mats.is_empty() || w_active <= 0.0 {
-                break;
-            }
-            for mat in &mut active_mats {
-                mat.weight /= w_active;
-            }
-
-            let lp_types: Vec<crate::root_policy::SubgameTypeMatrix> = active_mats
-                .iter()
-                .map(|mat| crate::root_policy::SubgameTypeMatrix {
-                    weight: mat.weight,
-                    replies: mat.cols,
-                    values: mat.means.clone(),
-                })
-                .collect();
-            let Some(sol) = crate::root_policy::solve_bayesian_subgame(&lp_types, k_a) else {
-                break;
-            };
-            last_active_mats = active_mats;
-            last_x = sol.x.clone();
-
-            // Expand `opp_marginals` back to full `0..n_types` indexing for Own-BR oracle.
-            let mut full_opp_marg: Vec<Vec<f64>> = active_b
-                .iter()
-                .map(|cols| {
-                    let c = cols.len().max(1);
-                    vec![1.0 / c as f64; c]
-                })
-                .collect();
-            for (local_t, mat) in last_active_mats.iter().enumerate() {
-                full_opp_marg[mat.type_idx] = sol.opp_marginals[local_t].clone();
-            }
-
-            // 3. Opponent Best-Response Oracle against `x*` across ALL legal opponent replies.
-            let any_unexpanded_b = last_active_mats
-                .iter()
-                .any(|mat| active_b[mat.type_idx].len() < type_replies[mat.type_idx]);
-            let pure_x_action = sol
-                .x
-                .iter()
-                .enumerate()
-                .find(|&(_, &p)| p > 0.98)
-                .map(|(i, _)| active_a[i]);
-            let skip_opp_br = !any_unexpanded_b
-                || pure_x_action.is_some_and(|a_idx| (pure_opp_br_done & (1u64 << a_idx)) != 0);
-
-            if !skip_opp_br {
-                let rem = cfg.total_cap.saturating_sub(self.done);
-                if rem < min_oracle_budget {
-                    break;
-                }
-                let br_iters = cfg.oracle_iters.min(rem);
-                let (n_op, means_op, _) = run_opp_br_mixed(self, &active_a, &sol.x, br_iters);
-                if let Some(a_idx) = pure_x_action {
-                    pure_opp_br_done |= 1u64 << a_idx;
-                }
-                let k_pos = sol.x.iter().filter(|&&p| p > 1e-4).count().max(1) as u32;
-                let min_cand_n = (k_pos * 2).max(4);
-                let mut opp_gap = 0.0f64;
-                let mut var_opp = 0.0f64;
-                let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
-                for mat in &last_active_mats {
-                    let t = mat.type_idx;
-                    let m = type_replies[t];
-                    if active_b[t].len() >= m {
-                        continue;
-                    }
-                    // Matched-depth best existing active reply in type `t`.
-                    let mut best_old_mean = f64::INFINITY;
-                    let mut best_old_n = 0u32;
-                    for &j in &active_b[t] {
-                        if n_op[t][j] > 0 && means_op[t][j] < best_old_mean {
-                            best_old_mean = means_op[t][j];
-                            best_old_n = n_op[t][j];
-                        }
-                    }
-                    if best_old_n == 0 {
-                        continue;
-                    }
-                    // Best unexpanded reply in type `t`.
-                    let mut best_new_j = None;
-                    let mut best_new_mean = best_old_mean;
-                    let mut best_new_n = 0u32;
-                    for j in 0..m {
-                        if !active_b[t].contains(&j)
-                            && n_op[t][j] >= min_cand_n
-                            && means_op[t][j] < best_new_mean
-                        {
-                            best_new_mean = means_op[t][j];
-                            best_new_n = n_op[t][j];
-                            best_new_j = Some(j);
-                        }
-                    }
-                    if let Some(new_j) = best_new_j {
-                        let diff = best_old_mean - best_new_mean;
-                        opp_gap += mat.weight * diff;
-                        var_opp += mat.weight
-                            * mat.weight
-                            * (0.25 / f64::from(best_old_n) + 0.25 / f64::from(best_new_n));
-                        candidates.push((t, new_j, mat.weight));
-                    }
-                }
-                if !candidates.is_empty()
-                    && opp_gap > cfg.expand_margin
-                    && opp_gap > cfg.expand_z * var_opp.sqrt()
-                {
-                    if cfg.total_cap.saturating_sub(self.done) < min_polish_budget {
-                        break;
-                    }
-                    let mut added_w = 0.0f64;
-                    for (t, new_j, w) in candidates {
-                        if !active_b[t].contains(&new_j) {
-                            active_b[t].push(new_j);
-                            added_w += w;
-                        }
-                    }
-                    pending_cell_units = (active_a.len() as f64 * added_w).max(1.0);
-                    do_rounds = do_rounds.saturating_add(1);
-                    continue;
-                }
-            }
-
-            // 4. Own Best-Response Oracle against opponent's Nash marginals `y*`.
-            if active_a.len() < elig_idxs.len() {
-                let rem = cfg.total_cap.saturating_sub(self.done);
-                if rem < min_oracle_budget {
-                    break;
-                }
-                let br_iters = cfg.oracle_iters.min(rem);
-                let (o_n, o_m) = run_own_br_mixed(self, &active_b, &full_opp_marg, br_iters);
-                let best_in = (0..k_el)
-                    .filter(|&kk| active_a.contains(&elig_idxs[kk]) && o_n[kk] > 0)
-                    .max_by(|&a, &b| o_m[a].total_cmp(&o_m[b]));
-                let best_out = (0..k_el)
-                    .filter(|&kk| !active_a.contains(&elig_idxs[kk]) && o_n[kk] >= 16)
-                    .max_by(|&a, &b| o_m[a].total_cmp(&o_m[b]));
-                if let (Some(in_k), Some(out_k)) = (best_in, best_out) {
-                    let own_gap = o_m[out_k] - o_m[in_k];
-                    let se_own =
-                        (0.25 / f64::from(o_n[in_k].max(1)) + 0.25 / f64::from(o_n[out_k].max(1)))
-                            .sqrt();
-                    if own_gap > cfg.expand_margin && own_gap > cfg.expand_z * se_own {
-                        if cfg.total_cap.saturating_sub(self.done) < min_polish_budget {
-                            break;
-                        }
-                        let new_a = elig_idxs[out_k];
-                        active_a.push(new_a);
-                        let avg_cols: f64 = last_active_mats
-                            .iter()
-                            .map(|mat| mat.weight * active_b[mat.type_idx].len() as f64)
-                            .sum();
-                        pending_cell_units = avg_cols.max(1.0);
-                        do_rounds = do_rounds.saturating_add(1);
-                        continue;
-                    }
-                }
-            }
-
-            // Neither player has a profitable deviation in the full `|E|×|B_t|` game!
-            converged = true;
-            break;
-        }
-
-        let max_support_b = active_b.iter().map(|v| v.len()).max().unwrap_or(1);
-        let support_a = active_a.len();
-        let phase_reached = 3u8.saturating_add(do_rounds).min(9);
-
-        if last_active_mats.is_empty() || last_x.len() != support_a {
-            return RootDoResult {
-                choice: ch1,
-                policy: vec![(ch1, 1.0)],
-                total_iters: self.done,
-                phase_reached,
-                is_mix: false,
-                eq_val: v1_p2,
-                pure1_val: v1_p2,
-                pure2_val: v2_p2,
-                support_a,
-                max_support_b,
-                policy_support: 1,
-                do_rounds,
-                converged,
-            };
-        }
-
-        // Clean negligible numerical weights (`< 0.03`) and renormalize.
-        let mut x_clean = last_x.clone();
-        for p in &mut x_clean {
-            if *p < 0.03 {
-                *p = 0.0;
-            }
-        }
-        let x_sum: f64 = x_clean.iter().sum();
-        if x_sum > 0.0 {
-            for p in &mut x_clean {
-                *p /= x_sum;
-            }
-        } else {
-            let best_i = last_x
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            x_clean = vec![0.0; support_a];
-            x_clean[best_i] = 1.0;
-        }
-
-        let eval_general_g = |mats: &[(f64, usize, &[f64])], x: &[f64]| -> f64 {
-            mats.iter()
-                .map(|&(w, cols, vals)| {
-                    let mut min_col = f64::INFINITY;
-                    for j in 0..cols {
-                        let mut v = 0.0;
-                        for (i, &p) in x.iter().enumerate() {
-                            v += p * vals[i * cols + j];
-                        }
-                        if v < min_col {
-                            min_col = v;
-                        }
-                    }
-                    w * min_col
-                })
-                .sum()
-        };
-        let eval_pure_g = |mats: &[(f64, usize, &[f64])], row_i: usize| -> f64 {
-            mats.iter()
-                .map(|&(w, cols, vals)| {
-                    let row = &vals[row_i * cols..(row_i + 1) * cols];
-                    let min_col = row.iter().copied().fold(f64::INFINITY, f64::min);
-                    w * min_col
-                })
-                .sum()
-        };
-
-        let base_refs: Vec<(f64, usize, &[f64])> = last_active_mats
-            .iter()
-            .map(|mat| (mat.weight, mat.cols, mat.means.as_slice()))
-            .collect();
-        let g_star = eval_general_g(&base_refs, &x_clean);
-        let g_pures: Vec<f64> = (0..support_a).map(|i| eval_pure_g(&base_refs, i)).collect();
-        let g_pure1 = g_pures[0];
-        let g_pure2 = g_pures.get(1).copied().unwrap_or(g_pure1);
-        let (best_pure_idx, best_pure_g) = g_pures
-            .iter()
-            .copied()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .unwrap_or((0, g_pure1));
-
-        // Symmetric parametric bootstrap LCB (32 draws) comparing `g(x*)` vs `max_i g(e_i)` on
-        // the SAME perturbed `K × M_t` payoff tensors to prevent phantom mixes on noisy boards.
-        let mut boot_rng = SplitMix64::new(
-            self.decision_seed ^ u64::from(self.done).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        );
-        const N_BOOT: usize = 32;
-        let mut mix_advs = [0.0f64; N_BOOT];
-        let mut pure_advs = [0.0f64; N_BOOT];
-        let mut pert_bufs: Vec<Vec<f64>> = last_active_mats
-            .iter()
-            .map(|mat| vec![0.0; mat.means.len()])
-            .collect();
-        for b in 0..N_BOOT {
-            for (mi, mat) in last_active_mats.iter().enumerate() {
-                for (ci, (&v, &n)) in mat.means.iter().zip(mat.counts.iter()).enumerate() {
-                    let z = 2.0
-                        * (boot_rng.next_f64() + boot_rng.next_f64() + boot_rng.next_f64() - 1.5);
-                    let se = ((v * (1.0 - v)).max(0.01) / f64::from(n + 1)).sqrt();
-                    pert_bufs[mi][ci] = (v + z * se).clamp(0.0, 1.0);
-                }
-            }
-            let pert_refs: Vec<(f64, usize, &[f64])> = last_active_mats
-                .iter()
-                .zip(pert_bufs.iter())
-                .map(|(mat, buf)| (mat.weight, mat.cols, buf.as_slice()))
-                .collect();
-            let gb_star = eval_general_g(&pert_refs, &x_clean);
-            let mut gb_best_pure = f64::NEG_INFINITY;
-            let mut gb_pure0 = 0.0;
-            let mut gb_pure_best_idx = 0.0;
-            for i in 0..support_a {
-                let gi = eval_pure_g(&pert_refs, i);
-                if i == 0 {
-                    gb_pure0 = gi;
-                }
-                if i == best_pure_idx {
-                    gb_pure_best_idx = gi;
-                }
-                if gi > gb_best_pure {
-                    gb_best_pure = gi;
-                }
-            }
-            mix_advs[b] = gb_star - gb_best_pure;
-            pure_advs[b] = gb_pure_best_idx - gb_pure0;
-        }
-        mix_advs.sort_by(|a, b| a.total_cmp(b));
-        pure_advs.sort_by(|a, b| a.total_cmp(b));
-        let mix_lcb = mix_advs[N_BOOT / 5];
-        let pure_lcb = pure_advs[N_BOOT / 5];
-
-        let supp_count = x_clean.iter().filter(|&&p| p > 0.0).count();
-        if supp_count >= 2 && g_star > best_pure_g + cfg.mix_margin && mix_lcb > 0.0 {
-            let policy: Vec<(SearchChoice, f64)> = active_a
-                .iter()
-                .zip(x_clean.iter())
-                .filter(|&(_, &p)| p > 0.0)
-                .map(|(&own_idx, &p)| (self.my_acts[own_idx], p))
-                .collect();
-            let draw = SplitMix64::new(self.decision_seed ^ u64::from(self.done)).next_f64();
-            let mut acc = 0.0;
-            let mut chosen = policy.last().unwrap().0;
-            for &(ch, p) in &policy {
-                acc += p;
-                if draw < acc {
-                    chosen = ch;
-                    break;
-                }
-            }
-            let policy_support = policy.len();
-            RootDoResult {
-                choice: chosen,
-                policy,
-                total_iters: self.done,
-                phase_reached,
-                is_mix: true,
-                eq_val: g_star,
-                pure1_val: g_pure1,
-                pure2_val: g_pure2,
-                support_a,
-                max_support_b,
-                policy_support,
-                do_rounds,
-                converged,
-            }
-        } else if best_pure_idx != 0 && best_pure_g > g_pure1 + cfg.mix_margin && pure_lcb > 0.0 {
-            let ch_best = self.my_acts[active_a[best_pure_idx]];
-            RootDoResult {
-                choice: ch_best,
-                policy: vec![(ch_best, 1.0)],
-                total_iters: self.done,
-                phase_reached,
-                is_mix: false,
-                eq_val: best_pure_g,
-                pure1_val: g_pure1,
-                pure2_val: best_pure_g,
-                support_a,
-                max_support_b,
-                policy_support: 1,
-                do_rounds,
-                converged,
-            }
-        } else {
-            RootDoResult {
-                choice: ch1,
-                policy: vec![(ch1, 1.0)],
-                total_iters: self.done,
-                phase_reached,
-                is_mix: false,
-                eq_val: g_pure1,
-                pure1_val: g_pure1,
-                pure2_val: g_pure2,
-                support_a,
-                max_support_b,
-                policy_support: 1,
-                do_rounds,
-                converged,
-            }
-        }
+        })
     }
 
     pub fn root_search_q(&self) -> Vec<f64> {
@@ -4255,6 +3456,16 @@ impl BlindSearch {
         use crate::decision::{DecisionPolicy, PolicyMode};
         let best = self.best()?;
         if mode == PolicyMode::EstimatedMix {
+            if let Some(ref res) = self.root_do_result {
+                let source = if res.is_mix {
+                    "root-do-mix"
+                } else {
+                    "root-do-pure"
+                };
+                if let Ok(policy) = DecisionPolicy::new(source, res.policy.iter().copied()) {
+                    return Some(policy);
+                }
+            }
             if let Some(mixed) = self.mixed_policy() {
                 if let Ok(policy) = DecisionPolicy::new(
                     "estimated-mix",

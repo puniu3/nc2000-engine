@@ -1,13 +1,16 @@
 # Bot Strength, Search & Belief Reference
 
-Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified benchmarks, measured-null dead ends, and open structural frontiers on `HEAD` (`policy-v6` / `castle-policy-v6`). Consult live code under [`crates/bot/src/`](../crates/bot/src/) rather than gitignored scratch archives (`findings/`, `tmp/`, `.git/sota/`).
+Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified benchmarks, measured-null dead ends, and open structural frontiers on `HEAD` (`policy-v7` / `castle-policy-v7`). Consult live code under [`crates/bot/src/`](../crates/bot/src/) rather than gitignored scratch archives (`findings/`, `tmp/`, `.git/sota/`).
 
 ---
 
-## 1. Shipped Architecture (`policy-v6` / `castle-policy-v6`)
+## 1. Shipped Architecture (`policy-v7` / `castle-policy-v7`)
 
-### 1.1 Budgets & Adaptive Stopping ([`data/live-search.json`](../data/live-search.json), [`data/search-profiles.json`](../data/search-profiles.json), [`adaptive_budget.rs`](../crates/bot/src/adaptive_budget.rs))
-- **Live battle budget**: `AdaptiveBattleBudget` (`battle.adaptive = 243,000` cap, `13,500`-iteration checkpoints, `0.01` reward gap, UCB `c = 0.4`). Stops immediately on a public singleton or after two consecutive checkpoints agree on the same leader with every rival below the Bayesian root LP cutoff and trailing by `>= 0.01` on fresh `bayesian_equilibrium().action_values`, with the non-mix early-stop guard scoped to `EndgameRegime::Normal` (so settled `SafeWin` roots stop cleanly). See [adaptive budget saturation study](search-budget-saturation.md).
+### 1.1 Budgets, Adaptive Stopping & Uncapped Root Double-Oracle ([`data/live-search.json`](../data/live-search.json), [`adaptive_budget.rs`](../crates/bot/src/adaptive_budget.rs), [`root_do.rs`](../crates/bot/src/root_do.rs))
+- **Live battle budget (`policy-v7`)**: `AdaptiveBattleBudget` (`battle.adaptive = 243,000` cap, UCB `c = 0.4`) drives the slice-invariant **Uncapped Bayesian Root Double-Oracle** (`SteppedRootDo`, 0-ULP invariant to caller slice size):
+  - **Phase 1a (`40.5k`)**: Standard UCB1 search over the shared `BlindSearch` tree. Public singletons stop immediately (`0` iters); forced switches (`replies <= 1`, checked at `13.5k`) and settled endgames (`EndgameRegime != Normal`, checked at `27k`) hand off seamlessly to `LegacyAdaptiveBudget` (`13.5k` checkpoints, `0.01` gap, stopping after two consecutive agreeing checkpoints).
+  - **Phase 1b (`13.5k`) + Phase 2 (`27k`) Pure-Nash Certificate Gate**: Finds per-type adversarial opponent best response `b1[t]` against leader `a1`, then searches own UCB1 over all eligible actions against `b1[t]`. If no alternative beats `a1` by `> 0.01` and `> 1.28 SE`, certifies a pure-Nash `1×1` board and stops at **`81k`** (`69.4%` of contested turns, zero randomization).
+  - **Uncapped Double-Oracle Loop (`2×2` → `2×3` → `3×3` → … up to full `|A|×|B| <= 6×6`)**: Expands `active_a × active_b[t]` with equal-allocation unbiased cell polish (`9k` per new cell-unit), solves the exact multi-world Bayesian minimax LP ([`solve_bayesian_subgame`](../crates/bot/src/root_policy.rs)), and runs stratified zero-mixture-variance Opponent-BR (`x*`) and Own-BR (`y*`) oracles until neither player has a profitable deviation (`99.25%` natural convergence before `243k`) or `BATTLE_CAP` is reached, finalized by a 32-draw symmetric parametric bootstrap LCB gate (`mix_margin = 0.01`).
 - **Live Team Preview budget**: Runs `SteppedCfPreview` directly on `CompactBattle` at `unknownPreview = 720,000` (no pre-baked preview table; optional server-side cache in [`tools/preview-cache.js`](../tools/preview-cache.js)).
 - **Profile baseline**: `blind` (`c = 0.4`, `27,000` iterations) for `?evaluate`, `?fork`, and offline probes; `open` is retired except historical kifu/fork replay.
 
@@ -64,7 +67,18 @@ Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified be
   - `policy-v6` (`Turn-0 FallbackCandPool`, `Source 1 >= 4/6`): `open-sets` dropped to `280W–231L–1T` (`54.79% ± 1.93 pp`, **`+33.4 Elo`**, matching in-battle-only Probe 3B's `+38.2 Elo`).
   - Paired CRN delta: **`-3.42 ± 2.41 pp`** (`95% CI [-8.20, +1.27] pp`, `z = -1.42`, `p = 0.157`, point estimate **`+24.2 Elo` recovery**; first half `0..128` `-6.84 ± 3.65 pp`, second half `128..256` `+0.00 ± 3.14 pp`), with `0-ULP` in-pool invariance and `+3%` off-pool `720k` preview latency.
 
-### 2.4 Theoretical Ceiling Audit (`918fcea5` & Wave-2 Probe 4A/4B, [`ceiling_audit.rs`](../crates/bot/examples/ceiling_audit.rs))
+### 2.4 `policy-v7` Uncapped Bayesian Root Double-Oracle (`1×1 .. 6×6` Natural Convergence)
+- **Zero-shadow `Exact-Distribution BR` (`team-pool-v4`, `256`g/arm CRN, attacker given exact defender policy vector `res.policy` with zero shadow approximation error)**:
+  - `policy-v5/v6` baseline (`adaptive 243k`): attacker won `173W–83L` (`67.58% ± 2.81 pp`, **`+127.6 Elo`**, `z = +6.27`; `<=12T` `72.5%`, `>=25T` `66.0%`).
+  - Intermediate `2×2`-capped `root_do` v1: attacker `163W–93L` (`63.67% ± 2.92 pp`, `+97.5 Elo`; paired Δ vs `v5/v6` `-3.91 ± 3.66 pp`, `p = 0.286`; `<=12T` stayed `70.0%` due to unmodeled 3rd counter replies).
+  - **`policy-v7` uncapped `1×1 .. 6×6` DO**: attacker dropped to `148W–108L` (**`57.81% ± 3.01 pp`**, **`+54.7 Elo`**; paired CRN Δ vs `v5/v6` **`-9.77 ± 3.92 pp` / `-72.9 Elo`, `z = -2.49, p = 0.0128`**, `49` better / `26` worse / `53` tied; `<=12T` `72.5% -> 60.0%`, `>=25T` `66.0% -> 52.4%`).
+  - **Converged subgame shape distribution (`5,310` contested turns)**: **`99.25%` (`5,270`) converged naturally** before `243k` (`0.75%` capped; mean `131k` iters/turn) — `1×1` `69.38%`, `2×2` `21.36%`, `2×3`/`3×3`/`3×2` `7.95%`, `3×4`/`4×3`/`4×2`/`2×4`/`2×5` `0.75%` (`14.93%` 2-action, `2.24%` 3-action, `0.04%` 4-action mixes).
+- **Direct CRN H2H vs `policy-v6` (`adaptive 243k`, `512`g across both pools)**:
+  - `team-pool-v4` (`256`g): **`143W–113L`** (`55.86% ± 2.81 pp`, **`+40.9 Elo`, `z = +2.09, p = 0.0369`**, `1.10×` mean ms).
+  - Unseen `belief-pool-v3` (`256`g): **`136W–120L`** (`53.12% ± 2.81 pp`, `+21.7 Elo`, `z = +1.11`, **`0.98×` mean ms**).
+  - **Combined (`512`g)**: **`279W–233L`** (`64/151/41`, **`54.49% ± 1.99 pp`**, 95% CI `[50.59%, 58.40%]`, **`+31.3 Elo`, `z = +2.26, p = 0.0237`**, **`1.02×` mean latency**).
+
+### 2.5 Theoretical Ceiling Audit (`918fcea5` & Wave-2 Probe 4A/4B, [`ceiling_audit.rs`](../crates/bot/examples/ceiling_audit.rs))
 - **Probe 1 — In-battle budget scaling vs `adaptive 243k` (`team-pool-v4`, shared `27k` preview)**: Flat across a `27×` range — `27k` (`256`g) `49.22%` (`-5.4 Elo`), `81k` (`256`g) `50.78%` (`+5.4 Elo`), `243k` fixed (`384`g) `48.44%` (`-10.9 Elo`), `729k` fixed (`252`g) `48.81%` (`-8.3 Elo`). Pure in-battle depth with fixed `CF-V_net v3 + P_net` is saturated by `27k–81k` and adaptive stopping incurs zero strength loss.
 - **Probe 2A — Exact `BoundSolver` `<= 2v1` endgame regret (`437` states across `288` games)**: Tight certified subset (`val_width <= 0.05`, `N = 57`): policy regret **`[0.01 pp, 1.12 pp]`** (mid **`0.57 pp`**, identical to clairvoyant `Open-Picks`; `1v1` mid `0.38 pp`, `2v1` mid `0.65 pp`; `0/437` with `v4_loss_lo > 2 pp`). `<= 2v1` endgames sit at the mathematical Nash ceiling (`< 1 pp`).
 - **Probe 3 — Hidden-information upper bounds (`243k` fixed, `256`g each)**:
@@ -103,8 +117,8 @@ Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified be
 
 1. **Remaining off-pool cold-start belief calibration (`~+33–38 Elo` after `policy-v6`)**:
    - `policy-v6` cut the end-to-end live-`720k`-preview off-pool gap from `+57.5 Elo` to `+33.4 Elo` (`512`g/arm) with zero external priors. Remaining headroom is primarily opponent pick/lead conditioning (`PickPrior` from player-deduplicated Castle/PS human logs) and in-battle move/item posterior calibration; always evaluate against `OpenAgent` oracle controls and held-out human rosters via [`belief_probe.rs`](../crates/bot/examples/belief_probe.rs).
-2. **In-battle unilateral exploitability (`+80.1 Elo` on Probe 4B `clairvoyant` `Live-Policy BR`) & Probe 2B (`3v3`/`3v2` `CF-V_net` bias)**:
-   - Probe 4B quantified a `+80.1 Elo` (`z = +4.33`) in-battle exploitability gap once opponent sets are known. Naive randomization (`visit-sample`, `c = 0.8`) degrades pure-strategy spots; closing this requires principled root payoff-matrix estimation / equilibrium solving (reducing decoupled-UCB1 starvation and additive-prior RPS erasure) rather than threshold/exploration knob-twiddling. Probe 2B (`3v3`/`3v2` `CF-V_net v3` vs independent `8r BlindSpotLeaf 243k`) remains open.
+2. **Remaining Exact-Dist BR gap (`+54.7 Elo` after `policy-v7`, down from `+127.6 Elo`) & Probe 2B (`3v3`/`3v2` `CF-V_net` bias)**:
+   - `policy-v7` eliminated `-72.9 Elo` of exact-distribution exploitability (`p = 0.0128`) while simultaneously gaining `+31.3 Elo` in direct H2H (`p = 0.0237`). Remaining `+54.7 Elo` under clairvoyant `Exact-Distribution BR` splits between `open-picks` early hidden-bench information asymmetry (`<=12T`), multi-turn `depth >= 1` continuation assumptions (PUCT vs Exact-BR adversary), and sub-1 pp pure-gate cutoffs. Probe 2B (`3v3`/`3v2` `CF-V_net v3` vs independent `8r BlindSpotLeaf 243k`) remains open.
 3. **Long-horizon `n0 + n1 >= 4` multi-mon stall & recovery-PP cycles**:
    - [`eval::compact_side_score`](../crates/bot/src/eval.rs) pools all 12 move slots into `w.pp * (sum_pp / sum_max_pp)`, `linear.rs` assumes infinite PP (`GAMMA = 0.985`) on `n0 + n1 <= 3`, and `CF-V_net v3` evaluates `n0 + n1 >= 4` leaves at 0-rollout depth. Any endurance lever must gate on stagnation (low mutual break hazard) over `n0 + n1 >= 4` multi-mon cycles rather than already-depleted `1v1` PP.
    - Separately, any future `kind=11` Turn-1 lead-swap NN training must first measure true signal RMS with replicated CRN blocks (`m >> 8`) before training.

@@ -1,20 +1,25 @@
-//! Adaptive iteration budget for one legacy blind battle decision.
-use crate::blind::BlindSearch;
+//! Adaptive iteration budget for one blind battle decision (`policy-v7`).
+//!
+//! Normal contested battle roots run the slice-invariant uncapped Bayesian Root Double-Oracle
+//! (`SteppedRootDo`, `1×1 .. 6×6` natural convergence up to `BATTLE_CAP = 243_000`). Forced
+//! switches (`replies <= 1`), settled endgames (`EndgameRegime != Normal`), and pre-stepped
+//! searches retain deterministic `LegacyAdaptiveBudget` early stopping every `13_500` iters.
+use crate::blind::{BlindSearch, RootDoConfig};
+use crate::root_do::SteppedRootDo;
 use crate::{Belief, Observer};
 use nc2000_engine::{battle::SearchChoice, dex::Dex};
 
 pub const BATTLE_CAP: u32 = 243_000;
-const INTERVAL: u32 = 13_500;
+pub(crate) const INTERVAL: u32 = 13_500;
 const MIN_GAP: f64 = 0.01;
 
 #[derive(Default)]
-pub(crate) struct AdaptiveBattleBudget {
+pub(crate) struct LegacyAdaptiveBudget {
     previous: Option<(u32, SearchChoice)>,
-    stopped: bool,
+    pub(crate) stopped: bool,
 }
 
-impl AdaptiveBattleBudget {
-    /// Absolute checkpoints make the decision independent of caller slice size.
+impl LegacyAdaptiveBudget {
     pub(crate) fn step(
         &mut self,
         search: &mut BlindSearch,
@@ -22,6 +27,7 @@ impl AdaptiveBattleBudget {
         belief: &Belief,
         obs: &Observer,
         n: u32,
+        cap: u32,
     ) -> u32 {
         if search.is_preview() {
             return search.step(dex, belief, obs, n);
@@ -30,25 +36,69 @@ impl AdaptiveBattleBudget {
         if done == 0 && search.eligible_flags().iter().filter(|&&ok| ok).count() == 1 {
             self.stopped = true;
         }
-        let target = done.saturating_add(n).min(BATTLE_CAP);
+        let target = done.saturating_add(n).min(cap);
         while !self.stopped && done < target {
             let next = target.min(done + INTERVAL - done % INTERVAL);
             done = search.step(dex, belief, obs, next - done);
-            if done < BATTLE_CAP && done % INTERVAL == 0 {
+            if done < cap && done % INTERVAL == 0 {
                 let candidate = sole_candidate(search);
                 self.record(done, candidate);
             }
         }
         done
     }
-    fn record(&mut self, done: u32, candidate: Option<SearchChoice>) {
+
+    pub(crate) fn record(&mut self, done: u32, candidate: Option<SearchChoice>) {
         self.stopped =
             candidate.is_some_and(|choice| self.previous == Some((done - INTERVAL, choice)));
         self.previous = candidate.map(|choice| (done, choice));
     }
 }
 
-fn sole_candidate(search: &BlindSearch) -> Option<SearchChoice> {
+pub(crate) struct AdaptiveBattleBudget {
+    inner: SteppedRootDo,
+    stopped: bool,
+}
+
+impl Default for AdaptiveBattleBudget {
+    fn default() -> Self {
+        Self {
+            inner: SteppedRootDo::new(RootDoConfig::for_budget(BATTLE_CAP)),
+            stopped: false,
+        }
+    }
+}
+
+impl AdaptiveBattleBudget {
+    /// Absolute checkpoints and atomic phase transitions make the decision
+    /// 0-ULP independent of caller slice size.
+    pub(crate) fn step(
+        &mut self,
+        search: &mut BlindSearch,
+        dex: &Dex,
+        belief: &Belief,
+        obs: &Observer,
+        n: u32,
+    ) -> u32 {
+        let done = self.inner.step(search, dex, belief, obs, n);
+        self.stopped = self.inner.is_done();
+        done
+    }
+
+    #[cfg(test)]
+    fn record(&mut self, done: u32, candidate: Option<SearchChoice>) {
+        self.inner.legacy.record(done, candidate);
+        self.stopped = self.inner.legacy.stopped;
+    }
+
+    /// Whether the driver has certified a decision (or exhausted `BATTLE_CAP`).
+    #[cfg(test)]
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped
+    }
+}
+
+pub(crate) fn sole_candidate(search: &BlindSearch) -> Option<SearchChoice> {
     let eligible = search.eligible_flags();
     let visits = search.visits();
     let eq = search.bayesian_equilibrium();
