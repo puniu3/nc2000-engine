@@ -51,6 +51,7 @@ pub mod import;
 pub mod linear;
 pub mod mask;
 pub mod mcts;
+pub mod nash_oracle;
 mod hp_evidence;
 pub mod observe;
 pub mod position;
