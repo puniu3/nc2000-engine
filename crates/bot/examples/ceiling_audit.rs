@@ -315,10 +315,28 @@ impl Agent for TimedWrap {
     }
 }
 
+fn scaled_root_do_config(cap: u32, margin: f64) -> RootDoConfig {
+    let scale = f64::from(cap.max(9_000)) / 243_000.0;
+    let q = |base: f64| ((base * scale).round() as u32).max(512);
+    RootDoConfig {
+        phase1a: q(40_500.0),
+        oracle_iters: q(13_500.0),
+        phase2: q(27_000.0),
+        polish_unit: q(9_000.0),
+        total_cap: cap,
+        pure_gate_margin: margin,
+        pure_gate_z: 1.28,
+        expand_margin: margin,
+        expand_z: 1.28,
+        mix_margin: margin,
+    }
+}
+
 struct RootDoBattleAgent {
     pool: Arc<MetaPool>,
     own_sets: Vec<PokemonSet>,
-    cap: u32,
+    label: String,
+    do_cfg: RootDoConfig,
     own_preview: Option<[u8; 3]>,
     lp: Option<LocalPlayer>,
     obs: Option<Observer>,
@@ -330,14 +348,16 @@ impl RootDoBattleAgent {
     fn new(
         pool: Arc<MetaPool>,
         own_sets: Vec<PokemonSet>,
-        cap: u32,
+        label: String,
+        do_cfg: RootDoConfig,
         own_preview: Option<[u8; 3]>,
         seed: u64,
     ) -> Self {
         Self {
             pool,
             own_sets,
-            cap,
+            label,
+            do_cfg,
             own_preview,
             lp: None,
             obs: None,
@@ -349,7 +369,7 @@ impl RootDoBattleAgent {
 
 impl Agent for RootDoBattleAgent {
     fn name(&self) -> String {
-        format!("root-do:{}", self.cap)
+        self.label.clone()
     }
     fn requires_player_log(&self) -> bool {
         true
@@ -390,14 +410,14 @@ impl Agent for RootDoBattleAgent {
         bel.sync(dex, obs);
         let pos = lp.position(dex, bel, obs, &mut self.rng).unwrap();
         let cfg = RmConfig {
-            iterations: self.cap,
+            iterations: self.do_cfg.total_cap,
             rule: SelRule::Ucb,
             c: 0.4,
             settlement: LeafSettlementMode::CfValuePuct,
             ..Default::default()
         };
         let mut bs = BlindSearch::from_observation(&pos, dex, cfg, side, self.rng.next());
-        let res = bs.run_root_double_oracle(dex, bel, obs, RootDoConfig::for_budget(self.cap));
+        let res = bs.run_root_double_oracle(dex, bel, obs, self.do_cfg.clone());
         if choices.contains(&res.choice) {
             res.choice
         } else {
@@ -417,12 +437,35 @@ fn build_arm(
     seed: u64,
 ) -> Box<dyn Agent> {
     let pol_own = own_triple.and_then(one_hot_preview_policy);
-    if let Some(rest) = spec.strip_prefix("root-do:") {
+    if let Some(rest) = spec.strip_prefix("root-do-scale:") {
+        let mut parts = rest.split(':');
+        let cap: u32 = parts.next().unwrap().parse().expect("bad root-do-scale cap");
+        let margin: f64 = match parts.next() {
+            Some(m_str) => {
+                let ms: u32 = m_str
+                    .strip_prefix('m')
+                    .expect("expected m<millis>")
+                    .parse()
+                    .expect("bad margin millis");
+                f64::from(ms) / 1000.0
+            }
+            None => 0.01,
+        };
+        Box::new(RootDoBattleAgent::new(
+            pool.clone(),
+            own_sets.to_vec(),
+            spec.to_string(),
+            scaled_root_do_config(cap, margin),
+            own_triple,
+            seed,
+        ))
+    } else if let Some(rest) = spec.strip_prefix("root-do:") {
         let cap: u32 = rest.parse().expect("bad root-do cap");
         Box::new(RootDoBattleAgent::new(
             pool.clone(),
             own_sets.to_vec(),
-            cap,
+            spec.to_string(),
+            RootDoConfig::for_budget(cap),
             own_triple,
             seed,
         ))
@@ -1229,11 +1272,17 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
     };
     let br_mode = flag("--br-mode").unwrap_or_else(|| "blind".into()); // "blind" | "clairvoyant" | "exact_dist"
     assert!(matches!(br_mode.as_str(), "blind" | "clairvoyant" | "exact_dist"));
-    let def_policy = flag("--def-policy").unwrap_or_else(|| "v5".into()); // "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do"
-    assert!(matches!(def_policy.as_str(), "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do"));
+    let def_policy = flag("--def-policy").unwrap_or_else(|| "v5".into()); // "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do" | "root_do_scale" | "root_do_scale_m005"
+    assert!(matches!(
+        def_policy.as_str(),
+        "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do" | "root_do_scale" | "root_do_scale_m005"
+    ));
     let def_fixed = def_policy == "fixed243k";
     let def_mix005 = def_policy == "mix005" || def_policy == "c08_mix005";
-    let def_root_do = def_policy == "root_do";
+    let def_root_do = matches!(
+        def_policy.as_str(),
+        "root_do" | "root_do_scale" | "root_do_scale_m005"
+    );
     let def_c: f64 = if def_policy == "c08_mix005" { 0.8 } else { 0.4 };
     let catalog_path = flag("--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
     let pair_start: usize = flag("--pair-start").map_or(0, |v| v.parse().unwrap());
@@ -1241,6 +1290,16 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
     let def_cap: u32 = flag("--def-cap").map_or(BATTLE_CAP, |v| v.parse().unwrap());
     let br_iters: u32 = flag("--br-iters").map_or(243_000, |v| v.parse().unwrap());
     let shadow_cap: u32 = flag("--shadow-cap").map_or(81_000, |v| v.parse().unwrap());
+    let def_do_cfg = match def_policy.as_str() {
+        "root_do_scale" => scaled_root_do_config(def_cap, 0.01),
+        "root_do_scale_m005" => scaled_root_do_config(def_cap, 0.005),
+        _ => RootDoConfig::for_budget(def_cap),
+    };
+    let shadow_do_cfg = match def_policy.as_str() {
+        "root_do_scale" => scaled_root_do_config(shadow_cap, 0.01),
+        "root_do_scale_m005" => scaled_root_do_config(shadow_cap, 0.005),
+        _ => RootDoConfig::for_budget(shadow_cap),
+    };
     let preview_iters: u32 = flag("--preview-iters").map_or(27_000, |v| v.parse().unwrap());
     let seed: u64 = flag("--seed").map_or(2026112840, |v| v.parse().unwrap());
     let threads: usize = flag("--threads").map_or(8, |v| v.parse().unwrap()).max(1);
@@ -1471,7 +1530,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                     dex,
                                     &bel_def,
                                     &obss[def_side],
-                                    RootDoConfig::for_budget(def_cap),
+                                    def_do_cfg,
                                 );
                                 if needs[att_side] && att_legal.len() >= 2 {
                                     let shape = format!("{}x{}", res.support_a, res.max_support_b);
@@ -1623,7 +1682,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                         dex,
                                         &bel_def,
                                         &obss[def_side],
-                                        RootDoConfig::for_budget(shadow_cap),
+                                        shadow_do_cfg,
                                     );
                                     res.policy
                                 } else {
