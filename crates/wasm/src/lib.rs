@@ -2731,6 +2731,16 @@ mod tests {
         );
 
         let (lines_json, request_json) = preview_stream(&opp, &own);
+        // TrajCalib runs `stepped_slots = 4` concurrent calibration trajectories
+        // whose Turn-1 PUCT is `TrajCalibConfig::turn1_iters = 128` iterations
+        // deep, and `rootPolicy` reports per-slot `my_n`/`my_w`. Visits are
+        // driven by the CRN task queue, so they are prior-independent; only a
+        // slot's `mean` can move once its Turn-1 tree has consumed the prior.
+        // `step(120)` therefore stays inside a single (first) trajectory, and on
+        // seed 7 that one trajectory happens to read identically under both
+        // opposite lead priors. Step a full round — 4 slots x 128 iters = 512 —
+        // so several trajectories complete and the prior is observable.
+        const PROTO_STEP: u32 = 512;
         let run_proto = |prior_text: &str| -> String {
             let mut ps = WasmProtocolSearcher::new(&dex, 1, &pool_json, 7, None, None)
                 .map_err(|_| "protocol searcher")
@@ -2741,7 +2751,7 @@ mod tests {
             assert_eq!(rep["applied"], true, "{rep}");
             ps.push_lines(&lines_json).map_err(|_| "push").unwrap();
             assert!(ps.on_request(&request_json).map_err(|_| "req").unwrap());
-            ps.step(120).map_err(|_| "step").unwrap();
+            ps.step(PROTO_STEP).map_err(|_| "step").unwrap();
             ps.root_policy()
         };
         assert_ne!(

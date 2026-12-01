@@ -1322,7 +1322,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                             Vec::new()
                         };
 
-                        // 1. Defender chooses via exact production `policy-v5` (`adaptive 243k`).
+                        // 1. Defender chooses via exact production `policy-v6` (`adaptive 243k`).
                         let mut def_trace_snap: Option<Value> = None;
                         let def_choice = if !needs[def_side] {
                             None

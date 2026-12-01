@@ -1,10 +1,10 @@
 # Bot Strength, Search & Belief Reference
 
-Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified benchmarks, measured-null dead ends, and open structural frontiers on `HEAD` (`policy-v5` / `castle-policy-v5`). Consult live code under [`crates/bot/src/`](../crates/bot/src/) rather than gitignored scratch archives (`findings/`, `tmp/`, `.git/sota/`).
+Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified benchmarks, measured-null dead ends, and open structural frontiers on `HEAD` (`policy-v6` / `castle-policy-v6`). Consult live code under [`crates/bot/src/`](../crates/bot/src/) rather than gitignored scratch archives (`findings/`, `tmp/`, `.git/sota/`).
 
 ---
 
-## 1. Shipped Architecture (`policy-v5` / `castle-policy-v5`)
+## 1. Shipped Architecture (`policy-v6` / `castle-policy-v6`)
 
 ### 1.1 Budgets & Adaptive Stopping ([`data/live-search.json`](../data/live-search.json), [`data/search-profiles.json`](../data/search-profiles.json), [`adaptive_budget.rs`](../crates/bot/src/adaptive_budget.rs))
 - **Live battle budget**: `AdaptiveBattleBudget` (`battle.adaptive = 243,000` cap, `13,500`-iteration checkpoints, `0.01` reward gap, UCB `c = 0.4`). Stops immediately on a public singleton or after two consecutive checkpoints agree on the same leader with every rival below the Bayesian root LP cutoff and trailing by `>= 0.01` on fresh `bayesian_equilibrium().action_values`, with the non-mix early-stop guard scoped to `EndgameRegime::Normal` (so settled `SafeWin` roots stop cleanly). See [adaptive budget saturation study](search-budget-saturation.md).
@@ -35,7 +35,7 @@ Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified be
 
 ### 1.5 Imperfect-Information Reconstruction & Belief ([`belief.rs`](../crates/bot/src/belief.rs), [`observe.rs`](../crates/bot/src/observe.rs), [`hp_evidence.rs`](../crates/bot/src/hp_evidence.rs))
 - **Player observation boundary**: All product paths reconstruct roots strictly through [`ObservedPosition`](../crates/bot/src/position.rs) / [`LocalPlayer`](../crates/bot/src/player.rs) with symmetric hidden timers ([`player_state.rs`](../crates/bot/src/player_state.rs)), `|teamsize|` pick-count tracking ([`import.rs`](../crates/bot/src/import.rs)), live Hidden Power narrowing, and deductive passive-item exclusions.
-- **Pool trust & off-pool synthesis**: While `Belief::alive` is non-empty over [`data/belief-pool-v3/belief-pool.json`](../data/belief-pool-v3/belief-pool.json) (`527` entries), filtering and Turn-0 preview are exact. After contradiction, `Belief` activates near-pool soft shell repair, quantile-coupled `FallbackCandPool` synthesis, bundled zero-prior Gen 2 species coverage ([`belief_supplement_v1.json`](../crates/bot/src/belief_supplement_v1.json)), and EV/IV spread synthesis validated against revealed moves, items, and public HP buckets (independent party-sampling RNG stream).
+- **Pool trust & off-pool synthesis (`policy-v6`)**: While `Belief::alive` is non-empty over [`data/belief-pool-v3/belief-pool.json`](../data/belief-pool-v3/belief-pool.json) (`527` entries), filtering and Turn-0 preview are exact (0-ULP bit-identical to `policy-v5`). When `Belief::alive` is empty — including **Turn-0 Team Preview** (fixing the pre-`SteppedCfPreview` `W = 1` single-world fallback collapse) — `Belief` activates `>= n_mons - 2` (`>= 4/6`) near-pool soft shell repair (`Source 1`), quantile-coupled Item-Clause-valid `FallbackCandPool` synthesis (`Source 2`), bundled zero-prior Gen 2 species coverage ([`belief_supplement_v1.json`](../crates/bot/src/belief_supplement_v1.json)), and EV/IV spread synthesis validated against revealed moves, items, and public HP buckets (independent party-sampling RNG stream).
 - **Opt-in priors**: `BeliefPrior` ([`prior.rs`](../crates/bot/src/prior.rs)) and `PickPrior` ([`pick_prior.rs`](../crates/bot/src/pick_prior.rs)) are inert by default; see [`docs/community-belief-prior-design.md`](community-belief-prior-design.md).
 - **World subsampling & canonical Quick Claw keys ([`blind.rs`](../crates/bot/src/blind.rs), [`smmcts.rs`](../crates/bot/src/smmcts.rs))**: `MAX_SUBSAMPLED_WORLDS = 24`. Dead-claw search-key quotienting (`quick_claw_observable_fast` + `BattleSearchCache::any_quick_claw`) omits `quick_claw_roll` when no surviving picked Pokémon holds `Quick Claw` and strips stale `QUICK_CLAW_ACTION_SPEED` (`65535`) on idle requests; idle roots share one root `Node`, `det_cache`, and `RootTypeStats` across sampled `quick_claw_roll` draws (`+22` Elo over `1,200` CRN games on `--claw-min 1`).
 
@@ -57,12 +57,22 @@ Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified be
   - Disagreement-only TV-weighted delta: **`+0.44 ± 0.40 pp`** (`z = +1.09`).
   - First-order full-game Elo impact: `team-pool-v4` (`256`g) `+5.00 Elo` (`[-3.36, +13.36]`), unseen `bp3` (`254`g) `+1.52 Elo` (`[-6.56, +9.61]`), combined **`+3.27 Elo` (95% CI `[-2.55, +9.08 Elo]`, `z = +1.10`)** — rules out `>= 3 Elo` loss at 95% CI while delivering `-18–22%` mean speedup.
 
-### 2.3 `policy-v4` Theoretical Ceiling Audit (`918fcea5`, [`ceiling_audit.rs`](../crates/bot/examples/ceiling_audit.rs), `1,712` CRN games + `437` exact `BoundSolver` endgames)
+### 2.3 `policy-v6` Off-Pool Turn-0 Multi-World Preview & `>= 4/6` Soft Shell Repair
+- **Held-out off-pool calibration (`belief_probe --mode calibration`, `56` games / `131` positions)**: Every metric improved monotonically — `active_unseen_move_prob` `0.7455 -> 0.7503`, `bench_unseen_move_prob` `0.7798 -> 0.7854`, `item_true_prob` `0.5002 -> 0.5080`, `item_log_likelihood` **`-3.3061 -> -3.2225` (`+0.0836` nats)**, `eff_distinct_loadouts` `2.6809 -> 2.7204`.
+- **End-to-end live `720k` Team Preview + `27k` battle vs `open-sets` oracle (`512`g/arm CRN across `527` real `belief-pool-v3` shells with opponent shell stripped)**:
+  - `policy-v5` baseline (`Turn-0 W = 1`, `Source 1 >= 5/6`): `open-sets` won `298W–214L` (`58.20% ± 1.85 pp`, **`+57.5 Elo`**).
+  - `policy-v6` (`Turn-0 FallbackCandPool`, `Source 1 >= 4/6`): `open-sets` dropped to `280W–231L–1T` (`54.79% ± 1.93 pp`, **`+33.4 Elo`**, matching in-battle-only Probe 3B's `+38.2 Elo`).
+  - Paired CRN delta: **`-3.42 ± 2.41 pp`** (`95% CI [-8.20, +1.27] pp`, `z = -1.42`, `p = 0.157`, point estimate **`+24.2 Elo` recovery**; first half `0..128` `-6.84 ± 3.65 pp`, second half `128..256` `+0.00 ± 3.14 pp`), with `0-ULP` in-pool invariance and `+3%` off-pool `720k` preview latency.
+
+### 2.4 Theoretical Ceiling Audit (`918fcea5` & Wave-2 Probe 4A/4B, [`ceiling_audit.rs`](../crates/bot/examples/ceiling_audit.rs))
 - **Probe 1 — In-battle budget scaling vs `adaptive 243k` (`team-pool-v4`, shared `27k` preview)**: Flat across a `27×` range — `27k` (`256`g) `49.22%` (`-5.4 Elo`), `81k` (`256`g) `50.78%` (`+5.4 Elo`), `243k` fixed (`384`g) `48.44%` (`-10.9 Elo`), `729k` fixed (`252`g) `48.81%` (`-8.3 Elo`). Pure in-battle depth with fixed `CF-V_net v3 + P_net` is saturated by `27k–81k` and adaptive stopping incurs zero strength loss.
 - **Probe 2A — Exact `BoundSolver` `<= 2v1` endgame regret (`437` states across `288` games)**: Tight certified subset (`val_width <= 0.05`, `N = 57`): policy regret **`[0.01 pp, 1.12 pp]`** (mid **`0.57 pp`**, identical to clairvoyant `Open-Picks`; `1v1` mid `0.38 pp`, `2v1` mid `0.65 pp`; `0/437` with `v4_loss_lo > 2 pp`). `<= 2v1` endgames sit at the mathematical Nash ceiling (`< 1 pp`).
 - **Probe 3 — Hidden-information upper bounds (`243k` fixed, `256`g each)**:
   - **3A In-pool clairvoyant (`open-picks` vs `v4`)**: `49.61% ± 2.63%` (`-2.7 Elo`, `z = -0.15`) → in-pool information gap is statistically zero (`~0 Elo`).
-  - **3B Off-pool cold-start (`open-sets` vs `v4-offpool`, opponent shell stripped from `belief-pool-v3`)**: `55.47% ± 2.79%` (**`+38.2 Elo`**, 95% CI `[0.0, +77.2]`, `z = +1.96`) → genuine `~+38 Elo` theoretical headroom on off-pool belief calibration.
+  - **3B Off-pool cold-start (`open-sets` vs `v4-offpool`, shared preview)**: `55.47% ± 2.79%` (**`+38.2 Elo`**, 95% CI `[0.0, +77.2]`, `z = +1.96`); end-to-end live `720k` preview on `527` `bp3` shells measured `+57.5 Elo` on `policy-v5` → **`+33.4 Elo`** on `policy-v6`.
+- **Probe 4A & 4B — In-battle unilateral exploitability on `policy-v5` (`team-pool-v4`, `adaptive 243k` def vs `243k` BR + `81k` independent-RNG shadow, `256`g each)**:
+  - **4A Rules-compliant zero-cheating `Shadow-BR` (`blind`, `256`g)**: `132W–124L` (`51.56% ± 3.03 pp`, 95% CI `[45.70%, 57.42%]`, `+10.9 Elo`, `z = +0.51, p = 0.61`; `def_mix = 5.60%`, `top1_hit = 67.42%`), rising to `65.1%` on long `>= 25T` games (`43`g) once sets are revealed.
+  - **4B Clairvoyant `Live-Policy BR` (`clairvoyant`, `256`g)**: **`157W–99L`** (decisive pairs `40–11`, **`61.33% ± 2.61 pp`**, 95% CI `[56.25%, 66.41%]`, **`+80.1 Elo`, `z = +4.33, p = 1.5e-5`**; `def_mix = 5.56%`, `top1_hit = 83.47%`). Contrast with Probe 3A (`open-picks` without policy oracle: `-2.7 Elo`): pure in-battle policy-reading exploitability is **`~+80 Elo`** once sets are known. Root-trace diagnosis (`111` turns) shows `45.9%` of contested turns admit only `1` row into the root LP, decoupled UCB1 + `KAPPA_CELL = 64` additive-prior shrinkage erases off-diagonal 2×2 RPS interactions, while naive `c = 0.8` widening degraded resistance (`+7.03 pp` worse, `64.84%` over `128`g).
 
 ---
 
@@ -91,10 +101,10 @@ Authoritative snapshot of `crates/bot` playing-strength mechanisms, certified be
 
 ## 4. Open Structural Frontiers
 
-1. **Off-pool cold-start belief calibration (`~+38 Elo` measured upper bound)**:
-   - Probe 3B established a real `+38.2 Elo` (`95% CI [0.0, +77.2]`) ceiling against `open-sets` when the opponent shell is absent from `belief-pool-v3`. Always evaluate against `OpenAgent` oracle controls and held-out human rosters via [`belief_probe.rs`](../crates/bot/examples/belief_probe.rs) — never rely on `BlindAgent`-vs-`BlindAgent` self-play alone (`offpool_fallback_gauntlet`), raw spectator reveal counts, or hard Gen 2 damage-roll / speed-tie exclusions.
-2. **Unmeasured Wave-2 ceiling bounds (`3v3`/`3v2` evaluator bias & unilateral exploitability)**:
-   - Wave 2 probes in [`ceiling_audit.rs`](../crates/bot/examples/ceiling_audit.rs) remain open to quantify (a) `3v3`/`3v2` `CF-V_net v3` evaluator bias against an independent `8r BlindSpotLeaf 243k` reference (Probe 2B) and (b) in-battle unilateral exploitability via `Shadow-BR` (Probe 4A) and clairvoyant `Live-Policy BR` (Probe 4B).
+1. **Remaining off-pool cold-start belief calibration (`~+33–38 Elo` after `policy-v6`)**:
+   - `policy-v6` cut the end-to-end live-`720k`-preview off-pool gap from `+57.5 Elo` to `+33.4 Elo` (`512`g/arm) with zero external priors. Remaining headroom is primarily opponent pick/lead conditioning (`PickPrior` from player-deduplicated Castle/PS human logs) and in-battle move/item posterior calibration; always evaluate against `OpenAgent` oracle controls and held-out human rosters via [`belief_probe.rs`](../crates/bot/examples/belief_probe.rs).
+2. **In-battle unilateral exploitability (`+80.1 Elo` on Probe 4B `clairvoyant` `Live-Policy BR`) & Probe 2B (`3v3`/`3v2` `CF-V_net` bias)**:
+   - Probe 4B quantified a `+80.1 Elo` (`z = +4.33`) in-battle exploitability gap once opponent sets are known. Naive randomization (`visit-sample`, `c = 0.8`) degrades pure-strategy spots; closing this requires principled root payoff-matrix estimation / equilibrium solving (reducing decoupled-UCB1 starvation and additive-prior RPS erasure) rather than threshold/exploration knob-twiddling. Probe 2B (`3v3`/`3v2` `CF-V_net v3` vs independent `8r BlindSpotLeaf 243k`) remains open.
 3. **Long-horizon `n0 + n1 >= 4` multi-mon stall & recovery-PP cycles**:
    - [`eval::compact_side_score`](../crates/bot/src/eval.rs) pools all 12 move slots into `w.pp * (sum_pp / sum_max_pp)`, `linear.rs` assumes infinite PP (`GAMMA = 0.985`) on `n0 + n1 <= 3`, and `CF-V_net v3` evaluates `n0 + n1 >= 4` leaves at 0-rollout depth. Any endurance lever must gate on stagnation (low mutual break hazard) over `n0 + n1 >= 4` multi-mon cycles rather than already-depleted `1v1` PP.
    - Separately, any future `kind=11` Turn-1 lead-swap NN training must first measure true signal RMS with replicated CRN blocks (`m >> 8`) before training.

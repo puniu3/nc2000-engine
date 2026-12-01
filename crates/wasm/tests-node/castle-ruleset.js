@@ -185,13 +185,13 @@ function padTeam(sets) {
 
   const psSearcher = new wasm.ProtocolSearcher(dex, 0, poolJson, 1, 1.4);
   checkEq(psSearcher.ruleset(), "gen2stadium2", "default ProtocolSearcher uses gen2stadium2");
-  checkEq(psSearcher.compiledPreviewBuild(), "policy-v5", "PS compiledPreviewBuild is policy-v5");
+  checkEq(psSearcher.compiledPreviewBuild(), "policy-v6", "PS compiledPreviewBuild is policy-v6");
   psSearcher.setRuleset("castle");
   checkEq(psSearcher.ruleset(), "castle-free", "setRuleset switches to castle-free");
   checkEq(
     psSearcher.compiledPreviewBuild(),
-    "castle-policy-v5",
-    "Castle compiledPreviewBuild is castle-policy-v5",
+    "castle-policy-v6",
+    "Castle compiledPreviewBuild is castle-policy-v6",
   );
   psSearcher.setRuleset("castle-tournament");
   checkEq(
@@ -213,8 +213,8 @@ function padTeam(sets) {
   checkEq(castleSearcher.ruleset(), "castle-free", "ProtocolSearcher.withRuleset sets Castle unlimited default");
   checkEq(
     castleSearcher.compiledPreviewBuild(),
-    "castle-policy-v5",
-    "ProtocolSearcher.withRuleset reports castle-policy-v5",
+    "castle-policy-v6",
+    "ProtocolSearcher.withRuleset reports castle-policy-v6",
   );
   castleSearcher.free();
 
