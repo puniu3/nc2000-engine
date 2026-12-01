@@ -60,6 +60,7 @@ enum ArmSpec {
         cap: u32,
         blind: bool,
         opp_pick_smoothing: Option<f64>,
+        condition_on_lead: bool,
     },
 }
 
@@ -130,12 +131,35 @@ fn parse_arm(spec: &str) -> ArmSpec {
             cap: rest.parse().expect("bad root-do cap"),
             blind: false,
             opp_pick_smoothing: None,
+            condition_on_lead: false,
         }
     } else if let Some(rest) = spec.strip_prefix("root-do-blind:") {
         ArmSpec::RootDo {
             cap: rest.parse().expect("bad root-do-blind cap"),
             blind: true,
             opp_pick_smoothing: None,
+            condition_on_lead: false,
+        }
+    } else if let Some(rest) = spec.strip_prefix("root-do-opp-lead:") {
+        let mut parts = rest.split(',');
+        let cap: u32 = parts
+            .next()
+            .expect("root-do-opp-lead:CAP")
+            .parse()
+            .expect("bad root-do-opp-lead cap");
+        let mut smoothing = 0.15f64;
+        for kv in parts {
+            if let Some(v) = kv.strip_prefix("s=") {
+                smoothing = v.parse().expect("bad s");
+            } else if !kv.is_empty() {
+                panic!("unknown root-do-opp-lead option: {kv}");
+            }
+        }
+        ArmSpec::RootDo {
+            cap,
+            blind: true,
+            opp_pick_smoothing: Some(smoothing),
+            condition_on_lead: true,
         }
     } else if let Some(rest) = spec.strip_prefix("root-do-opp:") {
         let mut parts = rest.split(',');
@@ -156,9 +180,10 @@ fn parse_arm(spec: &str) -> ArmSpec {
             cap,
             blind: true,
             opp_pick_smoothing: Some(smoothing),
+            condition_on_lead: false,
         }
     } else {
-        panic!("unknown arm spec {spec:?} (expected oracle:D[,opts] | tree:ITERS[,opts] | root-do:CAP | root-do-blind:CAP | root-do-opp:CAP[,s=0.15])");
+        panic!("unknown arm spec {spec:?} (expected oracle:D[,opts] | tree:ITERS[,opts] | root-do:CAP | root-do-blind:CAP | root-do-opp:CAP[,s=0.15] | root-do-opp-lead:CAP[,s=0.15])");
     }
 }
 
@@ -306,6 +331,61 @@ fn compute_shared_preview_triple(
     compute_shared_preview_triple_and_opp_pol(dex, b, side, own_sets, pool, iters, false, seed).0
 }
 
+/// Exact Bayes conditioning of a 60-action canonical preview policy on the publicly revealed
+/// opponent Turn-1 lead (`lead_slot_1based` in `1..=6`). Zeroes out all triples with
+/// `triple[0] != lead_slot_1based` and renormalizes. Returns `None` if `lead_mass < min_mass`
+/// (caller falls back to uniform rather than hallucinating a bench on an unexpected lead).
+fn condition_opp_pol60_on_lead(
+    opp_pol60: &[f64],
+    lead_slot_1based: u8,
+    min_mass: f64,
+) -> Option<Vec<f64>> {
+    let acts = preview_actions();
+    if opp_pol60.len() != acts.len() || !(1..=6).contains(&lead_slot_1based) {
+        return None;
+    }
+    let mut out = vec![0.0f64; acts.len()];
+    let mut lead_mass = 0.0f64;
+    for (idx, &t) in acts.iter().enumerate() {
+        if t[0] == lead_slot_1based && opp_pol60[idx] > 0.0 {
+            out[idx] = opp_pol60[idx];
+            lead_mass += opp_pol60[idx];
+        }
+    }
+    if lead_mass < min_mass {
+        return None;
+    }
+    for v in &mut out {
+        *v /= lead_mass;
+    }
+    Some(out)
+}
+
+fn eval_opp_pick_prob_uncond_mask(opp_pol60: &[f64], actual_pick: [u8; 3]) -> f64 {
+    let acts = preview_actions();
+    let lead_bit = 1u8 << (actual_pick[0] - 1);
+    let true_mask = (1u8 << (actual_pick[0] - 1))
+        | (1u8 << (actual_pick[1] - 1))
+        | (1u8 << (actual_pick[2] - 1));
+    let mut compat_mass = 0.0;
+    let mut true_mass = 0.0;
+    for (idx, &t) in acts.iter().enumerate() {
+        let p = opp_pol60.get(idx).copied().unwrap_or(0.0);
+        let m = (1u8 << (t[0] - 1)) | (1u8 << (t[1] - 1)) | (1u8 << (t[2] - 1));
+        if (m & lead_bit) != 0 {
+            compat_mass += p;
+            if m == true_mask {
+                true_mass += p;
+            }
+        }
+    }
+    if compat_mass > 1e-12 {
+        true_mass / compat_mass
+    } else {
+        0.1
+    }
+}
+
 fn eval_opp_pick_prob_given_lead(opp_pol60: &[f64], actual_pick: [u8; 3]) -> f64 {
     let acts = preview_actions();
     let canon = if actual_pick[1] > actual_pick[2] {
@@ -387,6 +467,7 @@ struct PlayerRuntime {
     tree: Option<NashTree>,
     bel: Belief,
     opp_pol60: Option<Vec<f64>>,
+    opp_lead_1based: Option<u8>,
     rng: SplitMix64,
     total_ms: f64,
     decisions: u32,
@@ -409,15 +490,21 @@ impl PlayerRuntime {
         seed: u64,
     ) -> Self {
         let is_blind = matches!(spec, ArmSpec::RootDo { blind: true, .. });
-        let opp_smoothing = match spec {
-            ArmSpec::RootDo { opp_pick_smoothing, .. } => opp_pick_smoothing,
-            _ => None,
+        let (opp_smoothing, cond_lead) = match spec {
+            ArmSpec::RootDo {
+                opp_pick_smoothing,
+                condition_on_lead,
+                ..
+            } => (opp_pick_smoothing, condition_on_lead),
+            _ => (None, false),
         };
         let bel = if is_blind {
             let mut bb = Belief::new(dex, pool, obs);
             bb.sync(dex, obs);
-            if let (Some(sm), Some(ref pol)) = (opp_smoothing, &opp_pol60) {
-                bb.condition_canonical_pick_policy(pol, sm, obs);
+            if !cond_lead {
+                if let (Some(sm), Some(ref pol)) = (opp_smoothing, &opp_pol60) {
+                    bb.condition_canonical_pick_policy(pol, sm, obs);
+                }
             }
             bb
         } else {
@@ -450,6 +537,7 @@ impl PlayerRuntime {
             tree,
             bel,
             opp_pol60,
+            opp_lead_1based: None,
             rng: SplitMix64::new(seed),
             total_ms: 0.0,
             decisions: 0,
@@ -471,18 +559,39 @@ impl PlayerRuntime {
         legal: &[SearchChoice],
         opp_contested: bool,
     ) -> (SearchChoice, Vec<(SearchChoice, f64)>) {
+        // Record publicly revealed Turn-1 opponent lead slot (1-based `1..=6`) before early return.
+        if self.opp_lead_1based.is_none() && b.turn == 1 {
+            let opp = 1 - side;
+            if let Some(&slot0) = b.sides[opp].party.first() {
+                self.opp_lead_1based = Some(slot0 + 1);
+            }
+        }
         if legal.len() <= 1 {
             return (legal[0], vec![(legal[0], 1.0)]);
         }
         let is_blind = matches!(self.spec, ArmSpec::RootDo { blind: true, .. });
-        let opp_smoothing = match self.spec {
-            ArmSpec::RootDo { opp_pick_smoothing, .. } => opp_pick_smoothing,
-            _ => None,
+        let (opp_smoothing, cond_lead) = match self.spec {
+            ArmSpec::RootDo {
+                opp_pick_smoothing,
+                condition_on_lead,
+                ..
+            } => (opp_pick_smoothing, condition_on_lead),
+            _ => (None, false),
         };
         self.bel.sync(dex, obs);
         if is_blind {
             if let (Some(sm), Some(ref pol)) = (opp_smoothing, &self.opp_pol60) {
-                self.bel.condition_canonical_pick_policy(pol, sm, obs);
+                if cond_lead {
+                    if let Some(lead) = self.opp_lead_1based {
+                        if let Some(cond_pol) = condition_opp_pol60_on_lead(pol, lead, 0.05) {
+                            self.bel.condition_canonical_pick_policy(&cond_pol, sm, obs);
+                        } else {
+                            self.bel.clear_pick_draws();
+                        }
+                    }
+                } else {
+                    self.bel.condition_canonical_pick_policy(pol, sm, obs);
+                }
             }
         } else if let Some(op) = one_hot_preview_policy(opp_pick) {
             self.bel.condition_canonical_pick_policy(&op, 0.0, obs);
@@ -634,20 +743,34 @@ fn run_duel(dex: &Dex, args: &[String]) {
         }
         out
     });
-    let opp_prob_given_lead_avg = {
-        let mut s = 0.0;
+    let (opp_prob_given_lead_avg, opp_prob_uncond_avg, lead_hit_rate) = {
+        let mut s_lead = 0.0;
+        let mut s_uncond = 0.0;
+        let mut hits = 0usize;
         let mut c = 0usize;
         for (pa, pb, op_a, op_b) in &previews {
             if let Some(p) = op_a {
-                s += eval_opp_pick_prob_given_lead(p, *pb);
+                s_lead += eval_opp_pick_prob_given_lead(p, *pb);
+                s_uncond += eval_opp_pick_prob_uncond_mask(p, *pb);
+                if condition_opp_pol60_on_lead(p, pb[0], 0.05).is_some() {
+                    hits += 1;
+                }
                 c += 1;
             }
             if let Some(p) = op_b {
-                s += eval_opp_pick_prob_given_lead(p, *pa);
+                s_lead += eval_opp_pick_prob_given_lead(p, *pa);
+                s_uncond += eval_opp_pick_prob_uncond_mask(p, *pa);
+                if condition_opp_pol60_on_lead(p, pa[0], 0.05).is_some() {
+                    hits += 1;
+                }
                 c += 1;
             }
         }
-        if c > 0 { s / (c as f64) } else { 0.0 }
+        if c > 0 {
+            (s_lead / (c as f64), s_uncond / (c as f64), (hits as f64) / (c as f64))
+        } else {
+            (0.0, 0.0, 0.0)
+        }
     };
 
     struct GameOut {
@@ -894,6 +1017,8 @@ fn run_duel(dex: &Dex, args: &[String]) {
             "avg_nodes_a": r4(n_a_tot as f64 / f64::from(cont_a_tot.max(1))),
             "avg_turns": r4(avg_turns),
             "opp_bench_prob_given_lead": r4(opp_prob_given_lead_avg),
+            "opp_bench_prob_uncond_mask": r4(opp_prob_uncond_avg),
+            "lead_hit_rate": r4(lead_hit_rate),
             "wall_s": r4(t0.elapsed().as_secs_f64()),
         })
     );
@@ -975,20 +1100,34 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
         }
         out
     });
-    let opp_prob_given_lead_avg = {
-        let mut s = 0.0;
+    let (opp_prob_given_lead_avg, opp_prob_uncond_avg, lead_hit_rate) = {
+        let mut s_lead = 0.0;
+        let mut s_uncond = 0.0;
+        let mut hits = 0usize;
         let mut c = 0usize;
         for (pa, pb, op_a, op_b) in &previews {
             if let Some(p) = op_a {
-                s += eval_opp_pick_prob_given_lead(p, *pb);
+                s_lead += eval_opp_pick_prob_given_lead(p, *pb);
+                s_uncond += eval_opp_pick_prob_uncond_mask(p, *pb);
+                if condition_opp_pol60_on_lead(p, pb[0], 0.05).is_some() {
+                    hits += 1;
+                }
                 c += 1;
             }
             if let Some(p) = op_b {
-                s += eval_opp_pick_prob_given_lead(p, *pa);
+                s_lead += eval_opp_pick_prob_given_lead(p, *pa);
+                s_uncond += eval_opp_pick_prob_uncond_mask(p, *pa);
+                if condition_opp_pol60_on_lead(p, pa[0], 0.05).is_some() {
+                    hits += 1;
+                }
                 c += 1;
             }
         }
-        if c > 0 { s / (c as f64) } else { 0.0 }
+        if c > 0 {
+            (s_lead / (c as f64), s_uncond / (c as f64), (hits as f64) / (c as f64))
+        } else {
+            (0.0, 0.0, 0.0)
+        }
     };
 
     struct BrOut {
