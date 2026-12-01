@@ -170,31 +170,14 @@ fn castle_rejects_invalid_mode_before_any_network_io() {
 }
 
 #[test]
-fn castle_rejects_invalid_tier_gracefully_or_accepts() {
-    // `--tier` is documented as `default | mercy`; anything else currently
-    // silently degrades to `default`. This test documents that behaviour: an
-    // invalid tier must not be treated as mercy.
-    let (code, _stdout, stderr) = run_bot(&[
-        "castle",
-        "--tier",
-        "totally-bogus",
-        "--room",
-        "K",
-        "--quiet",
-        // Stop immediately: 0-second host timeout on a room that we never reach.
-        "--host-timeout-sec",
-        "0",
-        "--games",
-        "0",
-    ]);
-    // We do not assert the exit code (it may attempt a TCP connect to
-    // psense.lib.net which is out of scope for this test run); we only assert
-    // that the bogus tier did not silently enable mercy-level search.
-    let _ = code;
-    assert!(
-        !stderr.contains("mercy") || stderr.contains("tier=default"),
-        "bogus --tier must not be treated as mercy, stderr: {stderr}"
-    );
+fn castle_rejects_undocumented_tiers() {
+    for tier in ["totally-bogus", "handicap", "tiera", "tier-a", "sub"] {
+        let (code, _, stderr) = run_bot(&[
+            "castle", "--tier", tier, "--room", "http://127.0.0.1:0/PS.cgi", "--quiet",
+        ]);
+        assert_ne!(code, 0, "accepted tier {tier}");
+        assert!(stderr.contains(&format!("invalid --tier `{tier}`")), "{stderr}");
+    }
 }
 
 // ---------------------------------------------------------------------------

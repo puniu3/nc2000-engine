@@ -29,7 +29,7 @@ use crate::castle::html::{
     classify_page, parse_battle_turn_html, parse_pdat_html, parse_room_turn_limit,
     parse_team_preview_html, resolve_bot_outcome, OptionKind, PageKind, PreviewMonInfo,
 };
-use crate::castle::http::{encode_team_pd0_cookie, PbsHttpClient};
+use crate::castle::http::{encode_euc_jp_percent, encode_team_pd0_cookie, PbsHttpClient};
 use crate::castle::llog::{advance_llog_to_turn, parse_llog_html};
 use crate::castle::observe::{
     base_meta_pool, build_position_spec, load_opponent_db, parse_or_fallback_preview_pick,
@@ -188,7 +188,7 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
     let tier = args.tier.trim().to_ascii_lowercase();
     let is_mercy = match tier.as_str() {
         "default" => false,
-        "mercy" | "handicap" | "tiera" | "tier-a" | "sub" => true,
+        "mercy" => true,
         _ => return Err(format!("invalid --tier `{}`", args.tier)),
     };
     let canonical_tier = if is_mercy { "mercy" } else { "default" };
@@ -449,10 +449,11 @@ fn play_one_game(
     let mut decisions: u32 = 0;
     let mut last_turn: u16 = 0;
     let mut entered_room = false;
+    let mut entry_attempts: u32 = 0;
     let mut entry_status_sent = false;
     let mut host_wait_started: Option<Instant> = None;
     let mut unknown_streak: u32 = 0;
-    let mut last_submitted_now: Option<String> = None;
+    let mut last_submitted_key: Option<String> = None;
 
     let report_entry = |ctx: &GameRunCtx<'_>, sent: &mut bool, status: &str, reason: &str| {
         if *sent {
@@ -718,9 +719,31 @@ fn play_one_game(
                         continue;
                     }
                     foe_name = p1_name.or(foe_name);
+                    if entered_room && decisions == 0 {
+                        if entry_attempts >= 3 {
+                            report_entry(ctx, &mut entry_status_sent, "failed", "entry_rejected");
+                            ctx.log("PBS P2 entry was rejected repeatedly; aborting cleanly.");
+                            finish_game(
+                                ctx,
+                                &mut opponent_db,
+                                "ENTRY_FAILED",
+                                false,
+                                my_side,
+                                foe_name.as_deref(),
+                                None,
+                                None,
+                                &[],
+                                0,
+                                0,
+                            );
+                            return Ok(());
+                        }
+                        std::thread::sleep(poll_dur);
+                    }
                     ctx.log("Joining waiting P1 as P2...");
                     my_side = Some(1);
                     entered_room = true;
+                    entry_attempts += 1;
                     res = http.post_form(
                         ctx.room_url,
                         &[
@@ -757,10 +780,32 @@ fn play_one_game(
                         res = http.get(ctx.room_url)?;
                         continue;
                     }
+                    if entered_room && decisions == 0 {
+                        if entry_attempts >= 3 {
+                            report_entry(ctx, &mut entry_status_sent, "failed", "entry_rejected");
+                            ctx.log("PBS host entry returned empty ENTORY repeatedly; aborting cleanly.");
+                            finish_game(
+                                ctx,
+                                &mut opponent_db,
+                                "ENTRY_FAILED",
+                                false,
+                                my_side,
+                                None,
+                                None,
+                                None,
+                                &[],
+                                0,
+                                0,
+                            );
+                            return Ok(());
+                        }
+                        std::thread::sleep(poll_dur);
+                    }
                     ctx.log("Entering empty room as P1 (host)...");
                     my_side = Some(0);
                     entered_room = true;
-                    host_wait_started = Some(Instant::now());
+                    entry_attempts += 1;
+                    host_wait_started.get_or_insert_with(Instant::now);
                     let lturn_s = ctx.args.lturn.to_string();
                     let tlimit_s = ctx.args.tlimit.to_string();
                     res = http.post_form(
@@ -810,8 +855,9 @@ fn play_one_game(
 
             PageKind::RedirectPdinput { sim, .. } => {
                 ctx.log("Registering 6-mon party via PDINPUT.cgi...");
+                let sim_enc = encode_euc_jp_percent(&sim);
                 let body = format!(
-                    "ACTION=RE&CBAN=1&PD=&sim={sim}&CH=on&submit=%B7%E8%C4%EA"
+                    "ACTION=RE&CBAN=1&PD=&sim={sim_enc}&CH=on&submit=%B7%E8%C4%EA"
                 );
                 let pd_res = http.post_raw("http://psense.lib.net/_/PDINPUT.cgi", &body, 3)?;
                 if !pd_res.location.is_empty() {
@@ -1046,9 +1092,17 @@ fn play_one_game(
                 };
 
                 let bt = parse_battle_turn_html(&page.html);
-                let now_key = format!("{action_type}:{}", bt.now_val);
-                if last_submitted_now.as_deref() == Some(now_key.as_str()) {
-                    // Guard against duplicate submission if Castle hasn't flipped the page yet
+                let opt_sig: String = bt
+                    .options
+                    .iter()
+                    .map(|o| format!("{}={}", o.value, o.label))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let submit_key = format!("{action_type}:{}:{opt_sig}", bt.now_val);
+                if last_submitted_key.as_deref() == Some(submit_key.as_str()) {
+                    // Guard against duplicate submission if Castle hasn't flipped the page yet,
+                    // while still allowing a fresh same-turn CHANGE (e.g., Spikes KO) whose
+                    // option list/HP has changed.
                     std::thread::sleep(poll_dur);
                     res = http.get(ctx.room_url)?;
                     continue;
@@ -1264,7 +1318,7 @@ fn play_one_game(
                     let _ = append_jsonl(path, &row);
                 }
 
-                last_submitted_now = Some(now_key);
+                last_submitted_key = Some(submit_key);
                 let _ = parsed_llog.take();
                 res = http.post_form(
                     ctx.room_url,

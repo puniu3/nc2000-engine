@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use encoding_rs::EUC_JP;
 use regex::Regex;
 use serde::Serialize;
 use url::Url;
@@ -120,11 +121,7 @@ pub fn classify_page(res: &HttpResponse, room_url: &str) -> ClassifiedPage {
         if loc.to_ascii_lowercase().contains("pdinput.cgi") {
             let sim = Url::parse(&resolved)
                 .ok()
-                .and_then(|u| {
-                    u.query_pairs()
-                        .find(|(k, _)| k == "sim")
-                        .map(|(_, v)| v.into_owned())
-                })
+                .and_then(|u| extract_query_param_euc_jp(&u, "sim"))
                 .unwrap_or_default();
             return ClassifiedPage {
                 kind: PageKind::RedirectPdinput {
@@ -155,6 +152,7 @@ pub fn classify_page(res: &HttpResponse, room_url: &str) -> ClassifiedPage {
     static RE_ERR_BODY: OnceLock<Regex> = OnceLock::new();
     static RE_ACTION_ANY: OnceLock<Regex> = OnceLock::new();
     static RE_WAIT_ENTRY: OnceLock<Regex> = OnceLock::new();
+    static RE_WAIT_TURN_TITLE: OnceLock<Regex> = OnceLock::new();
     static RE_ENTORY_WAIT: OnceLock<Regex> = OnceLock::new();
     static RE_META_REFRESH: OnceLock<Regex> = OnceLock::new();
 
@@ -163,9 +161,11 @@ pub fn classify_page(res: &HttpResponse, room_url: &str) -> ClassifiedPage {
     let re_err_body = RE_ERR_BODY
         .get_or_init(|| Regex::new(r"(?is)<h1>\s*ERROR!\s*</h1>\s*(.*?)(?:<hr|</body|$)").unwrap());
     let re_action_any =
-        RE_ACTION_ANY.get_or_init(|| Regex::new(r#"(?i)name\s*=\s*"?ACTION"?"#).unwrap());
+        RE_ACTION_ANY.get_or_init(|| Regex::new(r#"(?i)name\s*=\s*["']?ACTION["']?\b"#).unwrap());
     let re_wait_entry =
         RE_WAIT_ENTRY.get_or_init(|| Regex::new(r"エントリー(?:完了)?しました").unwrap());
+    let re_wait_turn_title = RE_WAIT_TURN_TITLE
+        .get_or_init(|| Regex::new(r"(?i)<title\b[^>]*>[^<]*入力待ち[^<]*</title>").unwrap());
     let re_entory_wait = RE_ENTORY_WAIT
         .get_or_init(|| Regex::new(r"(?i)<font[^>]*>\s*([^<\s]+?)さんがエントリーしています。").unwrap());
     let re_meta_refresh = RE_META_REFRESH
@@ -221,7 +221,7 @@ pub fn classify_page(res: &HttpResponse, room_url: &str) -> ClassifiedPage {
             recovered_from: None,
         };
     }
-    if html.contains("相手の入力を待っています") || html.contains("入力待ち") {
+    if html.contains("相手の入力を待っています") || re_wait_turn_title.is_match(&html) {
         return ClassifiedPage {
             kind: PageKind::WaitingTurn,
             html,
@@ -229,8 +229,8 @@ pub fn classify_page(res: &HttpResponse, room_url: &str) -> ClassifiedPage {
         };
     }
 
-    if let Some(action_val) = extract_action_value(&html) {
-        let kind = match action_val.as_str() {
+    if let Some(action_val) = extract_known_action_value(&html) {
+        let kind = match action_val {
             "ENTORY" => {
                 let p1_name = re_entory_wait
                     .captures(&html)
@@ -301,20 +301,87 @@ pub fn classify_page(res: &HttpResponse, room_url: &str) -> ClassifiedPage {
     }
 }
 
-fn extract_action_value(html: &str) -> Option<String> {
-    static RE1: OnceLock<Regex> = OnceLock::new();
-    static RE2: OnceLock<Regex> = OnceLock::new();
-    let re1 = RE1.get_or_init(|| {
-        Regex::new(r#"(?i)name\s*=\s*"?ACTION"?\s+value\s*=\s*"?([A-Za-z0-9_]+)"?"#).unwrap()
-    });
-    let re2 = RE2.get_or_init(|| {
-        Regex::new(r#"(?i)value\s*=\s*"?([A-Za-z0-9_]+)"?\s+name\s*=\s*"?ACTION"?"#).unwrap()
-    });
-    if let Some(c) = re1.captures(html) {
-        return Some(c[1].to_ascii_uppercase());
+/// Extract a query parameter from a `PS.cgi` / `PDINPUT.cgi` URL, decoding percent-encoded
+/// bytes as EUC-JP (preserving raw EUC-JP values instead of replacing non-UTF-8 sequences).
+fn extract_query_param_euc_jp(url: &Url, target_key: &str) -> Option<String> {
+    let query = url.query()?;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == target_key {
+            let bytes = v.as_bytes();
+            let mut raw = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'+' {
+                    raw.push(b' ');
+                    i += 1;
+                } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                        if let Ok(b) = u8::from_str_radix(hex, 16) {
+                            raw.push(b);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    raw.push(bytes[i]);
+                    i += 1;
+                } else {
+                    raw.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            let (decoded, _, _) = EUC_JP.decode(&raw);
+            return Some(decoded.into_owned());
+        }
     }
-    if let Some(c) = re2.captures(html) {
-        return Some(c[1].to_ascii_uppercase());
+    None
+}
+
+/// Scan all active (non-commented) `<input>` tags in `html` for `name="ACTION"` (with attributes
+/// in any order or quoting style) and return the highest-priority known Castle form action,
+/// ignoring unrelated auxiliary forms such as `PDAT`, `LLOG`, or `TITLE`.
+fn extract_known_action_value(html: &str) -> Option<&'static str> {
+    static RE_COMMENT: OnceLock<Regex> = OnceLock::new();
+    static RE_INPUT_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_ATTR: OnceLock<Regex> = OnceLock::new();
+    let re_comment = RE_COMMENT.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    let re_input = RE_INPUT_TAG
+        .get_or_init(|| Regex::new(r#"(?i)<input\b((?:"[^"]*"|'[^']*'|[^>"'])*)>"#).unwrap());
+    let re_attr = RE_ATTR.get_or_init(|| {
+        Regex::new(r#"([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#).unwrap()
+    });
+
+    let active_html = re_comment.replace_all(html, "");
+    let mut found: Vec<String> = Vec::new();
+    for tag in re_input.captures_iter(&active_html) {
+        let attrs = &tag[1];
+        let mut is_action = false;
+        let mut val: Option<String> = None;
+        for a in re_attr.captures_iter(attrs) {
+            let k = &a[1];
+            let v = a
+                .get(2)
+                .or_else(|| a.get(3))
+                .or_else(|| a.get(4))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            if k.eq_ignore_ascii_case("name") && v.eq_ignore_ascii_case("ACTION") {
+                is_action = true;
+            } else if k.eq_ignore_ascii_case("value") {
+                val = Some(v.trim().to_ascii_uppercase());
+            }
+        }
+        if is_action {
+            if let Some(v) = val {
+                found.push(v);
+            }
+        }
+    }
+
+    for &known in &["ENTORY", "CHECK", "SELECT", "BATONN", "CHANGE", "INPUT"] {
+        if found.iter().any(|v| v == known) {
+            return Some(known);
+        }
     }
     None
 }
@@ -802,5 +869,67 @@ pub fn resolve_bot_outcome(html: &str, bot_name: &str, foe_name: Option<&str>) -
         "WIN".to_string()
     } else {
         "LOSE".to_string()
+    }
+}
+
+#[cfg(test)]
+mod adversarial {
+    use super::*;
+    use crate::castle::http::encode_euc_jp_percent;
+
+    const ROOM: &str = "http://127.0.0.1/PS.cgi";
+
+    fn classify(html: &str) -> PageKind {
+        classify_page(
+            &HttpResponse {
+                status_code: 200,
+                html: html.to_owned(),
+                location: String::new(),
+            },
+            ROOM,
+        )
+        .kind
+    }
+
+    #[test]
+    fn quoted_comparison_in_title_attribute_preserves_action() {
+        let html = r#"<form><input title="HP > 0" name='ACTION' value='INPUT'></form>"#;
+        assert_eq!(classify(html), PageKind::BattleInput);
+    }
+
+    #[test]
+    fn inactive_entry_form_in_comment_does_not_override_switch() {
+        let html = "<!-- <input name=ACTION value=ENTORY> -->
+                    <form><input name=ACTION value=CHANGE></form>";
+        assert_eq!(classify(html), PageKind::BattleChange);
+    }
+
+    #[test]
+    fn waiting_title_accepts_language_attribute() {
+        assert_eq!(
+            classify("<html><head><title lang='ja'>入力待ち</title></head></html>"),
+            PageKind::WaitingTurn
+        );
+    }
+
+    #[test]
+    fn body_wait_label_and_auxiliary_form_leave_active_move_form_visible() {
+        let html = "<p>入力待ち</p><form><input name=ACTION value=PDAT></form>
+                    <form><input value='INPUT' type=hidden name='ACTION'></form>";
+        assert_eq!(classify(html), PageKind::BattleInput);
+    }
+
+    #[test]
+    fn pdinput_sim_preserves_euc_jp_when_forwarded_as_form_data() {
+        // あ (A4 A2 in EUC-JP) followed by a literal plus.
+        let res = HttpResponse {
+            status_code: 302,
+            location: "/_/PDINPUT.cgi?sim=%A4%A2%2B".into(),
+            html: String::new(),
+        };
+        let PageKind::RedirectPdinput { sim, .. } = classify_page(&res, ROOM).kind else {
+            panic!("expected PDINPUT redirect");
+        };
+        assert_eq!(encode_euc_jp_percent(&sim), "%A4%A2%2B");
     }
 }

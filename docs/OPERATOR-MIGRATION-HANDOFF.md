@@ -102,7 +102,7 @@ cd /home/hm/nc2000-ops/discord
 ```
 
 Config notes for `/home/hm/nc2000-ops/private/pbs-bot.config.json`:
-- `approvedChannelId`: channel ID for `#2000-一撃なし` (legacy `channelIds` array/string is automatically accepted as fallback via `channelIds[0]`, default `989231786288611388`).
+- `approvedChannelId`: channel ID for `#2000-一撃なし` (default `989231786288611388`; legacy `channelIds` is intentionally ignored so stale channel lists cannot divert or silence the bot).
 - `botBin`: `/home/hm/nc2000-ops/bin/nc2000-bot` (or pass `--bot-bin`).
 - `logDir`: `/home/hm/nc2000-ops/logs` (or pass `--log-dir`).
 - `nameSalt`: fixed local random string (or pass via `NC2000_LOG_SALT` env var) so pseudonymized player tokens (`p_<12hex>`) stay stable across days and restarts.
