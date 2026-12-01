@@ -6,6 +6,11 @@
 # Output:
 #   dist/nc2000-bot-linux-x86_64-haswell/nc2000-bot
 #   dist/nc2000-bot-linux-x86_64-haswell/manifest.json
+#   dist/nc2000-bot-linux-x86_64-haswell/pbs-discord-bot.js
+#   dist/nc2000-bot-linux-x86_64-haswell/OPERATOR-MIGRATION-HANDOFF.md
+#   dist/nc2000-bot-linux-x86_64-haswell/BOT-BINARY-BOUNDARY.md
+#   dist/nc2000-bot-linux-x86_64-haswell/SHA256SUMS
+#   dist/nc2000-bot-linux-x86_64-haswell.tar.gz
 #
 # Usage:
 #   tools/build-bot-release.sh [--out DIR]
@@ -60,6 +65,12 @@ mkdir -p "$OUT_DIR"
 BIN_DST="$OUT_DIR/nc2000-bot"
 cp "$BIN_SRC" "$BIN_DST"
 chmod 0755 "$BIN_DST"
+cp "$ROOT/tools/pbs-discord-bot.thin.js" "$OUT_DIR/pbs-discord-bot.js"
+chmod 0755 "$OUT_DIR/pbs-discord-bot.js"
+cp "$ROOT/docs/BOT-BINARY-BOUNDARY.md" "$OUT_DIR/BOT-BINARY-BOUNDARY.md"
+if [ -f "$ROOT/docs/OPERATOR-MIGRATION-HANDOFF.md" ]; then
+  cp "$ROOT/docs/OPERATOR-MIGRATION-HANDOFF.md" "$OUT_DIR/OPERATOR-MIGRATION-HANDOFF.md"
+fi
 
 # Verify ELF64, dynamic linker, DT_NEEDED, and max GLIBC symbol version <= 2.36
 python3 - "$BIN_DST" "$OUT_DIR/manifest.json" "$t0" "$TARGET_TRIPLE" "$TARGET_CPU" "$GLIBC_CAP" <<'PY'
@@ -149,9 +160,30 @@ with open(manifest_path, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
 
+# Generate SHA256SUMS for every bundle file in OUT_DIR
+out_dir = os.path.dirname(bin_path)
+bundle_files = sorted(
+    name for name in os.listdir(out_dir)
+    if os.path.isfile(os.path.join(out_dir, name)) and name != "SHA256SUMS"
+)
+sums_path = os.path.join(out_dir, "SHA256SUMS")
+with open(sums_path, "w") as f:
+    for name in bundle_files:
+        h = hashlib.sha256(open(os.path.join(out_dir, name), "rb").read()).hexdigest()
+        f.write(f"{h}  {name}\n")
+
+# Create reproducible distributable tarball alongside OUT_DIR
+tar_path = out_dir.rstrip("/") + ".tar.gz"
+subprocess.check_call(
+    ["tar", "-czf", tar_path, "-C", os.path.dirname(out_dir), os.path.basename(out_dir)]
+)
+tar_sha256 = hashlib.sha256(open(tar_path, "rb").read()).hexdigest()
+
 summary = {
     "ok": True,
     "out": bin_path,
+    "tarball": tar_path,
+    "tar_sha256": tar_sha256[:16],
     "size_mb": round(len(raw) / (1024 * 1024), 2),
     "sha256": sha256[:16],
     "needed_libs": needed,

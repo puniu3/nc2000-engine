@@ -89,13 +89,23 @@ function loadConfig(cliArgs = {}) {
     }
   }
 
+  const legacyChannelId = Array.isArray(fileCfg.channelIds)
+    ? String(fileCfg.channelIds[0] || '').trim()
+    : (typeof fileCfg.channelIds === 'string'
+        ? fileCfg.channelIds.split(',')[0].trim()
+        : '');
+
   return {
     discordToken: cliArgs.token || process.env.DISCORD_TOKEN || fileCfg.discordToken || '',
     botBin: path.resolve(
       cliArgs['bot-bin'] || process.env.NC2000_BOT_BIN || fileCfg.botBin || './nc2000-bot'
     ),
     approvedChannelId: String(
-      cliArgs.channel || process.env.APPROVED_CHANNEL_ID || fileCfg.approvedChannelId || DEFAULT_APPROVED_CHANNEL_ID
+      cliArgs.channel ||
+      process.env.APPROVED_CHANNEL_ID ||
+      fileCfg.approvedChannelId ||
+      legacyChannelId ||
+      DEFAULT_APPROVED_CHANNEL_ID
     ),
     pbsName: cliArgs.name || process.env.PBS_NAME || fileCfg.pbsName || 'NC2000Bot',
     pbsPass: cliArgs.pass || process.env.PBS_PASS || fileCfg.pbsPass || 'nc2000pass',

@@ -15,7 +15,7 @@ use nc2000_engine::validate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::assets::EMBEDDED_TEAM_POOL_V4_JSON;
+use crate::assets::{EMBEDDED_BELIEF_POOL_V3_JSON, EMBEDDED_TEAM_POOL_V4_JSON};
 
 const STAT_KEYS: [&str; 6] = ["hp", "atk", "def", "spa", "spd", "spe"];
 
@@ -76,9 +76,15 @@ impl SmallRng {
     }
 }
 
-/// Load the embedded v4 catalog pool.
+/// Load the embedded v4 catalog pool (top-Nash flagship mixture).
 pub fn embedded_v4_pool() -> TeamPool {
     serde_json::from_str(EMBEDDED_TEAM_POOL_V4_JSON).expect("embedded v4 team-pool.json")
+}
+
+/// Load the embedded mercy pool (uniform draw over the 527 diverse historical teams in
+/// `belief-pool-v3.json`, already embedded in the binary — zero extra assets or search paths).
+pub fn embedded_mercy_pool() -> TeamPool {
+    serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON).expect("embedded belief-pool-v3.json")
 }
 
 /// Load a team pool JSON file (`{ teams: [...] }`).

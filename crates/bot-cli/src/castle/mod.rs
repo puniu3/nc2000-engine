@@ -38,7 +38,8 @@ use crate::castle::observe::{
 };
 use crate::logger::{append_jsonl, normalize_set_nicknames, Pseudonymizer};
 use crate::teams::{
-    embedded_v4_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam, SmallRng, TeamPool,
+    embedded_mercy_pool, embedded_v4_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam,
+    SmallRng, TeamPool,
 };
 
 #[derive(Args, Debug, Clone)]
@@ -201,23 +202,15 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
     let live = live_search();
     let search_c = search_profiles().blind.c;
 
-    // Tier policy is owned upstream:
-    // - `default`: adaptive battle (cap 243,000) + live preview (720,000)
-    // - `mercy`: gentler fixed search (6,000 battle / 18,000 preview) over v4 catalog unless overridden
-    let adaptive_battle = !args.random && args.iters.is_none() && !is_mercy;
-    let battle_iters = if let Some(n) = args.iters {
-        n
-    } else if is_mercy {
-        6_000
-    } else {
-        live.adaptive_cap()
-    };
+    // Tier policy is owned upstream (search spine is 100% unified across tiers):
+    // - `default`: full adaptive `policy-v7` search + weighted v4 flagship catalog
+    // - `mercy`: same search spine, weaker diverse team pool (`belief-pool-v3`, uniform draw)
+    let adaptive_battle = !args.random && args.iters.is_none();
+    let battle_iters = args.iters.unwrap_or_else(|| live.adaptive_cap());
     let preview_iters = if let Some(n) = args.preview_iters {
         n
     } else if let Some(n) = args.iters {
         n.saturating_mul(3)
-    } else if is_mercy {
-        18_000
     } else {
         live.unknown_preview
     };
@@ -269,6 +262,9 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
         if let Some(file) = &args.pool {
             let p = load_pool_file(Path::new(file))?;
             return Ok((p, format!("pool:{file}")));
+        }
+        if is_mercy {
+            return Ok((embedded_mercy_pool(), "mercy-bp3".to_string()));
         }
         Ok((embedded_v4_pool(), "v4".to_string()))
     };
