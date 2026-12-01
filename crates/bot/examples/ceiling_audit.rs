@@ -169,7 +169,10 @@ fn extract_search_policy_mode(bs: &BlindSearch, mix005: bool) -> (Vec<(SearchCho
         .filter(|&i| elig[i])
         .max_by_key(|&i| visits[i])
         .unwrap_or(0);
-    if bs.visits().iter().sum::<u32>() >= 64 {
+    let normal_regime = bs.endgame_analysis().is_none_or(|info| {
+        matches!(info.regime, nc2000_bot::endgame_root::EndgameRegime::Normal)
+    });
+    if normal_regime && bs.visits().iter().sum::<u32>() >= 64 {
         if let Some(eq) = bs.bayesian_equilibrium() {
             let trigger = if mix005 {
                 base_idx < eq.pure_guarantees.len()
@@ -1224,8 +1227,8 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
             .position(|a| a == name)
             .and_then(|i| args.get(i + 1).cloned())
     };
-    let br_mode = flag("--br-mode").unwrap_or_else(|| "blind".into()); // "blind" | "clairvoyant"
-    assert!(br_mode == "blind" || br_mode == "clairvoyant");
+    let br_mode = flag("--br-mode").unwrap_or_else(|| "blind".into()); // "blind" | "clairvoyant" | "exact_dist"
+    assert!(matches!(br_mode.as_str(), "blind" | "clairvoyant" | "exact_dist"));
     let def_policy = flag("--def-policy").unwrap_or_else(|| "v5".into()); // "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do"
     assert!(matches!(def_policy.as_str(), "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do"));
     let def_fixed = def_policy == "fixed243k";
@@ -1329,7 +1332,8 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                 (&catalog, &pool, &scheds, &previews, &cursor, &br_mode);
             hs.push(s.spawn(move || {
                 let mut loc = Vec::new();
-                let is_clairvoyant = mode_r == "clairvoyant";
+                let is_exact_dist = mode_r == "exact_dist";
+                let is_clairvoyant = mode_r == "clairvoyant" || is_exact_dist;
                 loop {
                     let local_gi = cur_r.fetch_add(1, Ordering::Relaxed);
                     if local_gi >= total_games {
@@ -1424,11 +1428,13 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                             Vec::new()
                         };
 
-                        // 1. Defender chooses via exact production `policy-v6` (`adaptive 243k`).
+                        // 1. Defender chooses via exact production `policy-v6` (`adaptive 243k`) or `def_policy`.
                         let mut def_trace_snap: Option<Value> = None;
+                        let mut def_exact_dist: Vec<(SearchChoice, f64)> = Vec::new();
                         let def_choice = if !needs[def_side] {
                             None
                         } else if def_legal.len() == 1 {
+                            def_exact_dist.push((def_legal[0], 1.0));
                             Some(def_legal[0])
                         } else {
                             let pos_def = lps[def_side]
@@ -1448,14 +1454,20 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 def_side,
                                 rng_def.next(),
                             );
-                            let (done_def, chosen_def, is_mix, do_phase) = if def_root_do {
+                            let (done_def, chosen_def, is_mix, do_phase, live_dist) = if def_root_do {
                                 let res = bs.run_root_double_oracle(
                                     dex,
                                     &bel_def,
                                     &obss[def_side],
                                     RootDoConfig::for_budget(def_cap),
                                 );
-                                (res.total_iters, res.choice, res.is_mix, res.phase_reached)
+                                (
+                                    res.total_iters,
+                                    res.choice,
+                                    res.is_mix,
+                                    res.phase_reached,
+                                    res.policy,
+                                )
                             } else {
                                 let done_def = if def_fixed {
                                     bs.step(dex, &bel_def, &obss[def_side], def_cap)
@@ -1468,8 +1480,9 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 } else {
                                     bs.best().unwrap_or(def_legal[0])
                                 };
-                                (done_def, chosen_def, is_mix, 0u8)
+                                (done_def, chosen_def, is_mix, 0u8, def_dist)
                             };
+                            def_exact_dist = live_dist;
                             if needs[att_side] && att_legal.len() >= 2 && is_mix {
                                 def_mixed_turns += 1;
                             }
@@ -1536,8 +1549,14 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                             Some(bs.best().unwrap_or(att_legal[0]))
                         } else {
                             contested_turns += 1;
-                            // Step 2a: Predict Defender's fresh-RNG `policy-v4` distribution!
+                            // Step 2a: Obtain Defender's probability distribution (exact vector in
+                            // `exact_dist` mode, or fresh-RNG shadow prediction otherwise).
                             let mut pred_map: HashMap<SearchChoice, f64> = HashMap::new();
+                            if is_exact_dist {
+                                for &(ch, p) in &def_exact_dist {
+                                    *pred_map.entry(ch).or_insert(0.0) += p;
+                                }
+                            } else {
                             let n_worlds = if is_clairvoyant { 1usize } else { 2usize };
                             for _ in 0..n_worlds {
                                 let sh_cfg = RmConfig {
@@ -1594,6 +1613,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 for (ch, p) in dist {
                                     *pred_map.entry(ch).or_insert(0.0) += p / (n_worlds as f64);
                                 }
+                            }
                             }
                             let mut pred_dist: Vec<(SearchChoice, f64)> = pred_map.into_iter().collect();
                             let psum: f64 = pred_dist.iter().map(|x| x.1).sum();
