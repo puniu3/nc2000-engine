@@ -203,6 +203,106 @@ fn solve_bayesian(types: &[TypeMatrix], rows: usize) -> Option<Vec<f64>> {
     solve_bayesian_columns(types, rows, None, true).map(|s| s.x)
 }
 
+pub(crate) struct SubgameTypeMatrix {
+    pub weight: f64,
+    pub replies: usize,
+    pub values: Vec<f64>,
+}
+
+pub(crate) struct SubgameSolution {
+    pub x: Vec<f64>,
+    pub opp_marginals: Vec<Vec<f64>>,
+}
+
+/// Exact Bayesian minimax LP solver for an arbitrary `rows × replies[t]` active subgame
+/// (e.g. `1×1` up to `6×6` in Root Double-Oracle). Returns both our primal mixed strategy `x`
+/// and the opponent's per-type marginal equilibrium mixed strategy `opp_marginals[t]`.
+pub(crate) fn solve_bayesian_subgame(
+    types: &[SubgameTypeMatrix],
+    rows: usize,
+) -> Option<SubgameSolution> {
+    if rows == 0 || types.is_empty() || types.iter().any(|t| t.replies == 0 || t.values.len() != rows * t.replies) {
+        return None;
+    }
+    if rows == 1 {
+        let mut opp_marginals = Vec::with_capacity(types.len());
+        for t in types {
+            let best_j = (0..t.replies)
+                .min_by(|&a, &b| t.values[a].total_cmp(&t.values[b]))
+                .unwrap_or(0);
+            let mut m = vec![0.0; t.replies];
+            m[best_j] = 1.0;
+            opp_marginals.push(m);
+        }
+        return Some(SubgameSolution {
+            x: vec![1.0],
+            opp_marginals,
+        });
+    }
+    let tm: Vec<TypeMatrix> = types
+        .iter()
+        .map(|t| TypeMatrix {
+            weight: t.weight,
+            replies: t.replies,
+            values: t.values.clone(),
+        })
+        .collect();
+    let pure_gs = row_pure_guarantees(&tm, rows);
+    let best_pure_idx = pure_gs
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let sol = solve_bayesian_columns(&tm, rows, Some(best_pure_idx), false)?;
+    let mut opp_marginals: Vec<Vec<f64>> = types.iter().map(|t| vec![0.0; t.replies]).collect();
+    let used = sol.used_cols.min(sol.y.len()).min(sol.col_replies.len());
+    for c in 0..used {
+        let yc = sol.y[c].max(0.0);
+        if yc <= 0.0 {
+            continue;
+        }
+        for (t_idx, &rep) in sol.col_replies[c].iter().enumerate() {
+            if let Some(slot) = opp_marginals.get_mut(t_idx).and_then(|v| v.get_mut(rep)) {
+                *slot += yc;
+            }
+        }
+    }
+    for (t_idx, m) in opp_marginals.iter_mut().enumerate() {
+        let s: f64 = m.iter().sum();
+        if s > 1e-12 {
+            for p in m.iter_mut() {
+                *p /= s;
+            }
+        } else {
+            // Fallback to best response against `sol.x`.
+            let t = &tm[t_idx];
+            let best_j = (0..t.replies)
+                .min_by(|&a, &b| {
+                    let va: f64 = sol
+                        .x
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| p * t.values[i * t.replies + a])
+                        .sum();
+                    let vb: f64 = sol
+                        .x
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| p * t.values[i * t.replies + b])
+                        .sum();
+                    va.total_cmp(&vb)
+                })
+                .unwrap_or(0);
+            m[best_j] = 1.0;
+        }
+    }
+    Some(SubgameSolution {
+        x: sol.x,
+        opp_marginals,
+    })
+}
+
 struct RootMatrices {
     actions: Vec<usize>,
     means: Vec<TypeMatrix>,

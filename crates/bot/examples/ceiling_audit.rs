@@ -1320,6 +1320,11 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
         def_mixed_turns: u32,
         pred_top1_hits: u32,
         pred_prob_sum: f64,
+        do_shapes: std::collections::BTreeMap<String, u32>,
+        do_policy_sup: std::collections::BTreeMap<usize, u32>,
+        do_converged: u32,
+        do_capped: u32,
+        def_iters_sum: u64,
         trace_rows: Vec<Value>,
     }
 
@@ -1391,6 +1396,13 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                     let mut def_mixed_turns = 0u32;
                     let mut pred_top1_hits = 0u32;
                     let mut pred_prob_sum = 0.0f64;
+                    let mut do_shapes: std::collections::BTreeMap<String, u32> =
+                        std::collections::BTreeMap::new();
+                    let mut do_policy_sup: std::collections::BTreeMap<usize, u32> =
+                        std::collections::BTreeMap::new();
+                    let mut do_converged = 0u32;
+                    let mut do_capped = 0u32;
+                    let mut def_iters_sum = 0u64;
                     let mut trace_rows: Vec<Value> = Vec::new();
 
                     let mut turn_cap_hit = false;
@@ -1454,19 +1466,31 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 def_side,
                                 rng_def.next(),
                             );
-                            let (done_def, chosen_def, is_mix, do_phase, live_dist) = if def_root_do {
+                            let (done_def, chosen_def, is_mix, do_phase, live_dist, do_meta) = if def_root_do {
                                 let res = bs.run_root_double_oracle(
                                     dex,
                                     &bel_def,
                                     &obss[def_side],
                                     RootDoConfig::for_budget(def_cap),
                                 );
+                                if needs[att_side] && att_legal.len() >= 2 {
+                                    let shape = format!("{}x{}", res.support_a, res.max_support_b);
+                                    *do_shapes.entry(shape).or_insert(0) += 1;
+                                    *do_policy_sup.entry(res.policy_support).or_insert(0) += 1;
+                                    if res.converged {
+                                        do_converged += 1;
+                                    } else {
+                                        do_capped += 1;
+                                    }
+                                    def_iters_sum += u64::from(res.total_iters);
+                                }
                                 (
                                     res.total_iters,
                                     res.choice,
                                     res.is_mix,
                                     res.phase_reached,
                                     res.policy,
+                                    Some((res.support_a, res.max_support_b, res.policy_support, res.do_rounds, res.converged)),
                                 )
                             } else {
                                 let done_def = if def_fixed {
@@ -1474,13 +1498,16 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 } else {
                                     step_adaptive_v4(&mut bs, dex, &bel_def, &obss[def_side], def_cap)
                                 };
+                                if needs[att_side] && att_legal.len() >= 2 {
+                                    def_iters_sum += u64::from(done_def);
+                                }
                                 let (def_dist, is_mix) = extract_search_policy_mode(&bs, def_mix005);
                                 let chosen_def = if def_mix005 && is_mix {
                                     sample_dist(&def_dist, &mut rng_def).unwrap_or(def_legal[0])
                                 } else {
                                     bs.best().unwrap_or(def_legal[0])
                                 };
-                                (done_def, chosen_def, is_mix, 0u8, def_dist)
+                                (done_def, chosen_def, is_mix, 0u8, def_dist, None)
                             };
                             def_exact_dist = live_dist;
                             if needs[att_side] && att_legal.len() >= 2 && is_mix {
@@ -1514,6 +1541,9 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                     "def_choice": format_choice_short(&b, dex, def_side, chosen_def),
                                     "def_is_mix": is_mix,
                                     "do_phase": do_phase,
+                                    "do_meta": do_meta.map(|(sa, sb, ps, rd, cv)| json!({
+                                        "support_a": sa, "max_support_b": sb, "policy_support": ps, "rounds": rd, "converged": cv
+                                    })),
                                     "def_acts": def_acts_v,
                                     "def_eq": eq_v,
                                 }));
@@ -1798,6 +1828,11 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                         def_mixed_turns,
                         pred_top1_hits,
                         pred_prob_sum,
+                        do_shapes,
+                        do_policy_sup,
+                        do_converged,
+                        do_capped,
+                        def_iters_sum,
                         trace_rows,
                     });
                 }
@@ -1833,6 +1868,11 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                     "def_mixed_turns": g.def_mixed_turns,
                     "pred_top1_hits": g.pred_top1_hits,
                     "pred_prob_sum": g.pred_prob_sum,
+                    "do_shapes": g.do_shapes,
+                    "do_policy_sup": g.do_policy_sup,
+                    "do_converged": g.do_converged,
+                    "do_capped": g.do_capped,
+                    "def_iters_sum": g.def_iters_sum,
                 });
                 serde_json::to_writer(&mut f, &row).unwrap();
                 writeln!(f).unwrap();
