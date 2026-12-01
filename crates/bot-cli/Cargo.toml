@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "nc2000-bot-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Self-contained native PS & Gym Leader's Castle bot binary for nc2000-engine"
+license = "MIT"
+repository = "https://github.com/puniu3/nc2000-engine"
+
+[[bin]]
+name = "nc2000-bot"
+path = "src/main.rs"
+
+[dependencies]
+nc2000-engine = { path = "../engine" }
+nc2000-bot = { path = "../bot" }
+clap = { version = "4", features = ["derive", "env"] }
+encoding_rs = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+incremental = false
