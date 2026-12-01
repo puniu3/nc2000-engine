@@ -785,6 +785,53 @@ fn sample_mixed(p: &[f64], rng: &mut SplitMix64) -> usize {
     pick
 }
 
+/// Configuration for opt-in Bayesian Root Double-Oracle (`BlindSearch::run_root_double_oracle`).
+#[derive(Clone, Copy, Debug)]
+pub struct RootDoConfig {
+    pub phase1a: u32,
+    pub phase1b: u32,
+    pub phase2: u32,
+    pub phase3a: u32,
+    pub phase3b: u32,
+    pub total_cap: u32,
+    pub pure_gate_margin: f64,
+    pub pure_gate_z: f64,
+    pub mix_margin: f64,
+}
+
+impl RootDoConfig {
+    /// Scaled phase budgets for a given total cap (`243_000` -> `40.5k / 13.5k / 27k / 13.5k / 54k`,
+    /// certifying pure-Nash boards in `81k` and polishing true 2x2 RPS boards in `148.5k`).
+    pub fn for_budget(cap: u32) -> Self {
+        let scale = (f64::from(cap.max(9_000)) / 243_000.0).min(1.0);
+        let q = |base: f64| ((base * scale).round() as u32).max(512);
+        Self {
+            phase1a: q(40_500.0),
+            phase1b: q(13_500.0),
+            phase2: q(27_000.0),
+            phase3a: q(13_500.0),
+            phase3b: q(54_000.0),
+            total_cap: cap,
+            pure_gate_margin: 0.01,
+            pure_gate_z: 1.28,
+            mix_margin: 0.01,
+        }
+    }
+}
+
+/// Output of `BlindSearch::run_root_double_oracle`.
+#[derive(Clone, Debug)]
+pub struct RootDoResult {
+    pub choice: SearchChoice,
+    pub policy: Vec<(SearchChoice, f64)>,
+    pub total_iters: u32,
+    pub phase_reached: u8,
+    pub is_mix: bool,
+    pub eq_val: f64,
+    pub pure1_val: f64,
+    pub pure2_val: f64,
+}
+
 enum ForcedRoot {
     Action {
         own: usize,
@@ -3145,6 +3192,484 @@ impl BlindSearch {
                 .map(|i| self.my_acts[i]);
         }
         unreachable!("non-preview roots return above")
+    }
+
+    /// Run one forced `(own_idx, optional_opp_reply_idx)` iteration on the next determinized world
+    /// sharing `world_pool`, `det_cache`, and `depth >= 1` subtrees WITHOUT mutating Phase-1a
+    /// root stats (`my_n`, `my_w`, `root_types`, `endgame`). Advances `self.done` so `world_pool`
+    /// cycles round-robin cleanly. Returns `(type_index, opp_reply_idx, r_mine)`.
+    pub fn step_do_probe(
+        &mut self,
+        dex: &Dex,
+        belief: &Belief,
+        obs: &Observer,
+        mut pick_joint: impl FnMut(usize, &[SearchChoice]) -> (usize, Option<usize>),
+    ) -> (usize, usize, f64) {
+        let (world, root, type_index, _) = self.next_determinized_world(dex, belief, obs);
+        let opp = 1 - self.side;
+        let opp_len = self.nodes[root].acts[opp].len();
+        let (my_pick, forced_reply) = pick_joint(type_index, &self.nodes[root].acts[opp]);
+        let forced_reply = forced_reply.filter(|&j| j < opp_len);
+        let mut force = [None, None];
+        force[self.side] = Some(my_pick);
+        force[opp] = forced_reply;
+        let mut joint = [0usize; 2];
+        let r = self.run_world_iteration(dex, world, root, force, &mut joint, None, None, None);
+        self.done += 1;
+        let r_mine = if self.side == 0 { r } else { 1.0 - r };
+        (type_index, joint[opp], r_mine)
+    }
+
+    /// Opt-in Bayesian Root Double-Oracle (`Phase 1a -> 1b -> 2 -> 3a -> 3b`) for in-battle roots.
+    /// Leaves default `BlindSearch::step`/`best` untouched; certifies pure-Nash boards at Phase 2
+    /// (`81k` total at default cap) and polishes genuine 2x2 RPS subgames at matched depth (`148.5k`).
+    pub fn run_root_double_oracle(
+        &mut self,
+        dex: &Dex,
+        belief: &Belief,
+        obs: &Observer,
+        cfg: RootDoConfig,
+    ) -> RootDoResult {
+        let elig_flags = self.eligible_flags();
+        let elig_idxs: Vec<usize> = (0..self.my_acts.len())
+            .filter(|&i| elig_flags[i])
+            .collect();
+        if self.is_preview() || elig_idxs.len() <= 1 {
+            let ch = elig_idxs
+                .first()
+                .map(|&i| self.my_acts[i])
+                .unwrap_or_else(|| self.my_acts[0]);
+            return RootDoResult {
+                choice: ch,
+                policy: vec![(ch, 1.0)],
+                total_iters: self.done,
+                phase_reached: 1,
+                is_mix: false,
+                eq_val: 0.5,
+                pure1_val: 0.5,
+                pure2_val: 0.5,
+            };
+        }
+
+        // Phase 1a: standard UCB1 search (early-stop if settled endgame or single-side forced switch).
+        let p1a_first = cfg.phase1a.min(27_000).max(256);
+        self.step(dex, belief, obs, p1a_first);
+        let single_side_switch =
+            self.root_types.is_empty() || self.root_types.iter().all(|rt| rt.replies <= 1);
+        let settled_endgame = self.endgame_analysis().is_some_and(|info| {
+            !matches!(info.regime, crate::endgame_root::EndgameRegime::Normal)
+        });
+        if single_side_switch || settled_endgame {
+            // Fall back to standard adaptive stopping for forced switches / settled endgames.
+            let rem_cap = cfg.total_cap.saturating_sub(self.done);
+            if rem_cap > 0 {
+                let mut budget = crate::adaptive_budget::AdaptiveBattleBudget::default();
+                budget.step(self, dex, belief, obs, rem_cap);
+            }
+            let ch = self.best().unwrap_or(self.my_acts[elig_idxs[0]]);
+            let m = self
+                .my_acts
+                .iter()
+                .position(|&a| a == ch)
+                .map_or(0.5, |i| self.means()[i]);
+            return RootDoResult {
+                choice: ch,
+                policy: vec![(ch, 1.0)],
+                total_iters: self.done,
+                phase_reached: 1,
+                is_mix: false,
+                eq_val: m,
+                pure1_val: m,
+                pure2_val: m,
+            };
+        }
+        if cfg.phase1a > self.done {
+            self.step(dex, belief, obs, cfg.phase1a - self.done);
+        }
+
+        // Pick Phase-1a candidate leader `a1` (best eligible by visits, tie-break by mean).
+        let a1 = elig_idxs
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                self.my_n[a]
+                    .cmp(&self.my_n[b])
+                    .then_with(|| self.means()[a].total_cmp(&self.means()[b]))
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap();
+        let ch1 = self.my_acts[a1];
+
+        let n_types = self.root_types.len();
+        let type_replies: Vec<usize> = self.root_types.iter().map(|rt| rt.replies).collect();
+        let type_samples: Vec<u32> = self.root_types.iter().map(|rt| rt.samples).collect();
+        let total_type_s: f64 = type_samples.iter().map(|&s| f64::from(s)).sum::<f64>().max(1.0);
+        let type_weights: Vec<f64> = type_samples
+            .iter()
+            .map(|&s| f64::from(s) / total_type_s)
+            .collect();
+
+        // Helper: run opponent UCB1 (minimizing `r_mine`) with `own_idx` fixed for `iters`.
+        let run_opp_br = |this: &mut BlindSearch, own_idx: usize, iters: u32| -> Vec<usize> {
+            let mut n_op: Vec<Vec<u32>> = type_replies.iter().map(|&m| vec![0u32; m]).collect();
+            let mut w_op: Vec<Vec<f64>> = type_replies.iter().map(|&m| vec![0.0f64; m]).collect();
+            let mut n_tot: Vec<u32> = vec![0u32; n_types];
+            for _ in 0..iters {
+                let (t_idx, rep_j, r_mine) = this.step_do_probe(dex, belief, obs, |t, opp_acts| {
+                    if t >= n_types || opp_acts.is_empty() {
+                        return (own_idx, None);
+                    }
+                    let m = opp_acts.len().min(n_op[t].len());
+                    if m <= 1 {
+                        return (own_idx, Some(0));
+                    }
+                    let nt = n_tot[t];
+                    let pick_j = if (nt as usize) < m {
+                        nt as usize
+                    } else {
+                        let ln_t = f64::from(nt).ln();
+                        let mut best_j = 0usize;
+                        let mut best_lcb = f64::INFINITY;
+                        for j in 0..m {
+                            let nj = f64::from(n_op[t][j].max(1));
+                            let lcb = (w_op[t][j] / nj) - 0.4 * (ln_t / nj).sqrt();
+                            if lcb < best_lcb {
+                                best_lcb = lcb;
+                                best_j = j;
+                            }
+                        }
+                        best_j
+                    };
+                    (own_idx, Some(pick_j))
+                });
+                if t_idx < n_types && rep_j < n_op[t_idx].len() {
+                    n_op[t_idx][rep_j] += 1;
+                    w_op[t_idx][rep_j] += r_mine;
+                    n_tot[t_idx] += 1;
+                }
+            }
+            (0..n_types)
+                .map(|t| {
+                    let m = n_op[t].len();
+                    if m <= 1 {
+                        return 0;
+                    }
+                    let mut best_j = 0usize;
+                    let mut best_mean = f64::INFINITY;
+                    let mut any = false;
+                    for j in 0..m {
+                        if n_op[t][j] > 0 {
+                            any = true;
+                            let mean = w_op[t][j] / f64::from(n_op[t][j]);
+                            if mean < best_mean {
+                                best_mean = mean;
+                                best_j = j;
+                            }
+                        }
+                    }
+                    if any {
+                        best_j
+                    } else {
+                        // Fallback to Phase-1a cells for unvisited rare type.
+                        let rt = &this.root_types[t];
+                        (0..m)
+                            .filter(|&j| rt.cells.get(own_idx * m + j).is_some_and(|&(n, _)| n > 0))
+                            .min_by(|&a, &b| {
+                                let (na, wa) = rt.cells[own_idx * m + a];
+                                let (nb, wb) = rt.cells[own_idx * m + b];
+                                (wa / f64::from(na)).total_cmp(&(wb / f64::from(nb)))
+                            })
+                            .unwrap_or(0)
+                    }
+                })
+                .collect()
+        };
+
+        // Phase 1b: discover adversarial best response `b1[t]` against `a1`.
+        let b1 = run_opp_br(self, a1, cfg.phase1b);
+
+        // Phase 2: fix `opp = b1[t]` per type, search own UCB1 over ALL `elig_idxs` (including `a1`
+        // for matched-depth anchor comparison) to find best counter-partner `a2 != a1`.
+        let k_el = elig_idxs.len();
+        let a1_pos = elig_idxs.iter().position(|&i| i == a1).unwrap_or(0);
+        let mut p2_n = vec![0u32; k_el];
+        let mut p2_w = vec![0.0f64; k_el];
+        for it in 0..cfg.phase2 {
+            let pick_k = if (it as usize) < k_el {
+                it as usize
+            } else {
+                let ln_t = f64::from(it).ln();
+                let mut best_k = 0usize;
+                let mut best_u = f64::NEG_INFINITY;
+                for kk in 0..k_el {
+                    let nk = f64::from(p2_n[kk].max(1));
+                    let u = (p2_w[kk] / nk) + 0.4 * (ln_t / nk).sqrt();
+                    if u > best_u {
+                        best_u = u;
+                        best_k = kk;
+                    }
+                }
+                best_k
+            };
+            let own_idx = elig_idxs[pick_k];
+            let (_, _, r_mine) = self.step_do_probe(dex, belief, obs, |t, opp_acts| {
+                let rep = b1.get(t).copied().filter(|&j| j < opp_acts.len());
+                (own_idx, rep)
+            });
+            p2_n[pick_k] += 1;
+            p2_w[pick_k] += r_mine;
+        }
+
+        let v1_p2 = p2_w[a1_pos] / f64::from(p2_n[a1_pos].max(1));
+        let best_alt = (0..k_el)
+            .filter(|&kk| kk != a1_pos && p2_n[kk] >= 16)
+            .max_by(|&a, &b| {
+                let ma = p2_w[a] / f64::from(p2_n[a]);
+                let mb = p2_w[b] / f64::from(p2_n[b]);
+                ma.total_cmp(&mb)
+            });
+
+        let Some(a2_pos) = best_alt else {
+            return RootDoResult {
+                choice: ch1,
+                policy: vec![(ch1, 1.0)],
+                total_iters: self.done,
+                phase_reached: 2,
+                is_mix: false,
+                eq_val: v1_p2,
+                pure1_val: v1_p2,
+                pure2_val: v1_p2,
+            };
+        };
+        let v2_p2 = p2_w[a2_pos] / f64::from(p2_n[a2_pos]);
+        let se_21 = (0.25 / f64::from(p2_n[a1_pos].max(1))
+            + 0.25 / f64::from(p2_n[a2_pos].max(1)))
+        .sqrt();
+        let adv_21 = v2_p2 - v1_p2;
+
+        // Pure-Nash Certificate Gate: if even against opponent's exact BR `b1[t]` no alternative
+        // clearly beats `a1`, stop immediately with zero randomization.
+        if adv_21 <= cfg.pure_gate_margin || adv_21 <= cfg.pure_gate_z * se_21 {
+            return RootDoResult {
+                choice: ch1,
+                policy: vec![(ch1, 1.0)],
+                total_iters: self.done,
+                phase_reached: 2,
+                is_mix: false,
+                eq_val: v1_p2,
+                pure1_val: v1_p2,
+                pure2_val: v2_p2,
+            };
+        }
+
+        let a2 = elig_idxs[a2_pos];
+        let ch2 = self.my_acts[a2];
+
+        // Phase 3a: discover adversarial best response `b2[t]` against `a2`.
+        let b2 = run_opp_br(self, a2, cfg.phase3a);
+
+        // Phase 3b: equal-depth 4-cell polish on `{(a1,b1[t]), (a1,b2[t]), (a2,b1[t]), (a2,b2[t])}`
+        // per type `t` (deduping when `b1[t] == b2[t]`).
+        // Cell indices: 0=(a1,b1), 1=(a1,b2), 2=(a2,b1), 3=(a2,b2).
+        let mut cell_n = vec![[0u32; 4]; n_types];
+        let mut cell_w = vec![[0.0f64; 4]; n_types];
+        for _ in 0..cfg.phase3b {
+            let mut chosen_cell = 0usize;
+            let (t_idx, _, r_mine) = self.step_do_probe(dex, belief, obs, |t, opp_acts| {
+                if t >= n_types || opp_acts.is_empty() {
+                    chosen_cell = 0;
+                    return (a1, None);
+                }
+                let j1 = b1[t].min(opp_acts.len() - 1);
+                let j2 = b2[t].min(opp_acts.len() - 1);
+                let active_cells: &[usize] = if j1 == j2 { &[0, 2] } else { &[0, 1, 2, 3] };
+                let c = active_cells
+                    .iter()
+                    .copied()
+                    .min_by_key(|&ci| cell_n[t][ci])
+                    .unwrap_or(0);
+                chosen_cell = c;
+                let own_i = if c < 2 { a1 } else { a2 };
+                let rep_j = if c % 2 == 0 { j1 } else { j2 };
+                (own_i, Some(rep_j))
+            });
+            if t_idx < n_types {
+                cell_n[t_idx][chosen_cell] += 1;
+                cell_w[t_idx][chosen_cell] += r_mine;
+            }
+        }
+
+        // Build per-type observed 2x2 matrices (only over types that received samples).
+        struct Type2x2 {
+            weight: f64,
+            same_col: bool,
+            m: [f64; 4],
+            n: [u32; 4],
+        }
+        let mut t2x2: Vec<Type2x2> = Vec::with_capacity(n_types);
+        let mut w_active = 0.0f64;
+        for t in 0..n_types {
+            let j1 = b1[t];
+            let j2 = b2[t];
+            let same_col = j1 == j2;
+            let ok = if same_col {
+                cell_n[t][0] > 0 && cell_n[t][2] > 0
+            } else {
+                cell_n[t].iter().all(|&n| n > 0)
+            };
+            if !ok {
+                continue;
+            }
+            let m0 = cell_w[t][0] / f64::from(cell_n[t][0]);
+            let m2 = cell_w[t][2] / f64::from(cell_n[t][2]);
+            let (m1, m3) = if same_col {
+                (m0, m2)
+            } else {
+                (
+                    cell_w[t][1] / f64::from(cell_n[t][1]),
+                    cell_w[t][3] / f64::from(cell_n[t][3]),
+                )
+            };
+            w_active += type_weights[t];
+            t2x2.push(Type2x2 {
+                weight: type_weights[t],
+                same_col,
+                m: [m0, m1, m2, m3],
+                n: cell_n[t],
+            });
+        }
+        if t2x2.is_empty() || w_active <= 0.0 {
+            return RootDoResult {
+                choice: ch1,
+                policy: vec![(ch1, 1.0)],
+                total_iters: self.done,
+                phase_reached: 3,
+                is_mix: false,
+                eq_val: v1_p2,
+                pure1_val: v1_p2,
+                pure2_val: v2_p2,
+            };
+        }
+        for row in &mut t2x2 {
+            row.weight /= w_active;
+        }
+
+        let eval_g = |mats: &[(f64, [f64; 4])], p: f64| -> f64 {
+            let q = 1.0 - p;
+            mats.iter()
+                .map(|&(w, m)| {
+                    let c1 = p * m[0] + q * m[2];
+                    let c2 = p * m[1] + q * m[3];
+                    w * c1.min(c2)
+                })
+                .sum()
+        };
+
+        let base_mats: Vec<(f64, [f64; 4])> = t2x2.iter().map(|t| (t.weight, t.m)).collect();
+        let mut breakpoints = Vec::with_capacity(t2x2.len() + 2);
+        breakpoints.push(0.0f64);
+        breakpoints.push(1.0f64);
+        for t in &t2x2 {
+            if !t.same_col {
+                let denom = (t.m[0] - t.m[2]) - (t.m[1] - t.m[3]);
+                if denom.abs() > 1e-9 {
+                    let p_cross = (t.m[3] - t.m[2]) / denom;
+                    if p_cross > 0.0 && p_cross < 1.0 {
+                        breakpoints.push(p_cross);
+                    }
+                }
+            }
+        }
+        let mut p_star = 1.0f64;
+        let mut g_star = eval_g(&base_mats, 1.0);
+        for &p in &breakpoints {
+            let g = eval_g(&base_mats, p);
+            if g > g_star {
+                g_star = g;
+                p_star = p;
+            }
+        }
+        let g_pure1 = eval_g(&base_mats, 1.0);
+        let g_pure2 = eval_g(&base_mats, 0.0);
+        let best_pure_g = g_pure1.max(g_pure2);
+
+        // Symmetric parametric bootstrap LCB (32 draws) comparing `g(p*)` vs `max(g(0), g(1))`
+        // on the SAME perturbed matrix to prevent phantom mixes on noisy boards.
+        let mut boot_rng = SplitMix64::new(
+            self.decision_seed ^ u64::from(self.done).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        );
+        const N_BOOT: usize = 32;
+        let mut mix_advs = [0.0f64; N_BOOT];
+        let mut p2_advs = [0.0f64; N_BOOT];
+        let mut pert_mats: Vec<(f64, [f64; 4])> = Vec::with_capacity(t2x2.len());
+        for b in 0..N_BOOT {
+            pert_mats.clear();
+            for t in &t2x2 {
+                let mut draw_cell = |v: f64, n: u32| -> f64 {
+                    // Sum of 3 centered Uniform(-0.5, 0.5) has variance 0.25 -> scale by 2.0 for std=1.
+                    let z = 2.0 * (boot_rng.next_f64() + boot_rng.next_f64() + boot_rng.next_f64() - 1.5);
+                    let se = ((v * (1.0 - v)).max(0.01) / f64::from(n + 1)).sqrt();
+                    (v + z * se).clamp(0.0, 1.0)
+                };
+                let pm0 = draw_cell(t.m[0], t.n[0]);
+                let pm2 = draw_cell(t.m[2], t.n[2]);
+                let (pm1, pm3) = if t.same_col {
+                    (pm0, pm2)
+                } else {
+                    (draw_cell(t.m[1], t.n[1]), draw_cell(t.m[3], t.n[3]))
+                };
+                pert_mats.push((t.weight, [pm0, pm1, pm2, pm3]));
+            }
+            let gb_star = eval_g(&pert_mats, p_star);
+            let gb_1 = eval_g(&pert_mats, 1.0);
+            let gb_2 = eval_g(&pert_mats, 0.0);
+            mix_advs[b] = gb_star - gb_1.max(gb_2);
+            p2_advs[b] = gb_2 - gb_1;
+        }
+        mix_advs.sort_by(|a, b| a.total_cmp(b));
+        p2_advs.sort_by(|a, b| a.total_cmp(b));
+        let mix_lcb = mix_advs[N_BOOT / 5]; // 20th percentile (~80% one-sided confidence)
+        let p2_lcb = p2_advs[N_BOOT / 5];
+
+        if g_star > best_pure_g + cfg.mix_margin
+            && mix_lcb > 0.0
+            && (0.05..=0.95).contains(&p_star)
+        {
+            let draw = SplitMix64::new(self.decision_seed ^ u64::from(self.done)).next_f64();
+            let chosen = if draw < p_star { ch1 } else { ch2 };
+            RootDoResult {
+                choice: chosen,
+                policy: vec![(ch1, p_star), (ch2, 1.0 - p_star)],
+                total_iters: self.done,
+                phase_reached: 3,
+                is_mix: true,
+                eq_val: g_star,
+                pure1_val: g_pure1,
+                pure2_val: g_pure2,
+            }
+        } else if g_pure2 > g_pure1 + cfg.mix_margin && p2_lcb > 0.0 {
+            RootDoResult {
+                choice: ch2,
+                policy: vec![(ch2, 1.0)],
+                total_iters: self.done,
+                phase_reached: 3,
+                is_mix: false,
+                eq_val: g_pure2,
+                pure1_val: g_pure1,
+                pure2_val: g_pure2,
+            }
+        } else {
+            RootDoResult {
+                choice: ch1,
+                policy: vec![(ch1, 1.0)],
+                total_iters: self.done,
+                phase_reached: 3,
+                is_mix: false,
+                eq_val: g_pure1,
+                pure1_val: g_pure1,
+                pure2_val: g_pure2,
+            }
+        }
     }
 
     pub fn root_search_q(&self) -> Vec<f64> {

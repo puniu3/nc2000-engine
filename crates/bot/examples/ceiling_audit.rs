@@ -25,7 +25,7 @@ use conformance::load_dex;
 use nc2000_bot::accounting::LeafSettlementMode;
 use nc2000_bot::adaptive_budget::BATTLE_CAP;
 use nc2000_bot::belief::Belief;
-use nc2000_bot::blind::{BlindSearch, OpenAgent};
+use nc2000_bot::blind::{BlindSearch, OpenAgent, RootDoConfig};
 use nc2000_bot::bounds::{BoundConfig, BoundSolver};
 use nc2000_bot::observe::Observer;
 use nc2000_bot::player_state::LocalPlayer;
@@ -312,9 +312,101 @@ impl Agent for TimedWrap {
     }
 }
 
+struct RootDoBattleAgent {
+    pool: Arc<MetaPool>,
+    own_sets: Vec<PokemonSet>,
+    cap: u32,
+    own_preview: Option<[u8; 3]>,
+    lp: Option<LocalPlayer>,
+    obs: Option<Observer>,
+    bel: Option<Belief>,
+    rng: SplitMix64,
+}
+
+impl RootDoBattleAgent {
+    fn new(
+        pool: Arc<MetaPool>,
+        own_sets: Vec<PokemonSet>,
+        cap: u32,
+        own_preview: Option<[u8; 3]>,
+        seed: u64,
+    ) -> Self {
+        Self {
+            pool,
+            own_sets,
+            cap,
+            own_preview,
+            lp: None,
+            obs: None,
+            bel: None,
+            rng: SplitMix64::new(seed),
+        }
+    }
+}
+
+impl Agent for RootDoBattleAgent {
+    fn name(&self) -> String {
+        format!("root-do:{}", self.cap)
+    }
+    fn requires_player_log(&self) -> bool {
+        true
+    }
+    fn choose(
+        &mut self,
+        battle: &Battle,
+        dex: &Dex,
+        side: usize,
+        choices: &[SearchChoice],
+    ) -> SearchChoice {
+        if choices.first().is_some_and(|c| matches!(c, SearchChoice::Team(_))) {
+            if let Some(t) = self.own_preview {
+                let target = SearchChoice::Team(t);
+                if choices.contains(&target) {
+                    return target;
+                }
+            }
+            return choices[0];
+        }
+        if choices.len() <= 1 {
+            return choices[0];
+        }
+        if self.lp.is_none() {
+            let (mut lp, mut obs) =
+                LocalPlayer::new_with_own_sets(battle, dex, side, self.own_sets.clone()).unwrap();
+            lp.observe(battle, dex, &mut obs).unwrap();
+            let mut bel = Belief::new(dex, &self.pool, &obs);
+            bel.sync(dex, &obs);
+            self.lp = Some(lp);
+            self.obs = Some(obs);
+            self.bel = Some(bel);
+        }
+        let lp = self.lp.as_mut().unwrap();
+        let obs = self.obs.as_mut().unwrap();
+        let bel = self.bel.as_mut().unwrap();
+        lp.observe(battle, dex, obs).unwrap();
+        bel.sync(dex, obs);
+        let pos = lp.position(dex, bel, obs, &mut self.rng).unwrap();
+        let cfg = RmConfig {
+            iterations: self.cap,
+            rule: SelRule::Ucb,
+            c: 0.4,
+            settlement: LeafSettlementMode::CfValuePuct,
+            ..Default::default()
+        };
+        let mut bs = BlindSearch::from_observation(&pos, dex, cfg, side, self.rng.next());
+        let res = bs.run_root_double_oracle(dex, bel, obs, RootDoConfig::for_budget(self.cap));
+        if choices.contains(&res.choice) {
+            res.choice
+        } else {
+            choices[0]
+        }
+    }
+}
+
 fn build_arm(
     spec: &str,
     pool: &Arc<MetaPool>,
+    own_sets: &[PokemonSet],
     opp_sets: &[PokemonSet],
     own_triple: Option<[u8; 3]>,
     opp_triple: Option<[u8; 3]>,
@@ -322,7 +414,16 @@ fn build_arm(
     seed: u64,
 ) -> Box<dyn Agent> {
     let pol_own = own_triple.and_then(one_hot_preview_policy);
-    if let Some(rest) = spec.strip_prefix("v4:") {
+    if let Some(rest) = spec.strip_prefix("root-do:") {
+        let cap: u32 = rest.parse().expect("bad root-do cap");
+        Box::new(RootDoBattleAgent::new(
+            pool.clone(),
+            own_sets.to_vec(),
+            cap,
+            own_triple,
+            seed,
+        ))
+    } else if let Some(rest) = spec.strip_prefix("v4:") {
         let (iters, adaptive) = if rest == "adaptive" {
             (BATTLE_CAP, true)
         } else {
@@ -640,11 +741,11 @@ fn run_duel(dex: &Dex, args: &[String]) {
                         (ab.as_str(), aa.as_str())
                     };
                     let mut p1 = TimedWrap::new(
-                        build_arm(spec1, pool_r, sets2, pa, pb, live_preview_iters, sp1),
+                        build_arm(spec1, pool_r, sets1, sets2, pa, pb, live_preview_iters, sp1),
                         pa,
                     );
                     let mut p2 = TimedWrap::new(
-                        build_arm(spec2, pool_r, sets1, pb, pa, live_preview_iters, sp2),
+                        build_arm(spec2, pool_r, sets2, sets1, pb, pa, live_preview_iters, sp2),
                         pb,
                     );
                     let res = play_game(dex, &mut b, &mut [&mut p1, &mut p2], max_turns).unwrap();
@@ -1125,10 +1226,11 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
     };
     let br_mode = flag("--br-mode").unwrap_or_else(|| "blind".into()); // "blind" | "clairvoyant"
     assert!(br_mode == "blind" || br_mode == "clairvoyant");
-    let def_policy = flag("--def-policy").unwrap_or_else(|| "v5".into()); // "v5" | "fixed243k" | "mix005" | "c08_mix005"
-    assert!(matches!(def_policy.as_str(), "v5" | "fixed243k" | "mix005" | "c08_mix005"));
+    let def_policy = flag("--def-policy").unwrap_or_else(|| "v5".into()); // "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do"
+    assert!(matches!(def_policy.as_str(), "v5" | "fixed243k" | "mix005" | "c08_mix005" | "root_do"));
     let def_fixed = def_policy == "fixed243k";
     let def_mix005 = def_policy == "mix005" || def_policy == "c08_mix005";
+    let def_root_do = def_policy == "root_do";
     let def_c: f64 = if def_policy == "c08_mix005" { 0.8 } else { 0.4 };
     let catalog_path = flag("--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
     let pair_start: usize = flag("--pair-start").map_or(0, |v| v.parse().unwrap());
@@ -1346,20 +1448,31 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 def_side,
                                 rng_def.next(),
                             );
-                            let done_def = if def_fixed {
-                                bs.step(dex, &bel_def, &obss[def_side], def_cap)
+                            let (done_def, chosen_def, is_mix, do_phase) = if def_root_do {
+                                let res = bs.run_root_double_oracle(
+                                    dex,
+                                    &bel_def,
+                                    &obss[def_side],
+                                    RootDoConfig::for_budget(def_cap),
+                                );
+                                (res.total_iters, res.choice, res.is_mix, res.phase_reached)
                             } else {
-                                step_adaptive_v4(&mut bs, dex, &bel_def, &obss[def_side], def_cap)
+                                let done_def = if def_fixed {
+                                    bs.step(dex, &bel_def, &obss[def_side], def_cap)
+                                } else {
+                                    step_adaptive_v4(&mut bs, dex, &bel_def, &obss[def_side], def_cap)
+                                };
+                                let (def_dist, is_mix) = extract_search_policy_mode(&bs, def_mix005);
+                                let chosen_def = if def_mix005 && is_mix {
+                                    sample_dist(&def_dist, &mut rng_def).unwrap_or(def_legal[0])
+                                } else {
+                                    bs.best().unwrap_or(def_legal[0])
+                                };
+                                (done_def, chosen_def, is_mix, 0u8)
                             };
-                            let (def_dist, is_mix) = extract_search_policy_mode(&bs, def_mix005);
                             if needs[att_side] && att_legal.len() >= 2 && is_mix {
                                 def_mixed_turns += 1;
                             }
-                            let chosen_def = if def_mix005 && is_mix {
-                                sample_dist(&def_dist, &mut rng_def).unwrap_or(def_legal[0])
-                            } else {
-                                bs.best().unwrap_or(def_legal[0])
-                            };
                             if want_trace && needs[att_side] && att_legal.len() >= 2 {
                                 let acts_lbl: Vec<String> = bs
                                     .actions()
@@ -1387,6 +1500,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                     "def_done": done_def,
                                     "def_choice": format_choice_short(&b, dex, def_side, chosen_def),
                                     "def_is_mix": is_mix,
+                                    "do_phase": do_phase,
                                     "def_acts": def_acts_v,
                                     "def_eq": eq_v,
                                 }));
@@ -1455,18 +1569,28 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                     model_b.set_log_enabled(false);
                                     BlindSearch::new(&model_b, dex, sh_cfg, def_side, rng_shadow.next())
                                 };
-                                if def_fixed {
-                                    sh_bs.step(dex, &bel_def, &obss[def_side], shadow_cap);
-                                } else {
-                                    step_adaptive_v4(
-                                        &mut sh_bs,
+                                let dist = if def_root_do {
+                                    let res = sh_bs.run_root_double_oracle(
                                         dex,
                                         &bel_def,
                                         &obss[def_side],
-                                        shadow_cap,
+                                        RootDoConfig::for_budget(shadow_cap),
                                     );
-                                }
-                                let (dist, _) = extract_search_policy_mode(&sh_bs, def_mix005);
+                                    res.policy
+                                } else {
+                                    if def_fixed {
+                                        sh_bs.step(dex, &bel_def, &obss[def_side], shadow_cap);
+                                    } else {
+                                        step_adaptive_v4(
+                                            &mut sh_bs,
+                                            dex,
+                                            &bel_def,
+                                            &obss[def_side],
+                                            shadow_cap,
+                                        );
+                                    }
+                                    extract_search_policy_mode(&sh_bs, def_mix005).0
+                                };
                                 for (ch, p) in dist {
                                     *pred_map.entry(ch).or_insert(0.0) += p / (n_worlds as f64);
                                 }
