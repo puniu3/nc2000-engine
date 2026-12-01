@@ -5,6 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use nc2000_bot::observe::{
+    ITEM_BERSERK_GENE, ITEM_BERRY, ITEM_BERRY_JUICE, ITEM_BURNT_BERRY, ITEM_GOLD_BERRY,
+    ITEM_ICE_BERRY, ITEM_LEFTOVERS, ITEM_MINT_BERRY, ITEM_MIRACLE_BERRY, ITEM_PRZCUREBERRY,
+    ITEM_PSNCUREBERRY,
+};
 use nc2000_bot::position::{
     CondSpec, ItemKnowledge, MonSpec, PositionSpec, PpSpec, SideSpec, UseSpec, VolSpec,
     WeatherSpec, SCHEMA as POSITION_SCHEMA,
@@ -17,7 +22,7 @@ use serde_json::Value;
 
 use crate::assets::{utc_now_iso, EMBEDDED_BELIEF_POOL_V3_JSON};
 use crate::castle::html::{OptionKind, ParsedBattleTurn, ParsedPdat, PbsOption, PreviewMonInfo};
-use crate::castle::llog::{calc_set_max_hp, infer_hp_type_mask_from_max_hp, LlogState};
+use crate::castle::llog::{infer_hp_type_mask_from_max_hp, LlogState};
 use crate::logger::write_json_atomic;
 use crate::teams::SmallRng;
 
@@ -36,6 +41,8 @@ pub struct SeenFoeMon {
     pub item_original: Option<String>,
     pub item_current: Option<Option<String>>,
     pub no_leftovers: bool,
+    #[serde(default)]
+    pub excluded_items: u16,
     pub damaged_turns_count: u32,
     pub revealed_moves: BTreeSet<String>,
     pub uses: BTreeMap<String, i32>,
@@ -57,6 +64,7 @@ impl SeenFoeMon {
             item_original: None,
             item_current: None,
             no_leftovers: false,
+            excluded_items: 0,
             damaged_turns_count: 0,
             revealed_moves: BTreeSet::new(),
             uses: BTreeMap::new(),
@@ -80,6 +88,9 @@ pub fn update_seen_foe(
         };
         if lm.appeared {
             sf.appeared = true;
+            if !lm.saw_berserk_gene && sf.item_original.as_deref() != Some("berserkgene") {
+                sf.excluded_items |= ITEM_BERSERK_GENE;
+            }
         }
         if lm.fainted {
             sf.fainted = true;
@@ -92,6 +103,7 @@ pub fn update_seen_foe(
             sf.item_original = Some(orig.clone());
             if orig == "leftovers" {
                 sf.no_leftovers = false;
+                sf.excluded_items &= !ITEM_LEFTOVERS;
             }
         }
         if let Some(cur) = &lm.item_current {
@@ -134,20 +146,60 @@ pub fn update_seen_foe(
                         sf.fainted = false;
                         sf.status = foe_top.status.clone();
                     }
-                    // Leftovers absence inference: damaged active mon on normal turn with no Leftovers heal seen
+                    // Castle EOT deductive item exclusions (mirrors `crates/bot/src/observe.rs:811-860`):
+                    // Only run after a completed normal turn that did NOT trigger Castle Turn-Cut
+                    // (`!llog.prev_turn_had_faint`) and only while original item is still unknown.
                     if !is_force_switch
                         && turn_num > 1
+                        && !llog.prev_turn_had_faint
                         && hp > 0
-                        && sf.max_hp.map(|m| hp < m).unwrap_or(false)
+                        && sf.item_original.is_none()
                     {
-                        sf.damaged_turns_count += 1;
-                        let saw_heal = llog.sides[foe_side]
-                            .mons
-                            .get(slot)
-                            .map(|m| m.saw_leftovers_heal)
-                            .unwrap_or(false);
-                        if sf.item_original.is_none() && !saw_heal && sf.damaged_turns_count >= 1 {
-                            sf.no_leftovers = true;
+                        if let Some(mhp) = sf.max_hp.filter(|&m| m > 0) {
+                            let llog_mon = llog.sides[foe_side].mons.get(slot);
+                            let healed_prev_turn = llog_mon
+                                .map(|m| {
+                                    m.saw_leftovers_heal
+                                        && m.saw_leftovers_heal_turn + 1 >= turn_num
+                                })
+                                .unwrap_or(false);
+                            if hp < mhp {
+                                sf.damaged_turns_count += 1;
+                                if !healed_prev_turn {
+                                    sf.no_leftovers = true;
+                                    sf.excluded_items |= ITEM_LEFTOVERS;
+                                }
+                            }
+                            // Castle exact-HP healing berries trigger strictly at hp < floor(maxhp / 2).
+                            if hp < mhp / 2 {
+                                sf.excluded_items |=
+                                    ITEM_BERRY | ITEM_GOLD_BERRY | ITEM_BERRY_JUICE;
+                            }
+                            let confused = llog_mon
+                                .map(|m| m.volatiles.contains_key("confusion"))
+                                .unwrap_or(false);
+                            match sf.status.as_str() {
+                                "slp" => {
+                                    sf.excluded_items |= ITEM_MINT_BERRY | ITEM_MIRACLE_BERRY;
+                                }
+                                "par" => {
+                                    sf.excluded_items |= ITEM_PRZCUREBERRY | ITEM_MIRACLE_BERRY;
+                                }
+                                "psn" | "tox" => {
+                                    sf.excluded_items |= ITEM_PSNCUREBERRY | ITEM_MIRACLE_BERRY;
+                                }
+                                "brn" => {
+                                    // Castle ID 81 (Ice Berry) cures Burn & Confusion; ID 84 Bitter Berry is inert.
+                                    sf.excluded_items |= ITEM_ICE_BERRY | ITEM_MIRACLE_BERRY;
+                                }
+                                "frz" => {
+                                    sf.excluded_items |= ITEM_BURNT_BERRY | ITEM_MIRACLE_BERRY;
+                                }
+                                _ => {}
+                            }
+                            if confused {
+                                sf.excluded_items |= ITEM_ICE_BERRY | ITEM_MIRACLE_BERRY;
+                            }
                         }
                     }
                 }
@@ -447,6 +499,7 @@ pub fn build_position_spec(
             item_original,
             item_current,
             item_gained: lm.map(|m| m.item_gained).unwrap_or(false),
+            excluded_items: sf.map(|s| s.excluded_items).unwrap_or(0),
             ..Default::default()
         };
         if let Some(m) = lm {
@@ -705,6 +758,10 @@ fn map_choice_to_option(
         }) {
             return Some((opt.value.clone(), "move-id"));
         }
+        // Automatic locked/forced move (`Value="A"`: Hyper Beam recharge, Outrage, Encore, Struggle)
+        if let Some(opt) = options.iter().find(|o| o.kind == OptionKind::Auto) {
+            return Some((opt.value.clone(), "auto-a"));
+        }
     } else if verb == "switch" {
         if let Ok(pos) = arg.parse::<usize>() {
             if let Some(&target_slot) = party_order.get(pos.saturating_sub(1)) {
@@ -756,7 +813,7 @@ pub fn resolve_legal_pbs_option(
         .filter(|o| match o.kind {
             OptionKind::Move => o.pp.map(|p| p > 0).unwrap_or(true),
             OptionKind::Switch => o.hp.map(|h| h > 0).unwrap_or(true),
-            OptionKind::Other => true,
+            OptionKind::Auto | OptionKind::Other => true,
         })
         .collect();
     let pool: Vec<&PbsOption> = if playable.is_empty() {
@@ -764,6 +821,13 @@ pub fn resolve_legal_pbs_option(
     } else {
         playable
     };
+    if pool.len() == 1 && pool[0].kind == OptionKind::Auto {
+        return ResolvedOption {
+            value: pool[0].value.clone(),
+            mapping_path: "direct:auto-a".to_string(),
+            matched_action: best_choice.map(str::to_string),
+        };
+    }
 
     if is_random {
         let opt = pool[rng.next_usize(pool.len())];
@@ -953,72 +1017,10 @@ pub fn record_opponent_observation(
     update_shell(gsh);
 }
 
-/// Build an adapted `MetaPool` applying Castle exact-`maxHp` (`×0.03`) and `noLeftovers` (`×0.02`)
-/// leak reweighting against the embedded `belief-pool-v3`.
-pub fn build_dynamic_meta_pool(
-    foe_preview: &[PreviewMonInfo],
-    foe_token: &str,
-    seen_foe: &[SeenFoeMon],
-    db: &OpponentDb,
-) -> MetaPool {
-    let mut base: MetaPool =
-        serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON).expect("embedded belief-pool-v3");
-    if foe_preview.len() != 6 {
-        return base;
-    }
-    let shell_key = compute_shell_key(foe_preview);
-    let shell_mem = db
-        .players
-        .get(foe_token)
-        .and_then(|p| p.shells.get(&shell_key))
-        .or_else(|| db.shells.get(&shell_key));
-
-    let has_leaks = seen_foe
-        .iter()
-        .any(|m| m.max_hp.unwrap_or(0) > 0 || m.no_leftovers || m.item_original.is_some());
-    if shell_mem.is_none() && !has_leaks {
-        return base;
-    }
-
-    for team in &mut base.teams {
-        let mut mult = 1.0f64;
-        for s in &team.sets {
-            let sp_id = toid(&s.species);
-            let Some(foe_slot) = foe_preview.iter().position(|pm| pm.species_id == sp_id) else {
-                continue;
-            };
-            let pm = &foe_preview[foe_slot];
-            let seen = seen_foe.get(foe_slot);
-            let mon_key = format!("{}:{}", pm.species_id, pm.level);
-            let mem = shell_mem.and_then(|sh| sh.mons.get(&mon_key));
-
-            let target_max_hp = seen.and_then(|m| m.max_hp).or_else(|| {
-                mem.and_then(|mm| {
-                    mm.max_hps
-                        .iter()
-                        .max_by_key(|(_, &cnt)| cnt)
-                        .and_then(|(k, _)| k.parse::<i32>().ok())
-                })
-            });
-            if let Some(tmhp) = target_max_hp.filter(|&x| x > 0) {
-                if let Some(cand_mhp) = calc_set_max_hp(s, Some(pm.level)) {
-                    if cand_mhp != tmhp {
-                        mult *= 0.03;
-                    }
-                }
-            }
-
-            let no_lefties = seen.map(|m| m.no_leftovers).unwrap_or(false)
-                || (seen.and_then(|m| m.item_original.as_ref()).is_none()
-                    && mem
-                        .map(|mm| mm.no_leftovers_count > 0 && !mm.items.contains_key("leftovers"))
-                        .unwrap_or(false));
-            if no_lefties && toid(&s.item) == "leftovers" {
-                mult *= 0.02;
-            }
-        }
-        team.weight = Some((team.weight.unwrap_or(1.0) * mult).max(1e-6));
-    }
-
-    base
+/// Load the clean embedded `belief-pool-v3` `MetaPool`.
+/// Exact Castle `maxHp`, `hp_type_mask`, and deductive `excluded_items` are passed
+/// natively via `PositionSpec` so Rust `Belief::consistent` and upstream's off-pool
+/// fallback sampler operate without synthetic single-team collapse (fixes fork CRITICAL-1).
+pub fn base_meta_pool() -> MetaPool {
+    serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON).expect("embedded belief-pool-v3")
 }

@@ -22,17 +22,17 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::assets::{
-    live_search, load_dex, load_learnsets, provenance, search_profiles, unix_now_ms,
+    live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso,
 };
 use crate::castle::html::{
-    classify_page, parse_battle_turn_html, parse_pdat_html, parse_team_preview_html,
-    resolve_bot_outcome, OptionKind, PageKind, PreviewMonInfo,
+    classify_page, parse_battle_turn_html, parse_pdat_html, parse_room_turn_limit,
+    parse_team_preview_html, resolve_bot_outcome, OptionKind, PageKind, PreviewMonInfo,
 };
 use crate::castle::http::{encode_team_pd0_cookie, PbsHttpClient};
 use crate::castle::llog::{advance_llog_to_turn, parse_llog_html};
 use crate::castle::observe::{
-    build_dynamic_meta_pool, build_position_spec, load_opponent_db, parse_or_fallback_preview_pick,
+    base_meta_pool, build_position_spec, load_opponent_db, parse_or_fallback_preview_pick,
     record_opponent_observation, resolve_legal_pbs_option, save_opponent_db, update_seen_foe,
     SeenFoeMon,
 };
@@ -185,7 +185,11 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
         return Err("--mode must be `host`, `join`, or `auto`".to_string());
     }
     let tier = args.tier.trim().to_ascii_lowercase();
-    let is_mercy = matches!(tier.as_str(), "mercy" | "handicap" | "tiera" | "tier-a" | "sub");
+    let is_mercy = match tier.as_str() {
+        "default" => false,
+        "mercy" | "handicap" | "tiera" | "tier-a" | "sub" => true,
+        _ => return Err(format!("invalid --tier `{}`", args.tier)),
+    };
     let canonical_tier = if is_mercy { "mercy" } else { "default" };
 
     let dex = load_dex();
@@ -238,9 +242,11 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
     };
 
     let (room_url, room_tag) = resolve_room_url(&args.room);
-    let base_seed = args.seed.unwrap_or_else(unix_now_ms);
+    let seed_pinned = args.seed.is_some();
+    let base_seed = args.seed.unwrap_or_else(os_entropy_u64);
     let mut rng = SmallRng::new(base_seed);
     let pseudo = Pseudonymizer::new(args.name_salt.clone());
+    let meta_pool = base_meta_pool();
 
     let log_dir_castle = args
         .log_dir
@@ -277,7 +283,7 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
     while args.games == 0 || games_done < args.games {
         let (pool, pool_label) = load_pool()?;
         let team_spec = args.team.as_deref().unwrap_or("pool:random");
-        let chosen_team = pick_team(
+        let mut chosen_team = pick_team(
             team_spec,
             &pool,
             &pool_label,
@@ -286,13 +292,20 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
             ruleset,
             &mut rng,
         )?;
+        // Align own_sets with PBS cookie workaround (bitterberry -> iceberry) so search & live item match.
+        for s in &mut chosen_team.sets {
+            if toid(&s.item) == "bitterberry" {
+                s.item = "Ice Berry".to_string();
+            }
+        }
         let pd0_cookie = encode_team_pd0_cookie(&chosen_team.sets, &dex)?;
 
         let mut ctx = GameRunCtx {
             args: &args,
             dex: &dex,
+            meta_pool: &meta_pool,
             ruleset,
-            ruleset_id: &ruleset_id,
+            ruleset_id: ruleset_id.clone(),
             room_url: &room_url,
             room_tag: &room_tag,
             canonical_tier,
@@ -300,6 +313,7 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
             battle_iters,
             preview_iters,
             search_c,
+            seed_pinned,
             base_seed,
             belief_prior: belief_prior.as_ref(),
             pick_prior: pick_prior.as_ref(),
@@ -331,8 +345,9 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
 struct GameRunCtx<'a> {
     args: &'a CastleArgs,
     dex: &'a nc2000_engine::dex::Dex,
+    meta_pool: &'a nc2000_bot::preview::MetaPool,
     ruleset: Ruleset,
-    ruleset_id: &'a str,
+    ruleset_id: String,
     room_url: &'a str,
     room_tag: &'a str,
     canonical_tier: &'a str,
@@ -340,6 +355,7 @@ struct GameRunCtx<'a> {
     battle_iters: u32,
     preview_iters: u32,
     search_c: f64,
+    seed_pinned: bool,
     base_seed: u64,
     belief_prior: Option<&'a Arc<BeliefPrior>>,
     pick_prior: Option<&'a Arc<PickPrior>>,
@@ -356,6 +372,40 @@ impl<'a> GameRunCtx<'a> {
         }
     }
 
+    /// Independent per-decision seed (fixes fork HIGH-2 intra-game mixed-strategy correlation).
+    fn next_decision_seed(&self, game_idx: u64, decision_ordinal: u32, side: usize) -> u64 {
+        if !self.seed_pinned {
+            return os_entropy_u64();
+        }
+        let mut z = self
+            .base_seed
+            .wrapping_add(game_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_add((decision_ordinal as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            .wrapping_add((side as u64).wrapping_mul(0x94d0_49bb_1331_11eb));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn adopt_host_lturn_if_p2(&mut self, my_side: usize, html: &str) {
+        if my_side != 1 || self.args.lturn != 0 {
+            return;
+        }
+        if let Some(detected) = parse_room_turn_limit(html) {
+            let new_id = ruleset_id_for_lturn(detected);
+            if new_id != self.ruleset_id {
+                if let Some(rs) = Ruleset::parse_id(&new_id) {
+                    self.log(&format!(
+                        "Detected host L_TURN={detected} as P2; switching ruleset {} -> {new_id}",
+                        self.ruleset_id
+                    ));
+                    self.ruleset = rs;
+                    self.ruleset_id = new_id;
+                }
+            }
+        }
+    }
+
     fn log_anomaly(&self, match_id: &str, code: &str, detail: Value) {
         let Some(dir) = self.log_dir else {
             return;
@@ -365,7 +415,7 @@ impl<'a> GameRunCtx<'a> {
             "match_id": match_id,
             "code": code,
             "detail": detail,
-            "provenance": provenance("nc2000-bot-castle", "blind", self.ruleset_id),
+            "provenance": provenance("nc2000-bot-castle", "blind", &self.ruleset_id),
         });
         let _ = append_jsonl(&dir.join("anomalies.jsonl"), &row);
     }
@@ -408,7 +458,7 @@ fn play_one_game(
     let mut unknown_streak: u32 = 0;
     let mut last_submitted_now: Option<String> = None;
 
-    let report_entry = |sent: &mut bool, status: &str, reason: &str| {
+    let report_entry = |ctx: &GameRunCtx<'_>, sent: &mut bool, status: &str, reason: &str| {
         if *sent {
             return;
         }
@@ -468,7 +518,7 @@ fn play_one_game(
                 "turns": last_turn,
                 "decisions": decisions,
                 "decision_log": decision_log_rel,
-                "provenance": provenance("nc2000-bot-castle", "blind", ctx.ruleset_id),
+                "provenance": provenance("nc2000-bot-castle", "blind", &ctx.ruleset_id),
             });
             let _ = append_jsonl(&dir.join("matches.jsonl"), &row);
         }
@@ -515,7 +565,7 @@ fn play_one_game(
                     | PageKind::BattleBatonn
             )
         {
-            report_entry(&mut entry_status_sent, "success", &format!("{:?}", page.kind));
+            report_entry(ctx, &mut entry_status_sent, "success", &format!("{:?}", page.kind));
         }
 
         match page.kind {
@@ -575,7 +625,7 @@ fn play_one_game(
 
             PageKind::Error { error_text } => {
                 if entered_room && !entry_status_sent {
-                    report_entry(&mut entry_status_sent, "failed", "pbs_error");
+                    report_entry(ctx, &mut entry_status_sent, "failed", "pbs_error");
                     ctx.log(&format!("PBS entry failed: {error_text}"));
                     finish_game(
                         ctx,
@@ -649,7 +699,7 @@ fn play_one_game(
                 if p1_waiting {
                     if ctx.args.mode == "host" {
                         if ctx.args.events_stdout {
-                            report_entry(&mut entry_status_sent, "failed", "room_busy");
+                            report_entry(ctx, &mut entry_status_sent, "failed", "room_busy");
                             ctx.log("PBS room is already occupied; entry rejected.");
                             finish_game(
                                 ctx,
@@ -796,6 +846,7 @@ fn play_one_game(
                     if p1_ids == own_ids { 0 } else { 1 }
                 };
                 my_side = Some(side);
+                ctx.adopt_host_lturn_if_p2(side, &page.html);
                 let foe_side = 1 - side;
                 let detected_foe = if side == 0 {
                     parsed.p2_name.clone()
@@ -831,7 +882,7 @@ fn play_one_game(
                 let spec = build_position_spec(
                     side,
                     0,
-                    ctx.ruleset_id,
+                    &ctx.ruleset_id,
                     &team.sets,
                     &ps_arr,
                     None,
@@ -850,20 +901,15 @@ fn play_one_game(
                 let mut done_iters = 0u32;
 
                 if !ctx.args.random {
-                    let meta_pool =
-                        build_dynamic_meta_pool(&ps_arr[foe_side], &foe_token, &seen_foe, &opponent_db);
                     let cfg = RmConfig {
                         c: ctx.search_c,
                         ..RmConfig::default()
                     };
-                    let seed = ctx
-                        .base_seed
-                        .wrapping_mul(1000)
-                        .wrapping_add(game_idx * 10 + side as u64);
+                    let seed = ctx.next_decision_seed(game_idx, decisions + 1, side);
                     let mut agent = ProtocolAgent::new_with_ruleset(
                         ctx.dex,
                         side,
-                        meta_pool,
+                        ctx.meta_pool.clone(),
                         cfg,
                         seed,
                         ctx.ruleset,
@@ -942,7 +988,7 @@ fn play_one_game(
                         "root_policy": root_policy,
                         "belief_info": belief_info,
                         "position_spec": spec,
-                        "provenance": provenance("nc2000-bot-castle", "blind", ctx.ruleset_id),
+                        "provenance": provenance("nc2000-bot-castle", "blind", &ctx.ruleset_id),
                     });
                     let _ = append_jsonl(path, &row);
                 }
@@ -1062,7 +1108,7 @@ fn play_one_game(
                     let spec = build_position_spec(
                         side,
                         turn_num,
-                        ctx.ruleset_id,
+                        &ctx.ruleset_id,
                         &team.sets,
                         ps_arr,
                         Some(&picked),
@@ -1074,36 +1120,27 @@ fn play_one_game(
                         is_baton,
                     );
 
-                    // Skip search if there is only 1 playable option
+                    // Skip search if there is only 1 playable option (including forced `Value="A"` auto-move)
                     let playable_count = bt
                         .options
                         .iter()
                         .filter(|o| match o.kind {
                             OptionKind::Move => o.pp.map(|p| p > 0).unwrap_or(true),
                             OptionKind::Switch => o.hp.map(|h| h > 0).unwrap_or(true),
-                            OptionKind::Other => true,
+                            OptionKind::Auto | OptionKind::Other => true,
                         })
                         .count();
 
                     if !ctx.args.random && playable_count > 1 {
-                        let meta_pool = build_dynamic_meta_pool(
-                            &ps_arr[foe_side],
-                            &foe_token,
-                            &seen_foe,
-                            &opponent_db,
-                        );
                         let cfg = RmConfig {
                             c: ctx.search_c,
                             ..RmConfig::default()
                         };
-                        let seed = ctx
-                            .base_seed
-                            .wrapping_mul(1000)
-                            .wrapping_add(game_idx * 100 + turn_num as u64);
+                        let seed = ctx.next_decision_seed(game_idx, decisions + 1, side);
                         let mut agent = ProtocolAgent::new_with_ruleset(
                             ctx.dex,
                             side,
-                            meta_pool,
+                            ctx.meta_pool.clone(),
                             cfg,
                             seed,
                             ctx.ruleset,
@@ -1226,7 +1263,7 @@ fn play_one_game(
                         "position_spec": spec_opt,
                         "pdat_foe_remaining": parsed_pdat.as_ref().and_then(|p| p.foe_remaining),
                         "llog_unrecognized": parsed_llog.as_ref().map(|l| l.unrecognized_count).unwrap_or(0),
-                        "provenance": provenance("nc2000-bot-castle", "blind", ctx.ruleset_id),
+                        "provenance": provenance("nc2000-bot-castle", "blind", &ctx.ruleset_id),
                     });
                     let _ = append_jsonl(path, &row);
                 }

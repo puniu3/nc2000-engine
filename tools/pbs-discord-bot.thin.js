@@ -39,9 +39,11 @@ function parseArgs(argv) {
 }
 
 function normalizeFullwidthAscii(str) {
-  return String(str || '').replace(/[Ａ-Ｚａ-ｚ０-９]/g, ch =>
-    String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
-  );
+  return String(str || '')
+    .replace(/\u3000/g, ' ')
+    .replace(/[Ａ-Ｚａ-ｚ０-９]/g, ch =>
+      String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+    );
 }
 
 function detectRequestedTier(rawText) {

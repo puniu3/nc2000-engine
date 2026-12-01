@@ -1,6 +1,9 @@
 //! Embedded static assets, metadata, provenance, and lightweight UTC timestamps.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -160,11 +163,29 @@ pub fn utc_now_file_stamp() -> String {
     utc_now_iso().replace([':', '.'], "-")
 }
 
+#[allow(dead_code)]
 pub fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Cryptographic OS entropy (via `RandomState`, backed by OS CSPRNG) mixed with
+/// monotonic counter, PID, and nanosecond timestamp — prevents seed collisions
+/// across restarts or simultaneous launches without adding extra crates.
+pub fn os_entropy_u64() -> u64 {
+    static CTR: AtomicU64 = AtomicU64::new(1);
+    let c = CTR.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(nanos);
+    h.write_u32(std::process::id());
+    h.write_u64(c);
+    h.finish()
 }
 
 /// Howard Hinnant's civil-from-days algorithm (UTC).

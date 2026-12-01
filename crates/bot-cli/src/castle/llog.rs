@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::assets::{i18n_ja, raw_dex_json};
 use crate::castle::html::{jp_dict, norm_jp, strip_html_tags, PreviewMonInfo};
 
+#[allow(dead_code)]
 const HP_DVS_BY_TYPE: [(&str, u32, u32); 16] = [
     ("bug", 13, 13),
     ("dark", 15, 15),
@@ -32,6 +33,7 @@ const HP_DVS_BY_TYPE: [(&str, u32, u32); 16] = [
 ];
 
 /// Compute exact Gen 2 MaxHP for a `PokemonSet` at `level_override` (or `set.level`).
+#[allow(dead_code)]
 pub fn calc_set_max_hp(set: &PokemonSet, level_override: Option<u8>) -> Option<i32> {
     let sp_id = toid(&set.species);
     let base_hp = raw_dex_json()
@@ -205,6 +207,8 @@ pub struct LlogMon {
     pub last_protect_turn: u16,
     pub protected_this_turn: bool,
     pub saw_leftovers_heal: bool,
+    pub saw_leftovers_heal_turn: u16,
+    pub saw_berserk_gene: bool,
 }
 
 impl LlogMon {
@@ -275,6 +279,8 @@ pub struct LlogState {
     pub turn: u16,
     pub hr_count: usize,
     pub upkeep_this_turn: bool,
+    pub turn_had_faint: bool,
+    pub prev_turn_had_faint: bool,
     pub unrecognized_count: usize,
 }
 
@@ -326,6 +332,8 @@ pub fn advance_llog_to_turn(info: &mut LlogState, target_turn: u16) {
     for t in (start_turn + 1)..=target_turn {
         let prev = t - 1;
         info.upkeep_this_turn = false;
+        info.prev_turn_had_faint = info.turn_had_faint;
+        info.turn_had_faint = false;
         if let Some(w) = info.weather.as_mut() {
             if w.start_turn <= prev && w.last_upkeep_turn != prev {
                 w.upkeeps += 1;
@@ -389,6 +397,8 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
         turn: 1,
         hr_count: 0,
         upkeep_this_turn: false,
+        turn_had_faint: false,
+        prev_turn_had_faint: false,
         unrecognized_count: 0,
     };
     if html.is_empty() {
@@ -998,14 +1008,33 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             };
             let mon = &mut info.sides[subj_side].mons[slot];
 
-            // Faint
+            // Faint (also marks `turn_had_faint` for Castle Turn-Cut protection)
             if line_clean.contains("たおれた") || line_clean.contains("倒れた") {
                 mon.fainted = true;
                 mon.active = false;
                 mon.status = "fnt".to_string();
                 mon.clear_on_exit();
                 info.sides[subj_side].fainted_this_turn = Some(slot);
+                info.turn_had_faint = true;
                 continue;
+            }
+
+            // Perish Song tick / count 0 & other EOT residual cues mark `upkeep_this_turn = true`
+            if line_clean.contains("ほろびのカウント")
+                || line_clean.contains("滅びのカウント")
+                || line_clean.contains("やどりぎ")
+                || line_clean.contains("宿り木")
+                || line_clean.contains("あくむ")
+                || line_clean.contains("悪夢")
+                || line_clean.contains("のろいで体力")
+                || line_clean.contains("呪いで体力")
+                || line_clean.contains("砂嵐が襲う")
+                || line_clean.contains("すなあらしがおそう")
+            {
+                info.upkeep_this_turn = true;
+                if line_clean.contains("カウントが0") || line_clean.contains("カウントが０") {
+                    mon.volatiles.remove("perishsong");
+                }
             }
 
             // Substitute broke
@@ -1161,6 +1190,7 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             if line_norm.contains("たべのこし") {
                 info.upkeep_this_turn = true;
                 mon.saw_leftovers_heal = true;
+                mon.saw_leftovers_heal_turn = turn_num;
                 if !mon.item_gained && mon.item_original.is_none() {
                     mon.item_original = Some("leftovers".to_string());
                 }
@@ -1181,10 +1211,23 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
                 }
                 mon.item_current = Some(Some("kingsrock".to_string()));
             } else if line_norm.contains("はかいのいでんし") {
+                mon.saw_berserk_gene = true;
                 if !mon.item_gained && mon.item_original.is_none() {
                     mon.item_original = Some("berserkgene".to_string());
                 }
                 mon.item_current = Some(None);
+                mon.apply_boost(0, 2);
+                mon.volatiles.insert(
+                    "confusion".to_string(),
+                    LlogVol {
+                        key: "confusion".to_string(),
+                        start_turn: turn_num,
+                        move_key: None,
+                        source: None,
+                        counter: None,
+                        last_tick_turn: turn_num,
+                    },
+                );
             } else {
                 for (jp_berry, item_id) in consumed_berries {
                     if line_norm.contains(jp_berry) {

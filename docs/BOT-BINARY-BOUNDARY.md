@@ -116,3 +116,66 @@ All logs are pseudonymized **at write time inside `nc2000-bot`** so the operator
   - `matches.jsonl`: per-game summary (`match_id`, `outcome`, `turns`, `decisions`, `side`, `foe_token`, `tier`, `team_id`, `ruleset`, provenance).
   - `anomalies.jsonl`: parser/projection/fallback anomalies for offline improvement.
   - `<state-dir>/opponent-db.json`: persistent rematch DB keyed solely by `p_xxxx` tokens (safe to push).
+
+---
+
+## 5. Operator Quick-Start & Migration Commands (Debian 12 / Haswell)
+
+Recommended layout on the operator host (no `nc2000-engine` git fork merge, no `PS_ROOT`, no WASM build):
+
+```text
+/home/hm/nc2000-ops/
+  bin/nc2000-bot              # Single binary from upstream (replace & restart to upgrade)
+  discord/pbs-discord-bot.js  # Thin Discord adapter (tools/pbs-discord-bot.thin.js)
+  teams-nc2000/               # Operator custom .txt teams (for puniu3mazi)
+  private/                    # NEVER git push (pbs-bot.config.json, env secrets)
+  logs/                       # Dedicated git repository for pseudonymized logs
+```
+
+### 1) Post-delivery smoke & throughput verification on host
+```bash
+/home/hm/nc2000-ops/bin/nc2000-bot version
+/home/hm/nc2000-ops/bin/nc2000-bot self-test --bench-iters 4096
+```
+
+### 2) Standard 3 production processes (independent terminals or systemd)
+```bash
+# PS bot 1: puniu3gati (v4 catalog, blind adaptive, zero PS_ROOT)
+NC2000_LOG_SALT="<fixed-local-salt>" \
+/home/hm/nc2000-ops/bin/nc2000-bot ps \
+  --server ws://127.0.0.1:8000/showdown/websocket \
+  --name puniu3gati \
+  --team pool:random \
+  --accept any \
+  --games 0 \
+  --lobby lobby \
+  --log-dir /home/hm/nc2000-ops/logs
+
+# PS bot 2: puniu3mazi (teams-nc2000 .txt pool, blind adaptive, zero PS_ROOT)
+NC2000_LOG_SALT="<fixed-local-salt>" \
+/home/hm/nc2000-ops/bin/nc2000-bot ps \
+  --server ws://127.0.0.1:8000/showdown/websocket \
+  --name puniu3mazi \
+  --team pool:random \
+  --team-dir /home/hm/nc2000-ops/teams-nc2000 \
+  --no-validate-pool \
+  --accept any \
+  --games 0 \
+  --lobby lobby \
+  --log-dir /home/hm/nc2000-ops/logs
+
+# Castle Discord bot (thin adapter -> spawns nc2000-bot castle --events-stdout)
+NC2000_LOG_SALT="<fixed-local-salt>" \
+node /home/hm/nc2000-ops/discord/pbs-discord-bot.js \
+  --config /home/hm/nc2000-ops/private/pbs-bot.config.json \
+  --bot-bin /home/hm/nc2000-ops/bin/nc2000-bot \
+  --log-dir /home/hm/nc2000-ops/logs
+```
+
+*(Optional dynamic-open PS bot: add `--mode open` and export `NC2000_DYNAMIC_OPEN_TOKEN`.)*
+
+### 3) Periodic pseudonymized log collection & push
+```bash
+cd /home/hm/nc2000-ops/logs && git add -A && git diff --cached --quiet || (git commit -m "logs: $(date -u +%Y-%m-%dT%H:%M:%SZ)" && git push)
+```
+

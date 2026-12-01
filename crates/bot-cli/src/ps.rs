@@ -25,7 +25,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message, WebSocket};
 
 use crate::assets::{
-    live_search, load_dex, load_learnsets, provenance, search_profiles, unix_now_ms,
+    live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso, EMBEDDED_BELIEF_POOL_V3_JSON,
 };
 use crate::logger::{
@@ -576,6 +576,7 @@ struct RuntimeCtx {
     battle_iters: u32,
     preview_iters: u32,
     search_c: f64,
+    seed_pinned: bool,
     base_seed: u64,
     games_done: u64,
     wins: u64,
@@ -739,7 +740,8 @@ pub fn run(args: PsArgs) -> Result<(), String> {
         None
     };
 
-    let base_seed = args.seed.unwrap_or_else(unix_now_ms);
+    let seed_pinned = args.seed.is_some();
+    let base_seed = args.seed.unwrap_or_else(os_entropy_u64);
     let pseudo = Pseudonymizer::new(args.name_salt.clone());
     let mut ctx = RuntimeCtx {
         args,
@@ -756,6 +758,7 @@ pub fn run(args: PsArgs) -> Result<(), String> {
         battle_iters,
         preview_iters,
         search_c,
+        seed_pinned,
         base_seed,
         games_done: 0,
         wins: 0,
@@ -1473,10 +1476,16 @@ fn act_battle(
             c: ctx.search_c,
             ..RmConfig::default()
         };
-        let seed = ctx
-            .base_seed
-            .wrapping_mul(1000)
-            .wrapping_add(driver.battle_idx);
+        let seed = if ctx.seed_pinned {
+            let mut z = ctx
+                .base_seed
+                .wrapping_add(driver.battle_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        } else {
+            os_entropy_u64()
+        };
         let mut agent = ProtocolAgent::new(&ctx.dex, side, ctx.meta_pool.clone(), cfg, seed);
         agent.set_own_team(driver.own_team.sets.clone());
         if let Some(opp) = driver

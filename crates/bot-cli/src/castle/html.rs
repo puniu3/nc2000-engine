@@ -458,6 +458,7 @@ pub fn parse_status_text(raw: &str) -> String {
 pub enum OptionKind {
     Move,
     Switch,
+    Auto,
     Other,
 }
 
@@ -576,6 +577,20 @@ pub fn parse_battle_turn_html(html: &str) -> ParsedBattleTurn {
                     });
                     continue;
                 }
+            }
+            if val == "A" {
+                options.push(PbsOption {
+                    value: val,
+                    label,
+                    kind: OptionKind::Auto,
+                    slot_index: 0,
+                    move_id: None,
+                    pp: None,
+                    species_id: None,
+                    hp: None,
+                    max_hp: None,
+                });
+                continue;
             }
             options.push(PbsOption {
                 value: val,
@@ -743,6 +758,26 @@ fn normalize_ascii_fullwidth(s: &str) -> String {
             _ => c,
         })
         .collect()
+}
+
+/// Detect an explicit room turn limit (`L_TURN`) advertised in `PS.cgi` HTML when joining as P2.
+pub fn parse_room_turn_limit(html: &str) -> Option<u16> {
+    static RE_JP: OnceLock<Regex> = OnceLock::new();
+    static RE_INPUT: OnceLock<Regex> = OnceLock::new();
+    let re_jp = RE_JP.get_or_init(|| {
+        Regex::new(r"(?:ターン制限|最大ターン)[：:\s]*(\d+)|(\d+)\s*ターン制限").unwrap()
+    });
+    let re_input = RE_INPUT.get_or_init(|| {
+        Regex::new(r#"(?i)name\s*=\s*"?L_TURN"?[^>]*value\s*=\s*"?(\d+)"?"#).unwrap()
+    });
+    if let Some(c) = re_jp.captures(html) {
+        let s = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str())?;
+        return s.parse::<u16>().ok();
+    }
+    if let Some(c) = re_input.captures(html) {
+        return c[1].parse::<u16>().ok();
+    }
+    None
 }
 
 pub fn resolve_bot_outcome(html: &str, bot_name: &str, foe_name: Option<&str>) -> String {
