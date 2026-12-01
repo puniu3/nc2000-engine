@@ -29,6 +29,7 @@ use nc2000_bot::nash_oracle::{NashOracle, NashOracleConfig, NashTree, NashTreeCo
 use nc2000_bot::observe::Observer;
 use nc2000_bot::player_state::LocalPlayer;
 use nc2000_bot::preview::{action_index, load_meta_pool, preview_actions, MetaPool};
+use nc2000_bot::preview_search::{SteppedCfPreview, TrajCalibConfig};
 use nc2000_bot::smmcts::{dominated_actions, RmConfig, SelRule};
 use nc2000_bot::SplitMix64;
 use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
@@ -55,7 +56,11 @@ struct WeightedTeam {
 enum ArmSpec {
     Oracle(NashOracleConfig),
     Tree(NashTreeConfig),
-    RootDo { cap: u32, blind: bool },
+    RootDo {
+        cap: u32,
+        blind: bool,
+        opp_pick_smoothing: Option<f64>,
+    },
 }
 
 fn parse_arm(spec: &str) -> ArmSpec {
@@ -124,14 +129,36 @@ fn parse_arm(spec: &str) -> ArmSpec {
         ArmSpec::RootDo {
             cap: rest.parse().expect("bad root-do cap"),
             blind: false,
+            opp_pick_smoothing: None,
         }
     } else if let Some(rest) = spec.strip_prefix("root-do-blind:") {
         ArmSpec::RootDo {
             cap: rest.parse().expect("bad root-do-blind cap"),
             blind: true,
+            opp_pick_smoothing: None,
+        }
+    } else if let Some(rest) = spec.strip_prefix("root-do-opp:") {
+        let mut parts = rest.split(',');
+        let cap: u32 = parts
+            .next()
+            .expect("root-do-opp:CAP")
+            .parse()
+            .expect("bad root-do-opp cap");
+        let mut smoothing = 0.15f64;
+        for kv in parts {
+            if let Some(v) = kv.strip_prefix("s=") {
+                smoothing = v.parse().expect("bad s");
+            } else if !kv.is_empty() {
+                panic!("unknown root-do-opp option: {kv}");
+            }
+        }
+        ArmSpec::RootDo {
+            cap,
+            blind: true,
+            opp_pick_smoothing: Some(smoothing),
         }
     } else {
-        panic!("unknown arm spec {spec:?} (expected oracle:D[,opts] | tree:ITERS[,opts] | root-do:CAP | root-do-blind:CAP)");
+        panic!("unknown arm spec {spec:?} (expected oracle:D[,opts] | tree:ITERS[,opts] | root-do:CAP | root-do-blind:CAP | root-do-opp:CAP[,s=0.15])");
     }
 }
 
@@ -206,21 +233,51 @@ fn load_catalog_and_schedule(
     (catalog, sched)
 }
 
-fn compute_shared_preview_triple(
+fn compute_shared_preview_triple_and_opp_pol(
     dex: &Dex,
     b: &Battle,
     side: usize,
     own_sets: &[PokemonSet],
     pool: &Arc<MetaPool>,
     iters: u32,
+    use_live_cf: bool,
     seed: u64,
-) -> [u8; 3] {
+) -> ([u8; 3], Option<Vec<f64>>) {
     let mut rng = SplitMix64::new(seed);
     let (mut lp, mut obs) = LocalPlayer::new_with_own_sets(b, dex, side, own_sets.to_vec()).unwrap();
     lp.observe(b, dex, &mut obs).unwrap();
     let mut bel = Belief::new(dex, pool, &obs);
     bel.sync(dex, &obs);
     let pos = lp.position(dex, &mut bel, &obs, &mut rng).unwrap();
+    if use_live_cf {
+        let mut probe = b.clone();
+        let choices = probe.legal_choices(dex, side);
+        let decision_seed = rng.next();
+        if let Some(mut cfp) = SteppedCfPreview::try_new_with_budget_and_calib(
+            pos.model(),
+            dex,
+            &bel,
+            &obs,
+            side,
+            &choices,
+            None,
+            0.4,
+            iters,
+            Some(TrajCalibConfig::default()),
+            &mut rng,
+        ) {
+            for _ in 0..iters {
+                cfp.step_one(&mut rng);
+            }
+            let ch = cfp.best_choice(decision_seed, iters);
+            let opp_pol60 = cfp.opp_canonical_policy60(iters);
+            let triple = match ch {
+                SearchChoice::Team(t) => t,
+                _ => [1, 2, 3],
+            };
+            return (triple, Some(opp_pol60));
+        }
+    }
     let cfg = RmConfig {
         iterations: iters,
         rule: SelRule::Ucb,
@@ -230,9 +287,47 @@ fn compute_shared_preview_triple(
     };
     let mut bs = BlindSearch::from_observation(&pos, dex, cfg, side, rng.next());
     bs.step(dex, &bel, &obs, iters);
-    match bs.best() {
+    let triple = match bs.best() {
         Some(SearchChoice::Team(t)) => t,
         _ => [1, 2, 3],
+    };
+    (triple, None)
+}
+
+fn compute_shared_preview_triple(
+    dex: &Dex,
+    b: &Battle,
+    side: usize,
+    own_sets: &[PokemonSet],
+    pool: &Arc<MetaPool>,
+    iters: u32,
+    seed: u64,
+) -> [u8; 3] {
+    compute_shared_preview_triple_and_opp_pol(dex, b, side, own_sets, pool, iters, false, seed).0
+}
+
+fn eval_opp_pick_prob_given_lead(opp_pol60: &[f64], actual_pick: [u8; 3]) -> f64 {
+    let acts = preview_actions();
+    let canon = if actual_pick[1] > actual_pick[2] {
+        [actual_pick[0], actual_pick[2], actual_pick[1]]
+    } else {
+        actual_pick
+    };
+    let mut lead_mass = 0.0;
+    let mut true_mass = 0.0;
+    for (idx, &t) in acts.iter().enumerate() {
+        let p = opp_pol60.get(idx).copied().unwrap_or(0.0);
+        if t[0] == canon[0] {
+            lead_mass += p;
+            if t == canon {
+                true_mass += p;
+            }
+        }
+    }
+    if lead_mass > 1e-12 {
+        true_mass / lead_mass
+    } else {
+        0.1
     }
 }
 
@@ -291,6 +386,7 @@ struct PlayerRuntime {
     oracle: Option<NashOracle>,
     tree: Option<NashTree>,
     bel: Belief,
+    opp_pol60: Option<Vec<f64>>,
     rng: SplitMix64,
     total_ms: f64,
     decisions: u32,
@@ -308,13 +404,21 @@ impl PlayerRuntime {
         pool: &Arc<MetaPool>,
         opp_sets: &[PokemonSet],
         opp_pick: [u8; 3],
+        opp_pol60: Option<Vec<f64>>,
         obs: &Observer,
         seed: u64,
     ) -> Self {
         let is_blind = matches!(spec, ArmSpec::RootDo { blind: true, .. });
+        let opp_smoothing = match spec {
+            ArmSpec::RootDo { opp_pick_smoothing, .. } => opp_pick_smoothing,
+            _ => None,
+        };
         let bel = if is_blind {
             let mut bb = Belief::new(dex, pool, obs);
             bb.sync(dex, obs);
+            if let (Some(sm), Some(ref pol)) = (opp_smoothing, &opp_pol60) {
+                bb.condition_canonical_pick_policy(pol, sm, obs);
+            }
             bb
         } else {
             let mut ob = Belief::pinned_from_sets(dex, "open", opp_sets, obs).unwrap();
@@ -345,6 +449,7 @@ impl PlayerRuntime {
             oracle,
             tree,
             bel,
+            opp_pol60,
             rng: SplitMix64::new(seed),
             total_ms: 0.0,
             decisions: 0,
@@ -370,11 +475,17 @@ impl PlayerRuntime {
             return (legal[0], vec![(legal[0], 1.0)]);
         }
         let is_blind = matches!(self.spec, ArmSpec::RootDo { blind: true, .. });
+        let opp_smoothing = match self.spec {
+            ArmSpec::RootDo { opp_pick_smoothing, .. } => opp_pick_smoothing,
+            _ => None,
+        };
         self.bel.sync(dex, obs);
-        if !is_blind {
-            if let Some(op) = one_hot_preview_policy(opp_pick) {
-                self.bel.condition_canonical_pick_policy(&op, 0.0, obs);
+        if is_blind {
+            if let (Some(sm), Some(ref pol)) = (opp_smoothing, &self.opp_pol60) {
+                self.bel.condition_canonical_pick_policy(pol, sm, obs);
             }
+        } else if let Some(op) = one_hot_preview_policy(opp_pick) {
+            self.bel.condition_canonical_pick_policy(&op, 0.0, obs);
         }
         let t0 = Instant::now();
         let (choice, dist, width, nodes) = match &self.spec {
@@ -455,6 +566,7 @@ fn run_duel(dex: &Dex, args: &[String]) {
     let pair_start: usize = flag_val(args, "--pair-start").map_or(0, |v| v.parse().unwrap());
     let pairs: usize = flag_val(args, "--pairs").map_or(16, |v| v.parse().unwrap());
     let preview_iters: u32 = flag_val(args, "--preview-iters").map_or(27_000, |v| v.parse().unwrap());
+    let live_preview = args.iter().any(|a| a == "--live-preview");
     let seed: u64 = flag_val(args, "--seed").map_or(2026120201, |v| v.parse().unwrap());
     let threads: usize = flag_val(args, "--threads").map_or(8, |v| v.parse().unwrap()).max(1);
     let max_turns: u16 = flag_val(args, "--max-turns").map_or(250, |v| v.parse().unwrap());
@@ -466,9 +578,9 @@ fn run_duel(dex: &Dex, args: &[String]) {
     let (catalog, scheds) = load_catalog_and_schedule(&catalog_path, total_pairs, seed);
     let t0 = Instant::now();
 
-    // Precompute shared previews once per pair.
+    // Precompute shared previews once per pair (including each side's own blind `opp_pol60`).
     let prev_cursor = AtomicUsize::new(0);
-    let previews: Vec<([u8; 3], [u8; 3])> = std::thread::scope(|s| {
+    let previews: Vec<([u8; 3], [u8; 3], Option<Vec<f64>>, Option<Vec<f64>>)> = std::thread::scope(|s| {
         let mut hs = Vec::new();
         for _ in 0..threads.min(pairs).max(1) {
             let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &prev_cursor);
@@ -489,30 +601,32 @@ fn run_duel(dex: &Dex, args: &[String]) {
                     )
                     .unwrap();
                     b.set_log_enabled(true);
-                    let pa = compute_shared_preview_triple(
+                    let (pa, op_a) = compute_shared_preview_triple_and_opp_pol(
                         dex,
                         &b,
                         0,
                         &cat_r.teams[ta].sets,
                         pool_r,
                         preview_iters,
+                        live_preview,
                         psa,
                     );
-                    let pb = compute_shared_preview_triple(
+                    let (pb, op_b) = compute_shared_preview_triple_and_opp_pol(
                         dex,
                         &b,
                         1,
                         &cat_r.teams[tb].sets,
                         pool_r,
                         preview_iters,
+                        live_preview,
                         psb,
                     );
-                    loc.push((k, (pa, pb)));
+                    loc.push((k, (pa, pb, op_a, op_b)));
                 }
                 loc
             }));
         }
-        let mut out = vec![([1, 2, 3], [1, 2, 3]); pairs];
+        let mut out = vec![([1, 2, 3], [1, 2, 3], None, None); pairs];
         for h in hs {
             for (k, v) in h.join().unwrap() {
                 out[k] = v;
@@ -520,6 +634,21 @@ fn run_duel(dex: &Dex, args: &[String]) {
         }
         out
     });
+    let opp_prob_given_lead_avg = {
+        let mut s = 0.0;
+        let mut c = 0usize;
+        for (pa, pb, op_a, op_b) in &previews {
+            if let Some(p) = op_a {
+                s += eval_opp_pick_prob_given_lead(p, *pb);
+                c += 1;
+            }
+            if let Some(p) = op_b {
+                s += eval_opp_pick_prob_given_lead(p, *pa);
+                c += 1;
+            }
+        }
+        if c > 0 { s / (c as f64) } else { 0.0 }
+    };
 
     struct GameOut {
         pair_idx: usize,
@@ -558,8 +687,9 @@ fn run_duel(dex: &Dex, args: &[String]) {
                     let a_side = if a_is_p1 { 0 } else { 1 };
                     let b_side = 1 - a_side;
                     let (ta, tb, ref bseed, _, _, sp1, sp2) = sch_r[pi];
-                    let (pa, pb) = prev_r[k];
+                    let (pa, pb, ref op_a, ref op_b) = prev_r[k];
                     let picks = [pa, pb];
+                    let opp_pols = [op_a.clone(), op_b.clone()];
                     let sets = [&cat_r.teams[ta].sets, &cat_r.teams[tb].sets];
 
                     let mut b = Battle::from_fixture(dex, bseed, sets[0], sets[1]).unwrap();
@@ -577,6 +707,7 @@ fn run_duel(dex: &Dex, args: &[String]) {
                         pool_r,
                         sets[b_side],
                         picks[b_side],
+                        opp_pols[a_side].clone(),
                         if a_side == 0 { &obs0 } else { &obs1 },
                         if a_side == 0 { sp1 } else { sp2 },
                     );
@@ -586,6 +717,7 @@ fn run_duel(dex: &Dex, args: &[String]) {
                         pool_r,
                         sets[a_side],
                         picks[a_side],
+                        opp_pols[b_side].clone(),
                         if b_side == 0 { &obs0 } else { &obs1 },
                         if b_side == 0 { sp1 } else { sp2 },
                     );
@@ -761,6 +893,7 @@ fn run_duel(dex: &Dex, args: &[String]) {
             "avg_width_a": r4(w_a_tot / f64::from(cont_a_tot.max(1))),
             "avg_nodes_a": r4(n_a_tot as f64 / f64::from(cont_a_tot.max(1))),
             "avg_turns": r4(avg_turns),
+            "opp_bench_prob_given_lead": r4(opp_prob_given_lead_avg),
             "wall_s": r4(t0.elapsed().as_secs_f64()),
         })
     );
@@ -775,6 +908,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
     let pairs: usize = flag_val(args, "--pairs").map_or(16, |v| v.parse().unwrap());
     let br_iters: u32 = flag_val(args, "--br-iters").map_or(BATTLE_CAP, |v| v.parse().unwrap());
     let preview_iters: u32 = flag_val(args, "--preview-iters").map_or(27_000, |v| v.parse().unwrap());
+    let live_preview = args.iter().any(|a| a == "--live-preview");
     let seed: u64 = flag_val(args, "--seed").map_or(2026120209, |v| v.parse().unwrap());
     let threads: usize = flag_val(args, "--threads").map_or(8, |v| v.parse().unwrap()).max(1);
     let max_turns: u16 = flag_val(args, "--max-turns").map_or(250, |v| v.parse().unwrap());
@@ -787,7 +921,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
     let t0 = Instant::now();
 
     let prev_cursor = AtomicUsize::new(0);
-    let previews: Vec<([u8; 3], [u8; 3])> = std::thread::scope(|s| {
+    let previews: Vec<([u8; 3], [u8; 3], Option<Vec<f64>>, Option<Vec<f64>>)> = std::thread::scope(|s| {
         let mut hs = Vec::new();
         for _ in 0..threads.min(pairs).max(1) {
             let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &prev_cursor);
@@ -808,30 +942,32 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                     )
                     .unwrap();
                     b.set_log_enabled(true);
-                    let pa = compute_shared_preview_triple(
+                    let (pa, op_a) = compute_shared_preview_triple_and_opp_pol(
                         dex,
                         &b,
                         0,
                         &cat_r.teams[ta].sets,
                         pool_r,
                         preview_iters,
+                        live_preview,
                         psa,
                     );
-                    let pb = compute_shared_preview_triple(
+                    let (pb, op_b) = compute_shared_preview_triple_and_opp_pol(
                         dex,
                         &b,
                         1,
                         &cat_r.teams[tb].sets,
                         pool_r,
                         preview_iters,
+                        live_preview,
                         psb,
                     );
-                    loc.push((k, (pa, pb)));
+                    loc.push((k, (pa, pb, op_a, op_b)));
                 }
                 loc
             }));
         }
-        let mut out = vec![([1, 2, 3], [1, 2, 3]); pairs];
+        let mut out = vec![([1, 2, 3], [1, 2, 3], None, None); pairs];
         for h in hs {
             for (k, v) in h.join().unwrap() {
                 out[k] = v;
@@ -839,6 +975,21 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
         }
         out
     });
+    let opp_prob_given_lead_avg = {
+        let mut s = 0.0;
+        let mut c = 0usize;
+        for (pa, pb, op_a, op_b) in &previews {
+            if let Some(p) = op_a {
+                s += eval_opp_pick_prob_given_lead(p, *pb);
+                c += 1;
+            }
+            if let Some(p) = op_b {
+                s += eval_opp_pick_prob_given_lead(p, *pa);
+                c += 1;
+            }
+        }
+        if c > 0 { s / (c as f64) } else { 0.0 }
+    };
 
     struct BrOut {
         pair_idx: usize,
@@ -872,8 +1023,9 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                     let att_side = if att_is_p1 { 0 } else { 1 };
                     let def_side = 1 - att_side;
                     let (ta, tb, ref bseed, _, _, sp1, sp2) = sch_r[pi];
-                    let (pa, pb) = prev_r[k];
+                    let (pa, pb, ref op_a, ref op_b) = prev_r[k];
                     let picks = [pa, pb];
+                    let opp_pols = [op_a.clone(), op_b.clone()];
                     let sets = [&cat_r.teams[ta].sets, &cat_r.teams[tb].sets];
 
                     let mut b = Battle::from_fixture(dex, bseed, sets[0], sets[1]).unwrap();
@@ -891,6 +1043,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                         pool_r,
                         sets[att_side],
                         picks[att_side],
+                        opp_pols[def_side].clone(),
                         if def_side == 0 { &obs0 } else { &obs1 },
                         if def_side == 0 { sp1 } else { sp2 },
                     );
@@ -1184,6 +1337,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
             "def_mix_rate": r4(f64::from(mix_tot) / f64::from(cont_tot.max(1))),
             "def_avg_ms": r4(ms_tot / f64::from(dec_tot.max(1))),
             "def_avg_width": r4(w_tot / f64::from(cont_tot.max(1))),
+            "opp_bench_prob_given_lead": r4(opp_prob_given_lead_avg),
             "wall_s": r4(t0.elapsed().as_secs_f64()),
         })
     );

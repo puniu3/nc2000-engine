@@ -5315,6 +5315,66 @@ impl SteppedCfPreview {
         }
     }
 
+    /// Read-only posterior-weighted 60-action canonical opponent equilibrium pick policy
+    /// aligned with `crate::preview::preview_actions()`. Purely blind (computed strictly
+    /// from `self`'s own Turn-0 belief worlds).
+    pub fn opp_canonical_policy60(&self, done: u32) -> Vec<f64> {
+        let acts60 = crate::preview::preview_actions();
+        let mut out = vec![0.0f64; acts60.len()];
+        let sweeps = if done >= 4096 {
+            self.cfg.rm_sweeps_final
+        } else {
+            self.cfg.rm_sweeps_stage1
+        };
+        let (_, final_sol) = self.solve_subgame_full_opp(sweeps);
+        let n_w2 = self.s2_world_ids.len();
+        for (wi, &w_id) in self.s2_world_ids.iter().enumerate() {
+            let wt = self.s2_post_weights[wi];
+            if wt <= 0.0 {
+                continue;
+            }
+            if let Some(pol) = final_sol.opp_policies.get(wi) {
+                let wd = &self.worlds[w_id];
+                for (j, &p) in pol.iter().enumerate() {
+                    if p > 0.0 {
+                        if let Some(&(_, t)) = wd.opp_canon.get(j) {
+                            let canon = if t[1] > t[2] { [t[0], t[2], t[1]] } else { t };
+                            if let Some(idx60) = crate::preview::action_index(&acts60, canon) {
+                                out[idx60] += wt * p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (ti, &w_id) in self.tail_world_ids.iter().enumerate() {
+            let wt = self.tail_post_weights[ti];
+            if wt <= 0.0 {
+                continue;
+            }
+            if let Some(pol) = final_sol.opp_policies.get(n_w2 + ti) {
+                let wd = &self.worlds[w_id];
+                for (j, &p) in pol.iter().enumerate() {
+                    if p > 0.0 {
+                        if let Some(&(_, t)) = wd.opp_canon.get(j) {
+                            let canon = if t[1] > t[2] { [t[0], t[2], t[1]] } else { t };
+                            if let Some(idx60) = crate::preview::action_index(&acts60, canon) {
+                                out[idx60] += wt * p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let s: f64 = out.iter().sum();
+        if s > 1e-12 {
+            for v in &mut out {
+                *v /= s;
+            }
+        }
+        out
+    }
+
     /// Deterministic `LcbGatedMixed` Bayesian RM+ choice readout over the full 100% posterior.
     pub fn best_choice(&self, decision_seed: u64, done: u32) -> SearchChoice {
         let (use_mix, best_pure_r, p_mix) = self.solve_execution_mix(done);
