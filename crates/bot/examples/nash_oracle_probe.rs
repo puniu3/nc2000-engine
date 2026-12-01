@@ -23,15 +23,19 @@ use nc2000_bot::accounting::LeafSettlementMode;
 use nc2000_bot::adaptive_budget::BATTLE_CAP;
 use nc2000_bot::belief::Belief;
 use nc2000_bot::blind::{BlindSearch, RootDoConfig};
+use nc2000_bot::eval::turn_limit_outcome_value;
+use nc2000_bot::exact::{solve_matrix, solve_matrix_full};
 use nc2000_bot::nash_oracle::{NashOracle, NashOracleConfig, NashTree, NashTreeConfig};
 use nc2000_bot::observe::Observer;
 use nc2000_bot::player_state::LocalPlayer;
 use nc2000_bot::preview::{action_index, load_meta_pool, preview_actions, MetaPool};
-use nc2000_bot::smmcts::{RmConfig, SelRule};
+use nc2000_bot::smmcts::{dominated_actions, RmConfig, SelRule};
 use nc2000_bot::SplitMix64;
 use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
+use nc2000_engine::compact::CompactBattle;
 use nc2000_engine::dex::Dex;
-use nc2000_engine::state::Battle;
+use nc2000_engine::fxhash::FxHashMap;
+use nc2000_engine::state::{Battle, RequestState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -1392,6 +1396,801 @@ fn run_audit(dex: &Dex, args: &[String]) {
     );
 }
 
+fn format_choice_short(b: &Battle, dex: &Dex, side: usize, ch: SearchChoice) -> String {
+    match ch {
+        SearchChoice::Move(id) => dex.moves.key(id).to_string(),
+        SearchChoice::Switch(pos) => {
+            let idx = (pos as usize).saturating_sub(1);
+            if let Some(&slot) = b.sides[side].party.get(idx) {
+                format!("sw:{}", dex.species.key(b.sides[side].roster[slot as usize].species))
+            } else {
+                format!("sw:{pos}")
+            }
+        }
+        SearchChoice::Pass => "pass".to_string(),
+        SearchChoice::Team(t) => format!("team:{}{}{}", t[0], t[1], t[2]),
+    }
+}
+
+fn eligible_choices(b: &Battle, dex: &Dex, side: usize) -> Vec<SearchChoice> {
+    let mut probe = b.clone();
+    let all = probe.legal_choices(dex, side);
+    if all.len() <= 1 {
+        return all;
+    }
+    let dom = dominated_actions(b, dex, side);
+    let elig: Vec<SearchChoice> = all
+        .iter()
+        .copied()
+        .filter(|c| !dom.iter().any(|&(dc, _)| dc == *c))
+        .collect();
+    if elig.is_empty() { all } else { elig }
+}
+
+fn top1_choice(dist: &[(SearchChoice, f64)]) -> Option<SearchChoice> {
+    dist.iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|x| x.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_open_root_do_on_battle(
+    b: &Battle,
+    dex: &Dex,
+    side: usize,
+    opp_sets: &[PokemonSet],
+    opp_pick: [u8; 3],
+    obs_base: &Observer,
+    cap: u32,
+    seed: u64,
+) -> (Vec<(SearchChoice, f64)>, f64, bool, u32) {
+    let mut obs = obs_base.clone();
+    obs.observe(b, dex);
+    let mut bel = Belief::pinned_from_sets(dex, "open", opp_sets, &obs).unwrap();
+    bel.sync(dex, &obs);
+    if let Some(op) = one_hot_preview_policy(opp_pick) {
+        bel.condition_canonical_pick_policy(&op, 0.0, &obs);
+    }
+    let cfg = RmConfig {
+        iterations: cap,
+        rule: SelRule::Ucb,
+        c: 0.4,
+        settlement: LeafSettlementMode::CfValuePuct,
+        ..Default::default()
+    };
+    let mut bs = BlindSearch::new(b, dex, cfg, side, seed);
+    let res = bs.run_root_double_oracle(dex, &bel, &obs, RootDoConfig::for_budget(cap));
+    (res.policy, res.eq_val, res.is_mix, res.total_iters)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_nested_child_side0(
+    child_b: &Battle,
+    dex: &Dex,
+    sets: &[Vec<PokemonSet>; 2],
+    picks: [[u8; 3]; 2],
+    obs_bases: &[Observer; 2],
+    child_cap: u32,
+    seed: u64,
+    switch_depth: u8,
+    cache: &mut FxHashMap<u64, f64>,
+) -> f64 {
+    if let Some(out) = child_b.outcome() {
+        return outcome_score_for_side(Some(out), 0);
+    }
+    if let Some(v) = turn_limit_outcome_value(child_b) {
+        return v;
+    }
+    let (tbl, cb) = CompactBattle::from_battle(child_b, dex);
+    let skey = cb.search_key(&tbl, 16, !cb.quick_claw_observable(&tbl));
+    if let Some(&v) = cache.get(&skey) {
+        return v;
+    }
+
+    let needs = child_b.needs_choice();
+    let is_switch = child_b.request_state == RequestState::Switch;
+    let val = if is_switch && switch_depth < 2 {
+        let mut probe = child_b.clone();
+        let l0 = if needs[0] { probe.legal_choices(dex, 0) } else { Vec::new() };
+        let l1 = if needs[1] { probe.legal_choices(dex, 1) } else { Vec::new() };
+        if needs[0] && !needs[1] && !l0.is_empty() {
+            let mut best = f64::NEG_INFINITY;
+            for (idx, &c0) in l0.iter().enumerate() {
+                let mut nb = child_b.clone();
+                nb.reseed(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                nb.apply_choices(dex, [Some(c0), None]).unwrap();
+                let v = eval_nested_child_side0(
+                    &nb,
+                    dex,
+                    sets,
+                    picks,
+                    obs_bases,
+                    child_cap,
+                    seed.wrapping_add(17 + idx as u64),
+                    switch_depth + 1,
+                    cache,
+                );
+                if v > best {
+                    best = v;
+                }
+            }
+            best
+        } else if !needs[0] && needs[1] && !l1.is_empty() {
+            let mut best = f64::INFINITY;
+            for (idx, &c1) in l1.iter().enumerate() {
+                let mut nb = child_b.clone();
+                nb.reseed(seed ^ (idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+                nb.apply_choices(dex, [None, Some(c1)]).unwrap();
+                let v = eval_nested_child_side0(
+                    &nb,
+                    dex,
+                    sets,
+                    picks,
+                    obs_bases,
+                    child_cap,
+                    seed.wrapping_add(31 + idx as u64),
+                    switch_depth + 1,
+                    cache,
+                );
+                if v < best {
+                    best = v;
+                }
+            }
+            best
+        } else if needs[0] && needs[1] && !l0.is_empty() && !l1.is_empty() {
+            let (nr, nc) = (l0.len(), l1.len());
+            let mut mat = vec![0.5; nr * nc];
+            for (i, &c0) in l0.iter().enumerate() {
+                for (j, &c1) in l1.iter().enumerate() {
+                    let mut nb = child_b.clone();
+                    nb.reseed(seed ^ ((i * 8 + j) as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                    nb.apply_choices(dex, [Some(c0), Some(c1)]).unwrap();
+                    mat[i * nc + j] = eval_nested_child_side0(
+                        &nb,
+                        dex,
+                        sets,
+                        picks,
+                        obs_bases,
+                        child_cap,
+                        seed.wrapping_add(53 + (i * 8 + j) as u64),
+                        switch_depth + 1,
+                        cache,
+                    );
+                }
+            }
+            if nr == 1 && nc == 1 {
+                mat[0]
+            } else if nr == 1 {
+                mat.iter().copied().fold(f64::INFINITY, f64::min)
+            } else if nc == 1 {
+                mat.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                solve_matrix(&mat, nr, nc).0
+            }
+        } else {
+            0.5
+        }
+    } else {
+        let e0 = eligible_choices(child_b, dex, 0).len();
+        let e1 = eligible_choices(child_b, dex, 1).len();
+        if e0 >= 2 {
+            let (_, v, _, _) = run_open_root_do_on_battle(
+                child_b,
+                dex,
+                0,
+                &sets[1],
+                picks[1],
+                &obs_bases[0],
+                child_cap,
+                seed,
+            );
+            v
+        } else if e1 >= 2 {
+            let (_, v1, _, _) = run_open_root_do_on_battle(
+                child_b,
+                dex,
+                1,
+                &sets[0],
+                picks[0],
+                &obs_bases[1],
+                child_cap,
+                seed,
+            );
+            1.0 - v1
+        } else {
+            let mut obs = obs_bases[0].clone();
+            obs.observe(child_b, dex);
+            let mut bel = Belief::pinned_from_sets(dex, "open", &sets[1], &obs).unwrap();
+            bel.sync(dex, &obs);
+            if let Some(op) = one_hot_preview_policy(picks[1]) {
+                bel.condition_canonical_pick_policy(&op, 0.0, &obs);
+            }
+            let cfg = RmConfig {
+                iterations: 4_096,
+                rule: SelRule::Ucb,
+                c: 0.4,
+                settlement: LeafSettlementMode::CfValuePuct,
+                ..Default::default()
+            };
+            let mut bs = BlindSearch::new(child_b, dex, cfg, 0, seed);
+            bs.step(dex, &bel, &obs, 4_096);
+            bs.means().first().copied().unwrap_or(0.5)
+        }
+    };
+
+    let val = val.clamp(0.0, 1.0);
+    cache.insert(skey, val);
+    val
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_crn_continuation_game(
+    base_b: &Battle,
+    dex: &Dex,
+    sets: &[Vec<PokemonSet>; 2],
+    picks: [[u8; 3]; 2],
+    obs_bases: &[Observer; 2],
+    c0: SearchChoice,
+    c1: SearchChoice,
+    cont_cap: u32,
+    seed: u64,
+) -> f64 {
+    let mut b = base_b.clone();
+    b.reseed(seed);
+    b.apply_choices(dex, [Some(c0), Some(c1)]).unwrap();
+    let mut rng = SplitMix64::new(seed ^ 0xCAFE_BABE_1234_5678);
+    let mut obss = [obs_bases[0].clone(), obs_bases[1].clone()];
+    let mut bels = [
+        Belief::pinned_from_sets(dex, "open", &sets[1], &obss[0]).unwrap(),
+        Belief::pinned_from_sets(dex, "open", &sets[0], &obss[1]).unwrap(),
+    ];
+    while b.outcome().is_none() && b.turn < 250 {
+        let needs = b.needs_choice();
+        if !needs[0] && !needs[1] {
+            break;
+        }
+        let mut chs = [None, None];
+        for side in 0..2 {
+            if !needs[side] {
+                continue;
+            }
+            let legal = b.legal_choices(dex, side);
+            if legal.len() <= 1 {
+                chs[side] = legal.first().copied();
+                continue;
+            }
+            obss[side].observe(&b, dex);
+            bels[side].sync(dex, &obss[side]);
+            if let Some(op) = one_hot_preview_policy(picks[1 - side]) {
+                bels[side].condition_canonical_pick_policy(&op, 0.0, &obss[side]);
+            }
+            let cfg = RmConfig {
+                iterations: cont_cap,
+                rule: SelRule::Ucb,
+                c: 0.4,
+                settlement: LeafSettlementMode::CfValuePuct,
+                ..Default::default()
+            };
+            let mut bs = BlindSearch::new(&b, dex, cfg, side, rng.next());
+            let res = bs.run_root_double_oracle(
+                dex,
+                &bels[side],
+                &obss[side],
+                RootDoConfig::for_budget(cont_cap),
+            );
+            chs[side] = Some(res.choice);
+        }
+        b.apply_choices(dex, chs).unwrap();
+    }
+    outcome_score_for_side(b.outcome(), 0)
+}
+
+fn run_nested_audit(dex: &Dex, args: &[String]) {
+    let catalog_path =
+        flag_val(args, "--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
+    let games: usize = flag_val(args, "--games").map_or(16, |v| v.parse().unwrap());
+    let pos_start: usize = flag_val(args, "--pos-start").map_or(0, |v| v.parse().unwrap());
+    let max_pos: usize = flag_val(args, "--max-pos").map_or(32, |v| v.parse().unwrap());
+    let stride: u16 = flag_val(args, "--stride").map_or(4, |v| v.parse().unwrap()).max(1);
+    let cur_cap: u32 = flag_val(args, "--cur-cap").map_or(BATTLE_CAP, |v| v.parse().unwrap());
+    let child_cap: u32 = flag_val(args, "--child-cap").map_or(81_000, |v| v.parse().unwrap());
+    let leaf_cap: usize = flag_val(args, "--leaf-cap").map_or(20, |v| v.parse().unwrap());
+    let mix_margin: f64 = flag_val(args, "--mix-margin").map_or(0.01, |v| v.parse().unwrap());
+    let cf_pairs: usize = flag_val(args, "--cf-pairs").map_or(16, |v| v.parse().unwrap());
+    let cont_cap: u32 = flag_val(args, "--cont-cap").map_or(27_000, |v| v.parse().unwrap());
+    let seed: u64 = flag_val(args, "--seed").map_or(2026120255, |v| v.parse().unwrap());
+    let threads: usize = flag_val(args, "--threads").map_or(8, |v| v.parse().unwrap()).max(1);
+    let out_path = flag_val(args, "--out").map(PathBuf::from);
+
+    let root = repo_root();
+    let pool = Arc::new(load_meta_pool(&root.join("data/belief-pool-v3/belief-pool.json")));
+    let (catalog, scheds) = load_catalog_and_schedule(&catalog_path, games, seed);
+    let t0 = Instant::now();
+
+    // Stage 1: Collect real contested midgame positions from `root-do:81k` open-picks play.
+    struct SampledPos {
+        game_idx: usize,
+        turn: u16,
+        n_alive: u32,
+        battle: Battle,
+        sets: [Vec<PokemonSet>; 2],
+        picks: [[u8; 3]; 2],
+        obs_bases: [Observer; 2],
+        seed: u64,
+    }
+
+    let gen_cursor = AtomicUsize::new(0);
+    let mut all_positions: Vec<SampledPos> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(games).max(1) {
+            let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &gen_cursor);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                loop {
+                    let gi = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if gi >= games {
+                        break;
+                    }
+                    let (ta, tb, ref bseed, psa, psb, sp1, sp2) = sch_r[gi];
+                    let sets0 = &cat_r.teams[ta].sets;
+                    let sets1 = &cat_r.teams[tb].sets;
+                    let mut b = Battle::from_fixture(dex, bseed, sets0, sets1).unwrap();
+                    b.set_log_enabled(true);
+                    let pa = compute_shared_preview_triple(dex, &b, 0, sets0, pool_r, 27_000, psa);
+                    let pb = compute_shared_preview_triple(dex, &b, 1, sets1, pool_r, 27_000, psb);
+                    let picks = [pa, pb];
+
+                    let mut obs0 = Observer::new(&b, 0);
+                    let mut obs1 = Observer::new(&b, 1);
+                    obs0.observe(&b, dex);
+                    obs1.observe(&b, dex);
+
+                    b.apply_choices(dex, [Some(SearchChoice::Team(pa)), Some(SearchChoice::Team(pb))])
+                        .unwrap();
+                    let mut obss = [obs0, obs1];
+                    let mut rng = SplitMix64::new(sp1 ^ sp2);
+
+                    while b.outcome().is_none() && b.turn <= 32 {
+                        let needs = b.needs_choice();
+                        if !needs[0] && !needs[1] {
+                            break;
+                        }
+                        for side in 0..2 {
+                            obss[side].observe(&b, dex);
+                        }
+                        let l0 = if needs[0] { b.legal_choices(dex, 0) } else { Vec::new() };
+                        let l1 = if needs[1] { b.legal_choices(dex, 1) } else { Vec::new() };
+                        let e0 = if needs[0] { eligible_choices(&b, dex, 0).len() } else { 0 };
+                        let e1 = if needs[1] { eligible_choices(&b, dex, 1).len() } else { 0 };
+                        let n_alive = (b.sides[0]
+                            .party
+                            .iter()
+                            .filter(|&&i| !b.sides[0].roster[i as usize].fainted)
+                            .count()
+                            + b.sides[1]
+                                .party
+                                .iter()
+                                .filter(|&&i| !b.sides[1].roster[i as usize].fainted)
+                                .count()) as u32;
+
+                        if needs[0]
+                            && needs[1]
+                            && b.request_state == RequestState::Move
+                            && e0 >= 2
+                            && e1 >= 2
+                            && n_alive >= 4
+                            && b.turn % stride == 1
+                        {
+                            loc.push(SampledPos {
+                                game_idx: gi,
+                                turn: b.turn,
+                                n_alive,
+                                battle: b.clone(),
+                                sets: [sets0.clone(), sets1.clone()],
+                                picks,
+                                obs_bases: [obss[0].clone(), obss[1].clone()],
+                                seed: rng.next(),
+                            });
+                        }
+
+                        let mut chs = [None, None];
+                        for side in 0..2 {
+                            if !needs[side] {
+                                continue;
+                            }
+                            let leg = if side == 0 { &l0 } else { &l1 };
+                            if leg.len() <= 1 {
+                                chs[side] = leg.first().copied();
+                                continue;
+                            }
+                            let opp_s = if side == 0 { sets1 } else { sets0 };
+                            let (pol, _, _, _) = run_open_root_do_on_battle(
+                                &b,
+                                dex,
+                                side,
+                                opp_s,
+                                picks[1 - side],
+                                &obss[side],
+                                81_000,
+                                rng.next(),
+                            );
+                            chs[side] = sample_dist(&pol, &mut rng).or_else(|| leg.first().copied());
+                        }
+                        b.apply_choices(dex, chs).unwrap();
+                    }
+                }
+                loc
+            }));
+        }
+        let mut out = Vec::new();
+        for h in hs {
+            out.extend(h.join().unwrap());
+        }
+        out.sort_by_key(|p| (p.game_idx, p.turn));
+        out
+    });
+
+    let end_idx = (pos_start + max_pos).min(all_positions.len());
+    let slice_positions: Vec<SampledPos> = if pos_start < end_idx {
+        all_positions.drain(pos_start..end_idx).collect()
+    } else {
+        Vec::new()
+    };
+
+    // Stage 2: On each position, run cur_A (seed A), cur_B (seed B), Nested 2-Turn Nash,
+    // and paired CRN continuations whenever TV(cur_A, nested_2t) >= 0.15!
+    struct PosEval {
+        pos_idx: usize,
+        game_idx: usize,
+        turn: u16,
+        n_alive: u32,
+        n0: usize,
+        n1: usize,
+        val_a: f64,
+        val_b: f64,
+        val_2t: f64,
+        tv_ab: f64,
+        tv_a_2t: f64,
+        tv_a_2t_raw: f64,
+        flip_ab: bool,
+        flip_a_2t: bool,
+        mix_a: bool,
+        mix_b: bool,
+        mix_2t: bool,
+        ms_cur: f64,
+        ms_2t: f64,
+        unique_children: usize,
+        avg_mass_cov: f64,
+        cf_delta: Option<f64>,
+        detail: Value,
+    }
+
+    let eval_cursor = AtomicUsize::new(0);
+    let evals: Vec<PosEval> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(slice_positions.len()).max(1) {
+            let (pos_r, cur_r) = (&slice_positions, &eval_cursor);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                loop {
+                    let idx = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if idx >= pos_r.len() {
+                        break;
+                    }
+                    let sp = &pos_r[idx];
+                    let b = &sp.battle;
+
+                    let t_a = Instant::now();
+                    let (pol_a, val_a, mix_a, _) = run_open_root_do_on_battle(
+                        b,
+                        dex,
+                        0,
+                        &sp.sets[1],
+                        sp.picks[1],
+                        &sp.obs_bases[0],
+                        cur_cap,
+                        sp.seed ^ 0x1111_2222_3333_4444,
+                    );
+                    let ms_cur = t_a.elapsed().as_secs_f64() * 1000.0;
+
+                    let (pol_b, val_b, mix_b, _) = run_open_root_do_on_battle(
+                        b,
+                        dex,
+                        0,
+                        &sp.sets[1],
+                        sp.picks[1],
+                        &sp.obs_bases[0],
+                        cur_cap,
+                        sp.seed ^ 0xAAAA_BBBB_CCCC_DDDD,
+                    );
+
+                    // Compute True Unstarved Nested 2-Turn Nash:
+                    let t_2t = Instant::now();
+                    let a0 = eligible_choices(b, dex, 0);
+                    let a1 = eligible_choices(b, dex, 1);
+                    let (n0, n1) = (a0.len(), a1.len());
+
+                    let mut child_cache: FxHashMap<u64, f64> = FxHashMap::default();
+                    let mut mat = vec![0.5f64; n0 * n1];
+                    let mass_sum = (n0 * n1) as f64;
+
+                    for (i, &c0) in a0.iter().enumerate() {
+                        for (j, &c1) in a1.iter().enumerate() {
+                            let mut cell_val = 0.0f64;
+                            for li in 0..leaf_cap {
+                                let mut cb_leaf = b.clone();
+                                let cseed = sp.seed
+                                    ^ ((i * 1000 + j * 100 + li) as u64)
+                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                cb_leaf.reseed(cseed);
+                                cb_leaf.apply_choices(dex, [Some(c0), Some(c1)]).unwrap();
+                                let v = eval_nested_child_side0(
+                                    &cb_leaf,
+                                    dex,
+                                    &sp.sets,
+                                    sp.picks,
+                                    &sp.obs_bases,
+                                    child_cap,
+                                    cseed ^ 0x7777_8888,
+                                    0,
+                                    &mut child_cache,
+                                );
+                                cell_val += v;
+                            }
+                            mat[i * n1 + j] = cell_val / (leaf_cap.max(1) as f64);
+                        }
+                    }
+
+                    let sol = solve_matrix_full(&mat, n0, n1);
+                    let val_2t = sol.value.clamp(0.0, 1.0);
+                    let pol_2t_raw: Vec<(SearchChoice, f64)> = a0
+                        .iter()
+                        .zip(sol.x.iter())
+                        .filter(|&(_, &p)| p >= 1e-3)
+                        .map(|(&c, &p)| (c, p))
+                        .collect();
+
+                    // Purified policy using the same `mix_margin` gate as `root-do`:
+                    let mut best_pure_i = 0usize;
+                    let mut best_pure_g = f64::NEG_INFINITY;
+                    for i in 0..n0 {
+                        let g = (0..n1)
+                            .map(|j| mat[i * n1 + j])
+                            .fold(f64::INFINITY, f64::min);
+                        if g > best_pure_g {
+                            best_pure_g = g;
+                            best_pure_i = i;
+                        }
+                    }
+                    let (pol_2t, mix_2t) = if val_2t > best_pure_g + mix_margin
+                        && pol_2t_raw.len() >= 2
+                        && pol_2t_raw.iter().all(|&(_, p)| p < 0.99)
+                    {
+                        (pol_2t_raw.clone(), true)
+                    } else {
+                        (vec![(a0[best_pure_i], 1.0)], false)
+                    };
+                    let pol_opp_2t: Vec<(SearchChoice, f64)> = a1
+                        .iter()
+                        .zip(sol.y.iter())
+                        .filter(|&(_, &p)| p >= 1e-3)
+                        .map(|(&c, &p)| (c, p))
+                        .collect();
+                    let ms_2t = t_2t.elapsed().as_secs_f64() * 1000.0;
+
+                    let tv_ab = policy_l1_tv(&pol_a, &pol_b);
+                    let tv_a_2t = policy_l1_tv(&pol_a, &pol_2t);
+                    let tv_a_2t_raw = policy_l1_tv(&pol_a, &pol_2t_raw);
+                    let flip_ab = top1_choice(&pol_a) != top1_choice(&pol_b);
+                    let flip_a_2t = top1_choice(&pol_a) != top1_choice(&pol_2t);
+
+                    // Paired CRN continuation check on genuine disagreements (`tv_a_2t >= 0.15`):
+                    let cf_delta = if cf_pairs > 0 && tv_a_2t >= 0.15 {
+                        let (opp_pol_cur, _, _, _) = run_open_root_do_on_battle(
+                            b,
+                            dex,
+                            1,
+                            &sp.sets[0],
+                            sp.picks[0],
+                            &sp.obs_bases[1],
+                            81_000,
+                            sp.seed ^ 0x5555_6666,
+                        );
+                        let opp_dist = if opp_pol_cur.is_empty() { &pol_opp_2t } else { &opp_pol_cur };
+                        let mut crn_rng = SplitMix64::new(sp.seed ^ 0xDEAD_BEEF);
+                        let mut diff_sum = 0.0f64;
+                        for k in 0..cf_pairs {
+                            let c_opp = sample_dist(opp_dist, &mut crn_rng).unwrap_or(a1[0]);
+                            let c_2t = sample_dist(&pol_2t, &mut crn_rng).unwrap_or(a0[0]);
+                            let c_cur = sample_dist(&pol_a, &mut crn_rng).unwrap_or(a0[0]);
+                            if c_2t == c_cur {
+                                continue;
+                            }
+                            let gseed = sp.seed
+                                ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ 0xBEEF_0001;
+                            let s_2t = run_crn_continuation_game(
+                                b,
+                                dex,
+                                &sp.sets,
+                                sp.picks,
+                                &sp.obs_bases,
+                                c_2t,
+                                c_opp,
+                                cont_cap,
+                                gseed,
+                            );
+                            let s_cur = run_crn_continuation_game(
+                                b,
+                                dex,
+                                &sp.sets,
+                                sp.picks,
+                                &sp.obs_bases,
+                                c_cur,
+                                c_opp,
+                                cont_cap,
+                                gseed,
+                            );
+                            diff_sum += s_2t - s_cur;
+                        }
+                        Some(diff_sum / (cf_pairs as f64))
+                    } else {
+                        None
+                    };
+
+                    let fmt_pol = |dist: &[(SearchChoice, f64)]| -> Vec<Value> {
+                        dist.iter()
+                            .map(|&(c, p)| json!([format_choice_short(b, dex, 0, c), r4(p)]))
+                            .collect()
+                    };
+                    let act0_name = dex
+                        .species
+                        .key(b.sides[0].roster[b.sides[0].party[0] as usize].species)
+                        .to_string();
+                    let act1_name = dex
+                        .species
+                        .key(b.sides[1].roster[b.sides[1].party[0] as usize].species)
+                        .to_string();
+
+                    let detail = json!({
+                        "pos_idx": pos_start + idx,
+                        "game_idx": sp.game_idx,
+                        "turn": sp.turn,
+                        "n_alive": sp.n_alive,
+                        "matchup": format!("{act0_name} vs {act1_name}"),
+                        "shape": format!("{n0}x{n1}"),
+                        "val_a": r4(val_a),
+                        "val_b": r4(val_b),
+                        "val_2t": r4(val_2t),
+                        "tv_ab": r4(tv_ab),
+                        "tv_a_2t": r4(tv_a_2t),
+                        "tv_a_2t_raw": r4(tv_a_2t_raw),
+                        "flip_ab": flip_ab,
+                        "flip_a_2t": flip_a_2t,
+                        "pol_a": fmt_pol(&pol_a),
+                        "pol_b": fmt_pol(&pol_b),
+                        "pol_2t": fmt_pol(&pol_2t),
+                        "pol_2t_raw": fmt_pol(&pol_2t_raw),
+                        "unique_children": child_cache.len(),
+                        "avg_mass_cov": r4(mass_sum / ((n0 * n1).max(1) as f64)),
+                        "ms_cur": r4(ms_cur),
+                        "ms_2t": r4(ms_2t),
+                        "cf_delta": cf_delta.map(r4),
+                    });
+
+                    loc.push(PosEval {
+                        pos_idx: pos_start + idx,
+                        game_idx: sp.game_idx,
+                        turn: sp.turn,
+                        n_alive: sp.n_alive,
+                        n0,
+                        n1,
+                        val_a,
+                        val_b,
+                        val_2t,
+                        tv_ab,
+                        tv_a_2t,
+                        tv_a_2t_raw,
+                        flip_ab,
+                        flip_a_2t,
+                        mix_a,
+                        mix_b,
+                        mix_2t,
+                        ms_cur,
+                        ms_2t,
+                        unique_children: child_cache.len(),
+                        avg_mass_cov: mass_sum / ((n0 * n1).max(1) as f64),
+                        cf_delta,
+                        detail,
+                    });
+                }
+                loc
+            }));
+        }
+        let mut all = Vec::with_capacity(slice_positions.len());
+        for h in hs {
+            all.extend(h.join().unwrap());
+        }
+        all.sort_by_key(|e| e.pos_idx);
+        all
+    });
+
+    if let Some(ref p) = out_path {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut w = BufWriter::new(File::create(p).expect("create --out"));
+        for e in &evals {
+            writeln!(w, "{}", e.detail).unwrap();
+        }
+    }
+
+    let n = evals.len().max(1) as f64;
+    let avg_tv_ab = evals.iter().map(|e| e.tv_ab).sum::<f64>() / n;
+    let avg_tv_2t = evals.iter().map(|e| e.tv_a_2t).sum::<f64>() / n;
+    let avg_tv_2t_raw = evals.iter().map(|e| e.tv_a_2t_raw).sum::<f64>() / n;
+    let flip_ab_n = evals.iter().filter(|e| e.flip_ab).count();
+    let flip_2t_n = evals.iter().filter(|e| e.flip_a_2t).count();
+    let dis15_ab_n = evals.iter().filter(|e| e.tv_ab >= 0.15).count();
+    let dis15_2t_n = evals.iter().filter(|e| e.tv_a_2t >= 0.15).count();
+    let dis50_ab_n = evals.iter().filter(|e| e.tv_ab >= 0.50).count();
+    let dis50_2t_n = evals.iter().filter(|e| e.tv_a_2t >= 0.50).count();
+    let val_diff_ab = evals.iter().map(|e| (e.val_a - e.val_b).abs()).sum::<f64>() / n;
+    let val_diff_2t = evals.iter().map(|e| (e.val_a - e.val_2t).abs()).sum::<f64>() / n;
+    let val_signed_2t = evals.iter().map(|e| e.val_2t - e.val_a).sum::<f64>() / n;
+    let mix_a_n = evals.iter().filter(|e| e.mix_a).count();
+    let mix_b_n = evals.iter().filter(|e| e.mix_b).count();
+    let mix_2t_n = evals.iter().filter(|e| e.mix_2t).count();
+    let avg_ms_cur = evals.iter().map(|e| e.ms_cur).sum::<f64>() / n;
+    let avg_ms_2t = evals.iter().map(|e| e.ms_2t).sum::<f64>() / n;
+    let avg_uc = evals.iter().map(|e| e.unique_children as f64).sum::<f64>() / n;
+    let avg_mc = evals.iter().map(|e| e.avg_mass_cov).sum::<f64>() / n;
+    let cf_vals: Vec<f64> = evals.iter().filter_map(|e| e.cf_delta).collect();
+    let cf_mean = if cf_vals.is_empty() {
+        0.0
+    } else {
+        cf_vals.iter().sum::<f64>() / (cf_vals.len() as f64)
+    };
+    let cf_pos_n = cf_vals.iter().filter(|&&d| d > 1e-9).count();
+    let cf_neg_n = cf_vals.iter().filter(|&&d| d < -1e-9).count();
+    let _ = evals.first().map(|e| (e.game_idx, e.turn, e.n_alive, e.n0, e.n1));
+
+    println!(
+        "{}",
+        json!({
+            "cmd": "nested-audit",
+            "positions": evals.len(),
+            "cur_cap": cur_cap,
+            "child_cap": child_cap,
+            "leaf_cap": leaf_cap,
+            "avg_tv_seed_noise": r4(avg_tv_ab),
+            "avg_tv_2turn": r4(avg_tv_2t),
+            "avg_tv_2turn_raw": r4(avg_tv_2t_raw),
+            "top1_flip_seed_noise": format!("{flip_ab_n}/{}", evals.len()),
+            "top1_flip_2turn": format!("{flip_2t_n}/{}", evals.len()),
+            "tv_ge15_seed_noise": format!("{dis15_ab_n}/{}", evals.len()),
+            "tv_ge15_2turn": format!("{dis15_2t_n}/{}", evals.len()),
+            "tv_ge50_seed_noise": format!("{dis50_ab_n}/{}", evals.len()),
+            "tv_ge50_2turn": format!("{dis50_2t_n}/{}", evals.len()),
+            "val_mae_seed_noise": r4(val_diff_ab),
+            "val_mae_2turn": r4(val_diff_2t),
+            "val_signed_2t_minus_cur": r4(val_signed_2t),
+            "mix_cur_a": mix_a_n,
+            "mix_cur_b": mix_b_n,
+            "mix_2t": mix_2t_n,
+            "avg_unique_children": r4(avg_uc),
+            "avg_mass_cov": r4(avg_mc),
+            "avg_ms_cur": r4(avg_ms_cur),
+            "avg_ms_2t": r4(avg_ms_2t),
+            "cost_ratio": r4(avg_ms_2t / avg_ms_cur.max(1e-6)),
+            "cf_disagree_n": cf_vals.len(),
+            "cf_mean_delta_pp": r4(cf_mean * 100.0),
+            "cf_wlt_pos_neg": [cf_pos_n, cf_neg_n],
+            "wall_s": r4(t0.elapsed().as_secs_f64()),
+        })
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dex = load_dex();
@@ -1399,8 +2198,9 @@ fn main() {
         Some("duel") => run_duel(&dex, &args[1..]),
         Some("br-duel") => run_br_duel(&dex, &args[1..]),
         Some("audit") => run_audit(&dex, &args[1..]),
+        Some("nested-audit") => run_nested_audit(&dex, &args[1..]),
         other => {
-            panic!("unknown subcommand {other:?} (expected duel | br-duel | audit)");
+            panic!("unknown subcommand {other:?} (expected duel | br-duel | audit | nested-audit)");
         }
     }
 }
