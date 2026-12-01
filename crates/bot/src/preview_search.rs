@@ -2754,6 +2754,7 @@ impl SteppedCfPreview {
             my_acts,
             my_mask,
             c_ucb,
+            None,
             Some(TrajCalibConfig::default()),
             use_opp_prior,
             rng,
@@ -2783,6 +2784,38 @@ impl SteppedCfPreview {
             my_acts,
             my_mask,
             c_ucb,
+            None,
+            calib_cfg,
+            use_opp_prior,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_budget_and_calib(
+        base: &Battle,
+        dex: &Dex,
+        belief: &Belief,
+        obs: &crate::observe::Observer,
+        side: usize,
+        my_acts: &[SearchChoice],
+        my_mask: Option<&[bool]>,
+        c_ucb: f64,
+        total_iters: u32,
+        calib_cfg: Option<TrajCalibConfig>,
+        rng: &mut SplitMix64,
+    ) -> Option<Self> {
+        let use_opp_prior = belief.has_preview_prior(obs);
+        Self::try_new_with_calib_and_prior(
+            base,
+            dex,
+            belief,
+            obs,
+            side,
+            my_acts,
+            my_mask,
+            c_ucb,
+            Some(total_iters),
             calib_cfg,
             use_opp_prior,
             rng,
@@ -2799,6 +2832,7 @@ impl SteppedCfPreview {
         my_acts: &[SearchChoice],
         my_mask: Option<&[bool]>,
         c_ucb: f64,
+        total_iters_override: Option<u32>,
         calib_cfg: Option<TrajCalibConfig>,
         use_opp_prior: bool,
         rng: &mut SplitMix64,
@@ -2835,6 +2869,9 @@ impl SteppedCfPreview {
         }
 
         let mut cfg = PreviewSearchConfig::default();
+        if let Some(t) = total_iters_override {
+            cfg.total_iters = t;
+        }
         cfg.c_puct = (1.0 * (c_ucb / 0.4)).clamp(0.25, 4.0);
         if let Some(ref cc) = calib_cfg {
             cfg.support_k = cc.support_k.max(4);

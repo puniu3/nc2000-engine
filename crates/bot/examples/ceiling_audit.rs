@@ -30,6 +30,7 @@ use nc2000_bot::bounds::{BoundConfig, BoundSolver};
 use nc2000_bot::observe::Observer;
 use nc2000_bot::player_state::LocalPlayer;
 use nc2000_bot::preview::{action_index, load_meta_pool, preview_actions, MetaPool};
+use nc2000_bot::preview_search::{SteppedCfPreview, TrajCalibConfig};
 use nc2000_bot::root_policy::MIN_MIX_MARGIN;
 use nc2000_bot::runner::{play_game, GameResult};
 use nc2000_bot::smmcts::{RmConfig, SelRule};
@@ -338,6 +339,7 @@ struct RootDoBattleAgent {
     label: String,
     do_cfg: RootDoConfig,
     own_preview: Option<[u8; 3]>,
+    live_preview: Option<(u32, TrajCalibConfig)>,
     lp: Option<LocalPlayer>,
     obs: Option<Observer>,
     bel: Option<Belief>,
@@ -351,6 +353,7 @@ impl RootDoBattleAgent {
         label: String,
         do_cfg: RootDoConfig,
         own_preview: Option<[u8; 3]>,
+        live_preview: Option<(u32, TrajCalibConfig)>,
         seed: u64,
     ) -> Self {
         Self {
@@ -359,6 +362,7 @@ impl RootDoBattleAgent {
             label,
             do_cfg,
             own_preview,
+            live_preview,
             lp: None,
             obs: None,
             bel: None,
@@ -381,7 +385,10 @@ impl Agent for RootDoBattleAgent {
         side: usize,
         choices: &[SearchChoice],
     ) -> SearchChoice {
-        if choices.first().is_some_and(|c| matches!(c, SearchChoice::Team(_))) {
+        let is_preview = choices
+            .first()
+            .is_some_and(|c| matches!(c, SearchChoice::Team(_)));
+        if is_preview && self.live_preview.is_none() {
             if let Some(t) = self.own_preview {
                 let target = SearchChoice::Team(t);
                 if choices.contains(&target) {
@@ -409,6 +416,41 @@ impl Agent for RootDoBattleAgent {
         lp.observe(battle, dex, obs).unwrap();
         bel.sync(dex, obs);
         let pos = lp.position(dex, bel, obs, &mut self.rng).unwrap();
+        if is_preview {
+            let (prev_iters, ref calib_cfg) = self.live_preview.as_ref().unwrap();
+            let decision_seed = self.rng.next();
+            let mut prng = SplitMix64::new(decision_seed);
+            if let Some(mut cfp) = SteppedCfPreview::try_new_with_budget_and_calib(
+                pos.model(),
+                dex,
+                bel,
+                obs,
+                side,
+                choices,
+                None,
+                0.4,
+                *prev_iters,
+                Some(calib_cfg.clone()),
+                &mut prng,
+            ) {
+                for _ in 0..*prev_iters {
+                    cfp.step_one(&mut prng);
+                }
+                let ch = cfp.best_choice(decision_seed, *prev_iters);
+                return if choices.contains(&ch) { ch } else { choices[0] };
+            }
+            let cfg = RmConfig {
+                iterations: *prev_iters,
+                rule: SelRule::Ucb,
+                c: 0.4,
+                settlement: LeafSettlementMode::CfValuePuct,
+                ..Default::default()
+            };
+            let mut bs = BlindSearch::from_observation(&pos, dex, cfg, side, decision_seed);
+            bs.step(dex, bel, obs, *prev_iters);
+            let ch = bs.best().unwrap_or(choices[0]);
+            return if choices.contains(&ch) { ch } else { choices[0] };
+        }
         let cfg = RmConfig {
             iterations: self.do_cfg.total_cap,
             rule: SelRule::Ucb,
@@ -437,7 +479,34 @@ fn build_arm(
     seed: u64,
 ) -> Box<dyn Agent> {
     let pol_own = own_triple.and_then(one_hot_preview_policy);
-    if let Some(rest) = spec.strip_prefix("root-do-scale:") {
+    if let Some(rest) = spec.strip_prefix("prev-scale:") {
+        // Format: prev-scale:<prev_iters>[:t<traj_turn_iters>][@<battle_cap>]
+        let (prev_part, battle_cap) = match rest.split_once('@') {
+            Some((p, b)) => (p, b.parse::<u32>().expect("bad battle cap")),
+            None => (rest, BATTLE_CAP),
+        };
+        let mut parts = prev_part.split(':');
+        let prev_iters: u32 = parts.next().unwrap().parse().expect("bad preview iters");
+        let mut calib = TrajCalibConfig::default();
+        for tok in parts {
+            if let Some(t_str) = tok.strip_prefix('t') {
+                let ti: u32 = t_str.parse().expect("bad traj turn iters");
+                calib.turn1_iters = ti;
+                calib.iters_per_turn = ti;
+            } else {
+                panic!("unknown prev-scale token: {tok}");
+            }
+        }
+        Box::new(RootDoBattleAgent::new(
+            pool.clone(),
+            own_sets.to_vec(),
+            spec.to_string(),
+            RootDoConfig::for_budget(battle_cap),
+            None,
+            Some((prev_iters, calib)),
+            seed,
+        ))
+    } else if let Some(rest) = spec.strip_prefix("root-do-scale:") {
         let mut parts = rest.split(':');
         let cap: u32 = parts.next().unwrap().parse().expect("bad root-do-scale cap");
         let margin: f64 = match parts.next() {
@@ -457,6 +526,7 @@ fn build_arm(
             spec.to_string(),
             scaled_root_do_config(cap, margin),
             own_triple,
+            None,
             seed,
         ))
     } else if let Some(rest) = spec.strip_prefix("root-do:") {
@@ -467,6 +537,7 @@ fn build_arm(
             spec.to_string(),
             RootDoConfig::for_budget(cap),
             own_triple,
+            None,
             seed,
         ))
     } else if let Some(rest) = spec.strip_prefix("v4:") {
