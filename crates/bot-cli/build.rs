@@ -4,6 +4,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/packed-refs");
+    if let Ok(head) = std::fs::read_to_string("../../.git/HEAD") {
+        if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed=../../.git/{ref_path}");
+        }
+    }
     println!("cargo:rerun-if-changed=../../data/live-search.json");
     println!("cargo:rerun-if-changed=../../data/search-profiles.json");
     println!("cargo:rerun-if-changed=../../data/team-pool-v4/team-pool.json");
