@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::assets::{utc_now_iso, EMBEDDED_BELIEF_POOL_V3_JSON};
-use crate::castle::html::{OptionKind, ParsedBattleTurn, ParsedPdat, PbsOption, PreviewMonInfo};
+use crate::castle::html::{
+    parse_status_text, OptionKind, ParsedBattleTurn, ParsedPdat, PbsOption, PreviewMonInfo,
+};
 use crate::castle::llog::{infer_hp_type_mask_from_max_hp, LlogState};
 use crate::logger::write_json_atomic;
 use crate::teams::SmallRng;
@@ -230,26 +232,170 @@ pub fn build_position_spec(
     let mut sides: [SideSpec; 2] = [SideSpec::default(), SideSpec::default()];
 
     // --- Own side ---
+    let remap_own_slot = |raw_slot: usize| -> usize {
+        let Some(picked) = picked_roster_slots else {
+            return raw_slot;
+        };
+        if picked.contains(&raw_slot) {
+            return raw_slot;
+        }
+        own_sets
+            .get(raw_slot)
+            .map(|s| toid(&s.species))
+            .and_then(|sp| {
+                picked
+                    .iter()
+                    .copied()
+                    .find(|&p| own_sets.get(p).is_some_and(|s| toid(&s.species) == sp))
+            })
+            .unwrap_or(raw_slot)
+    };
+
     let mut own_mons: Vec<MonSpec> = Vec::with_capacity(own_sets.len());
+    let inferred_change_active = if !is_preview && is_force_switch && !is_baton_pass {
+        picked_roster_slots.and_then(|picked| {
+            let bt = battle_turn?;
+            let switch_opts: Vec<&PbsOption> = bt
+                .options
+                .iter()
+                .filter(|o| o.kind == OptionKind::Switch)
+                .collect();
+            if switch_opts.is_empty() {
+                return None;
+            }
+            let living_opts: Vec<&PbsOption> = switch_opts
+                .iter()
+                .copied()
+                .filter(|o| o.hp.map(|h| h > 0).unwrap_or(true))
+                .collect();
+            let mut candidates: Vec<usize> = picked
+                .iter()
+                .enumerate()
+                .filter_map(|(c_idx, &slot)| {
+                    let sp_id = own_sets.get(slot).map(|s| toid(&s.species));
+                    let offered_living = living_opts.iter().any(|o| match (o.species_id.as_deref(), sp_id.as_deref()) {
+                        (Some(opt_sp), Some(want_sp)) => opt_sp == want_sp && (o.slot_index == c_idx + 1 || picked.iter().filter(|&&ps| own_sets.get(ps).is_some_and(|s| toid(&s.species) == want_sp)).count() == 1),
+                        _ => o.slot_index == c_idx + 1,
+                    });
+                    (!offered_living).then_some(slot)
+                })
+                .collect();
+            if candidates.len() == 1 {
+                return candidates.pop();
+            }
+            // If >1 slots are absent from living options (e.g. 2 fainted), prefer one explicitly marked 0 HP
+            candidates.into_iter().find(|&slot| {
+                let sp_id = own_sets.get(slot).map(|s| toid(&s.species));
+                switch_opts.iter().any(|o| {
+                    o.hp == Some(0) && o.species_id.as_deref() == sp_id.as_deref()
+                })
+            })
+        })
+    } else {
+        None
+    };
+
     let own_active_slot = if is_preview {
         None
     } else {
         battle_turn
             .and_then(|bt| bt.sides[my_side].species_id.as_deref())
-            .and_then(|sp| own_sets.iter().position(|s| toid(&s.species) == sp))
-            .or_else(|| llog.and_then(|l| l.sides[my_side].active_slot))
+            .and_then(|sp| {
+                picked_roster_slots
+                    .and_then(|picked| {
+                        picked
+                            .iter()
+                            .copied()
+                            .find(|&s| own_sets.get(s).is_some_and(|set| toid(&set.species) == sp))
+                    })
+                    .or_else(|| own_sets.iter().position(|s| toid(&s.species) == sp))
+            })
+            .or_else(|| llog.and_then(|l| l.sides[my_side].active_slot).map(&remap_own_slot))
+            .or(inferred_change_active)
             .or_else(|| picked_roster_slots.map(|p| p[0]))
     };
 
     for (slot, set) in own_sets.iter().enumerate() {
         let sp_id = toid(&set.species);
-        let pdat_mon = pdat.and_then(|pd| {
-            pd.mons
+        let is_unpicked = !is_preview
+            && picked_roster_slots.is_some_and(|picked| !picked.contains(&slot));
+        let unique_picked_species = picked_roster_slots.is_none_or(|picked| {
+            picked
                 .iter()
-                .find(|m| m.species_id.as_deref() == Some(sp_id.as_str()))
+                .filter(|&&s| own_sets.get(s).is_some_and(|set| toid(&set.species) == sp_id))
+                .count()
+                <= 1
         });
-        let llog_mon = llog.and_then(|l| l.sides[my_side].mons.get(slot));
+        let pdat_mon = if is_unpicked {
+            None
+        } else {
+            pdat.and_then(|pd| {
+                pd.mons
+                    .iter()
+                    .find(|m| m.species_id.as_deref() == Some(sp_id.as_str()))
+            })
+        };
+        let llog_mon = if is_unpicked {
+            None
+        } else {
+            llog.and_then(|l| {
+                let direct = l.sides[my_side].mons.get(slot);
+                if direct.is_some_and(|m| m.appeared || m.fainted) {
+                    return direct;
+                }
+                if let Some(picked) = picked_roster_slots {
+                    if let Some(remapped) = l
+                        .sides[my_side]
+                        .mons
+                        .iter()
+                        .enumerate()
+                        .find(|(u, m)| {
+                            !picked.contains(u)
+                                && remap_own_slot(*u) == slot
+                                && (m.appeared || m.fainted)
+                                && own_sets.get(*u).is_some_and(|s| toid(&s.species) == sp_id)
+                        })
+                        .map(|(_, m)| m)
+                    {
+                        return Some(remapped);
+                    }
+                }
+                direct
+            })
+        };
         let is_active = own_active_slot == Some(slot);
+        let switch_opt_info = if is_unpicked {
+            None
+        } else {
+            battle_turn.and_then(|bt| {
+                let c_slot = picked_roster_slots
+                    .and_then(|picked| picked.iter().position(|&s| s == slot))
+                    .map(|idx| idx + 1);
+                bt.options
+                    .iter()
+                    .find(|o| {
+                        o.kind == OptionKind::Switch
+                            && o.species_id.as_deref() == Some(sp_id.as_str())
+                            && c_slot.map(|cs| o.slot_index == cs).unwrap_or(true)
+                    })
+                    .or_else(|| {
+                        unique_picked_species.then(|| {
+                            bt.options.iter().find(|o| {
+                                o.kind == OptionKind::Switch
+                                    && o.species_id.as_deref() == Some(sp_id.as_str())
+                            })
+                        })?
+                    })
+                    .and_then(|o| {
+                        let opt_status = o
+                            .label
+                            .split_once(']')
+                            .map(|(_, tail)| parse_status_text(tail))
+                            .filter(|s| !s.is_empty() && s != "fnt");
+                        Some((o.hp?, o.max_hp?, opt_status))
+                    })
+            })
+        };
 
         let mut hp_exact: Option<i32> = None;
         let mut hp_num = 100;
@@ -260,9 +406,10 @@ pub fn build_position_spec(
         let mut item_now: Option<String> = None;
 
         if let Some(pm) = pdat_mon {
+            let max_hp = pm.max_hp.max(1);
             hp_exact = Some(pm.hp);
-            hp_num = pm.hp;
-            hp_den = pm.max_hp.max(1);
+            hp_num = pm.hp.clamp(0, max_hp);
+            hp_den = max_hp;
             status = pm.status.clone();
             fainted = pm.hp <= 0 || pm.status == "fnt";
             item_now = Some(pm.item.clone());
@@ -274,24 +421,52 @@ pub fn build_position_spec(
                     disabled: false,
                 });
             }
-        } else if is_active {
-            if let Some(bt) = battle_turn {
-                let top = &bt.sides[my_side];
-                if let (Some(hp), Some(mhp)) = (top.hp, top.max_hp) {
-                    hp_exact = Some(hp);
-                    hp_num = hp;
-                    hp_den = mhp.max(1);
-                    fainted = hp <= 0;
-                    status = if fainted {
-                        "fnt".to_string()
-                    } else {
-                        top.status.clone()
-                    };
-                }
-            }
-        } else if let Some(lm) = llog_mon {
+        } else if let Some((hp, mhp)) = is_active
+            .then(|| {
+                battle_turn.and_then(|bt| {
+                    let top = &bt.sides[my_side];
+                    Some((top.hp?, top.max_hp?))
+                })
+            })
+            .flatten()
+        {
+            let max_hp = mhp.max(1);
+            hp_exact = Some(hp);
+            hp_num = hp.clamp(0, max_hp);
+            hp_den = max_hp;
+            fainted = hp <= 0;
+            status = if fainted {
+                "fnt".to_string()
+            } else {
+                battle_turn
+                    .map(|bt| bt.sides[my_side].status.clone())
+                    .unwrap_or_default()
+            };
+        } else if let Some((hp, mhp, opt_status)) = switch_opt_info {
+            let max_hp = mhp.max(1);
+            hp_exact = Some(hp);
+            hp_num = hp.clamp(0, max_hp);
+            hp_den = max_hp;
+            fainted = hp <= 0;
+            status = if fainted {
+                "fnt".to_string()
+            } else {
+                opt_status
+                    .or_else(|| {
+                        llog_mon
+                            .map(|lm| lm.status.clone())
+                            .filter(|s| !s.is_empty() && s != "fnt")
+                    })
+                    .unwrap_or_default()
+            };
+        } else if let Some(lm) = llog_mon.filter(|m| m.appeared || m.fainted) {
             fainted = lm.fainted;
             status = lm.status.clone();
+        } else if is_active && is_force_switch && !is_baton_pass {
+            fainted = true;
+            hp_num = 0;
+            hp_exact = Some(0);
+            status = "fnt".to_string();
         }
 
         // Override own active PP directly from `<select Name="MOVE">` options when available
@@ -329,7 +504,7 @@ pub fn build_position_spec(
                     || llog_mon.map(|m| m.appeared).unwrap_or(false)),
             appear_count: llog_mon.map(|m| m.appear_count).unwrap_or(if is_active { 1 } else { 0 }),
             switch_in_turn: llog_mon.map(|m| m.switch_in_turn).unwrap_or(0),
-            active: is_active && !fainted,
+            active: is_active,
             fainted,
             hp_num,
             hp_den,
@@ -341,9 +516,20 @@ pub fn build_position_spec(
         };
         if let Some(lm) = llog_mon {
             apply_llog_mon_fields(&mut ms, lm);
+            for v in &mut ms.volatiles {
+                if let Some([s, src_slot]) = v.source {
+                    if s == my_side {
+                        v.source = Some([s, remap_own_slot(src_slot)]);
+                    }
+                }
+            }
+            if let Some([s, t_slot]) = ms.transformed_into {
+                if s == my_side {
+                    ms.transformed_into = Some([s, remap_own_slot(t_slot)]);
+                }
+            }
         }
         if ms.fainted {
-            ms.active = false;
             ms.hp_num = 0;
             ms.hp_exact = Some(0);
             ms.status = "fnt".to_string();
@@ -370,6 +556,21 @@ pub fn build_position_spec(
         Vec::new()
     };
 
+    let own_fainted_this_turn = llog
+        .and_then(|l| l.sides[my_side].fainted_this_turn)
+        .map(&remap_own_slot)
+        .filter(|&s| own_mons.get(s).is_some_and(|m| m.fainted))
+        .or_else(|| {
+            if is_force_switch {
+                own_active_slot.filter(|&a| own_mons.get(a).is_some_and(|m| m.fainted))
+            } else {
+                None
+            }
+        });
+    let own_fainted_last_turn = llog
+        .and_then(|l| l.sides[my_side].fainted_last_turn)
+        .map(&remap_own_slot);
+
     sides[my_side] = SideSpec {
         mons: own_mons,
         active: if is_preview { None } else { own_active_slot },
@@ -389,8 +590,8 @@ pub fn build_position_spec(
             .unwrap_or_default(),
         pending_bp: is_baton_pass || llog.map(|l| l.sides[my_side].pending_bp).unwrap_or(false),
         acted_this_turn: llog.map(|l| l.sides[my_side].acted_this_turn).unwrap_or(false),
-        fainted_this_turn: llog.and_then(|l| l.sides[my_side].fainted_this_turn),
-        fainted_last_turn: llog.and_then(|l| l.sides[my_side].fainted_last_turn),
+        fainted_this_turn: own_fainted_this_turn,
+        fainted_last_turn: own_fainted_last_turn,
         last_move: llog.and_then(|l| l.sides[my_side].last_move.clone()),
     };
 
@@ -410,25 +611,56 @@ pub fn build_position_spec(
         let lm = llog.and_then(|l| l.sides[foe_side].mons.get(slot));
         let is_active = foe_active_slot == Some(slot);
 
-        let fainted = sf.map(|s| s.fainted).unwrap_or(false)
-            || lm.map(|m| m.fainted).unwrap_or(false);
+        let top_shows_living_active = is_active
+            && battle_turn.is_some_and(|bt| {
+                let top = &bt.sides[foe_side];
+                top.species_id.as_deref() == Some(pm.species_id.as_str())
+                    && top.hp.is_some_and(|h| h > 0)
+            });
+        let fainted = if top_shows_living_active {
+            false
+        } else {
+            sf.map(|s| s.fainted).unwrap_or(false) || lm.map(|m| m.fainted).unwrap_or(false)
+        };
         let (hp_num, hp_den) = if fainted {
             (0, sf.and_then(|s| s.max_hp).unwrap_or(100).max(1))
+        } else if top_shows_living_active {
+            let top = &battle_turn.expect("checked in top_shows_living_active").sides[foe_side];
+            let mhp = top
+                .max_hp
+                .filter(|&m| m > 0)
+                .or_else(|| sf.and_then(|s| s.max_hp).filter(|&m| m > 0))
+                .unwrap_or(100);
+            let hp = top.hp.unwrap_or(mhp).clamp(1, mhp);
+            (hp, mhp)
         } else if let (Some(hp), Some(mhp)) = (
             sf.and_then(|s| s.hp),
             sf.and_then(|s| s.max_hp).filter(|&m| m > 0),
         ) {
-            (hp.clamp(0, mhp), mhp)
+            (hp.clamp(1, mhp), mhp)
         } else {
             (100, 100)
         };
 
         let status = if fainted {
             "fnt".to_string()
+        } else if top_shows_living_active {
+            battle_turn
+                .map(|bt| bt.sides[foe_side].status.clone())
+                .filter(|s| !s.is_empty() && s != "fnt")
+                .or_else(|| {
+                    sf.map(|s| s.status.clone())
+                        .filter(|s| !s.is_empty() && s != "fnt")
+                })
+                .or_else(|| {
+                    lm.map(|m| m.status.clone())
+                        .filter(|s| !s.is_empty() && s != "fnt")
+                })
+                .unwrap_or_default()
         } else {
             sf.map(|s| s.status.clone())
-                .filter(|s| !s.is_empty())
-                .or_else(|| lm.map(|m| m.status.clone()))
+                .filter(|s| !s.is_empty() && s != "fnt")
+                .or_else(|| lm.map(|m| m.status.clone()).filter(|s| s != "fnt"))
                 .unwrap_or_default()
         };
 
@@ -488,7 +720,7 @@ pub fn build_position_spec(
                     || lm.map(|m| m.appeared).unwrap_or(false)),
             appear_count: lm.map(|m| m.appear_count).unwrap_or(if is_active { 1 } else { 0 }),
             switch_in_turn: lm.map(|m| m.switch_in_turn).unwrap_or(0),
-            active: is_active && !fainted,
+            active: is_active,
             fainted,
             hp_num,
             hp_den,
@@ -504,9 +736,20 @@ pub fn build_position_spec(
         };
         if let Some(m) = lm {
             apply_llog_mon_fields(&mut ms, m);
+            for v in &mut ms.volatiles {
+                if let Some([s, src_slot]) = v.source {
+                    if s == my_side {
+                        v.source = Some([s, remap_own_slot(src_slot)]);
+                    }
+                }
+            }
+            if let Some([s, t_slot]) = ms.transformed_into {
+                if s == my_side {
+                    ms.transformed_into = Some([s, remap_own_slot(t_slot)]);
+                }
+            }
         }
         if ms.fainted {
-            ms.active = false;
             ms.hp_num = 0;
             ms.status = "fnt".to_string();
         }
@@ -521,12 +764,29 @@ pub fn build_position_spec(
         .map(|(i, _)| i)
         .collect();
     if appeared_foes.len() > 3 {
-        for &idx in &appeared_foes[3..] {
-            if !foe_mons[idx].active {
+        let mut excess = appeared_foes.len() - 3;
+        for &idx in appeared_foes.iter().rev() {
+            if excess == 0 {
+                break;
+            }
+            if !foe_mons[idx].active && !foe_mons[idx].fainted {
                 foe_mons[idx].appeared = false;
+                foe_mons[idx].appear_count = 0;
+                excess -= 1;
             }
         }
     }
+
+    let foe_fainted_this_turn = llog
+        .and_then(|l| l.sides[foe_side].fainted_this_turn)
+        .filter(|&s| foe_mons.get(s).is_some_and(|m| m.fainted))
+        .or_else(|| {
+            if is_force_switch {
+                foe_active_slot.filter(|&a| foe_mons.get(a).is_some_and(|m| m.fainted))
+            } else {
+                None
+            }
+        });
 
     sides[foe_side] = SideSpec {
         mons: foe_mons,
@@ -547,7 +807,7 @@ pub fn build_position_spec(
             .unwrap_or_default(),
         pending_bp: llog.map(|l| l.sides[foe_side].pending_bp).unwrap_or(false),
         acted_this_turn: llog.map(|l| l.sides[foe_side].acted_this_turn).unwrap_or(false),
-        fainted_this_turn: llog.and_then(|l| l.sides[foe_side].fainted_this_turn),
+        fainted_this_turn: foe_fainted_this_turn,
         fainted_last_turn: llog.and_then(|l| l.sides[foe_side].fainted_last_turn),
         last_move: llog.and_then(|l| l.sides[foe_side].last_move.clone()),
     };
@@ -764,18 +1024,22 @@ fn map_choice_to_option(
         }
     } else if verb == "switch" {
         if let Ok(pos) = arg.parse::<usize>() {
-            if let Some(&target_slot) = party_order.get(pos.saturating_sub(1)) {
+            if let Some(&target_slot) = pos.checked_sub(1).and_then(|idx| party_order.get(idx)) {
+                let target_sp = own_sets.get(target_slot).map(|s| toid(&s.species));
                 if let Some(c_idx) = picked.iter().position(|&s| s == target_slot) {
                     let want = format!("C{}", c_idx + 1);
-                    if let Some(opt) = options
-                        .iter()
-                        .find(|o| o.value == want && o.hp.map(|h| h > 0).unwrap_or(true))
-                    {
+                    if let Some(opt) = options.iter().find(|o| {
+                        o.value == want
+                            && o.hp.map(|h| h > 0).unwrap_or(true)
+                            && match (o.species_id.as_deref(), target_sp.as_deref()) {
+                                (Some(opt_sp), Some(want_sp)) => opt_sp == want_sp,
+                                _ => true,
+                            }
+                    }) {
                         return Some((opt.value.clone(), "switch-slot"));
                     }
                 }
-                if let Some(target_set) = own_sets.get(target_slot) {
-                    let sp_id = toid(&target_set.species);
+                if let Some(sp_id) = target_sp {
                     if let Some(opt) = options.iter().find(|o| {
                         o.kind == OptionKind::Switch
                             && o.species_id.as_deref() == Some(sp_id.as_str())

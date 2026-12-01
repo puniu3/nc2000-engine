@@ -1109,11 +1109,7 @@ fn play_one_game(
                 }
 
                 let raw_now: u16 = bt.now_val.parse().unwrap_or(0);
-                let turn_num = if is_force_switch {
-                    raw_now.max(1)
-                } else {
-                    raw_now.saturating_add(1)
-                };
+                let turn_num = raw_now.saturating_add(1);
                 last_turn = last_turn.max(turn_num);
 
                 // Fetch companion PDAT + LLOG
@@ -1132,7 +1128,9 @@ fn play_one_game(
                 let mut parsed_llog = preview_sides.as_ref().map(|ps| {
                     let html_str = llog_res.as_ref().map(|r| r.html.as_str()).unwrap_or("");
                     let mut st = parse_llog_html(html_str, ps);
-                    advance_llog_to_turn(&mut st, turn_num);
+                    if !is_force_switch {
+                        advance_llog_to_turn(&mut st, turn_num);
+                    }
                     st
                 });
 
@@ -1363,3 +1361,6 @@ fn play_one_game(
         }
     }
 }
+
+#[cfg(test)]
+mod forced_switch_tests;

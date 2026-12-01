@@ -1014,8 +1014,19 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
                 mon.active = false;
                 mon.status = "fnt".to_string();
                 mon.clear_on_exit();
+                info.sides[subj_side].pending_bp = false;
                 info.sides[subj_side].fainted_this_turn = Some(slot);
                 info.turn_had_faint = true;
+                for s in 0..2 {
+                    for m in &mut info.sides[s].mons {
+                        m.volatiles.retain(|k, v| {
+                            !(matches!(
+                                k.as_str(),
+                                "trapped" | "partiallytrapped" | "attract" | "foresight"
+                            ) && v.source == Some([subj_side, slot]))
+                        });
+                    }
+                }
                 continue;
             }
 
@@ -1300,12 +1311,20 @@ fn set_active(
                 ));
             }
             old_mon.clear_on_exit();
-            // Clear sourced traps/binds from both sides
+            // Clear or transfer sourced traps/binds/attract from both sides
             for s in 0..2 {
                 for m in &mut info.sides[s].mons {
+                    if bp {
+                        if let Some(v) = m.volatiles.get_mut("trapped") {
+                            if v.source == Some([side_idx, old_slot]) {
+                                v.source = Some([side_idx, slot]);
+                            }
+                        }
+                    }
                     m.volatiles.retain(|k, v| {
-                        !((k == "trapped" || k == "partiallytrapped")
-                            && v.source == Some([side_idx, old_slot]))
+                        !(v.source == Some([side_idx, old_slot])
+                            && (matches!(k.as_str(), "partiallytrapped" | "attract")
+                                || (!bp && k == "trapped")))
                     });
                 }
             }
