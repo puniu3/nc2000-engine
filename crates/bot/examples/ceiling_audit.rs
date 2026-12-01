@@ -155,8 +155,9 @@ fn step_adaptive_v4(
 }
 
 /// Extract exact live execution probability distribution of a finished `BlindSearch`
-/// (matching `BlindSearch::best()`'s `bayesian_equilibrium` override threshold!).
-fn extract_search_policy(bs: &BlindSearch) -> (Vec<(SearchChoice, f64)>, bool) {
+/// (matching `BlindSearch::best()`'s `bayesian_equilibrium` override threshold,
+/// or optional diagnostic `mix005` mode using `eq_val > pure_g + 0.005`).
+fn extract_search_policy_mode(bs: &BlindSearch, mix005: bool) -> (Vec<(SearchChoice, f64)>, bool) {
     let acts = bs.actions();
     if acts.is_empty() {
         return (Vec::new(), false);
@@ -170,9 +171,14 @@ fn extract_search_policy(bs: &BlindSearch) -> (Vec<(SearchChoice, f64)>, bool) {
         .unwrap_or(0);
     if bs.visits().iter().sum::<u32>() >= 64 {
         if let Some(eq) = bs.bayesian_equilibrium() {
-            if base_idx < eq.pure_guarantees.len()
-                && eq.override_value > eq.pure_guarantees[base_idx] + MIN_MIX_MARGIN
-            {
+            let trigger = if mix005 {
+                base_idx < eq.pure_guarantees.len()
+                    && eq.equilibrium_value > eq.pure_guarantees[base_idx] + 0.005
+            } else {
+                base_idx < eq.pure_guarantees.len()
+                    && eq.override_value > eq.pure_guarantees[base_idx] + MIN_MIX_MARGIN
+            };
+            if trigger {
                 let mut dist: Vec<(SearchChoice, f64)> = acts
                     .iter()
                     .copied()
@@ -190,6 +196,10 @@ fn extract_search_policy(bs: &BlindSearch) -> (Vec<(SearchChoice, f64)>, bool) {
         }
     }
     (vec![(best, 1.0)], false)
+}
+
+fn extract_search_policy(bs: &BlindSearch) -> (Vec<(SearchChoice, f64)>, bool) {
+    extract_search_policy_mode(bs, false)
 }
 
 fn sample_dist(dist: &[(SearchChoice, f64)], rng: &mut SplitMix64) -> Option<SearchChoice> {
@@ -251,15 +261,17 @@ fn r2(x: f64) -> f64 {
 
 struct TimedWrap {
     inner: Box<dyn Agent>,
-    own_preview: [u8; 3],
+    own_preview: Option<[u8; 3]>,
+    preview_ns: u64,
     battle_ns: Vec<u64>,
 }
 
 impl TimedWrap {
-    fn new(inner: Box<dyn Agent>, own_preview: [u8; 3]) -> Self {
+    fn new(inner: Box<dyn Agent>, own_preview: Option<[u8; 3]>) -> Self {
         Self {
             inner,
             own_preview,
+            preview_ns: 0,
             battle_ns: Vec::new(),
         }
     }
@@ -284,9 +296,12 @@ impl Agent for TimedWrap {
         let ch = self.inner.choose(battle, dex, side, choices);
         let ns = t0.elapsed().as_nanos() as u64;
         if is_preview {
-            let target = SearchChoice::Team(self.own_preview);
-            if choices.contains(&target) {
-                return target;
+            self.preview_ns = ns;
+            if let Some(triple) = self.own_preview {
+                let target = SearchChoice::Team(triple);
+                if choices.contains(&target) {
+                    return target;
+                }
             }
             return ch;
         }
@@ -301,11 +316,12 @@ fn build_arm(
     spec: &str,
     pool: &Arc<MetaPool>,
     opp_sets: &[PokemonSet],
-    own_triple: [u8; 3],
-    opp_triple: [u8; 3],
+    own_triple: Option<[u8; 3]>,
+    opp_triple: Option<[u8; 3]>,
+    live_preview_iters: u32,
     seed: u64,
 ) -> Box<dyn Agent> {
-    let pol_own = one_hot_preview_policy(own_triple);
+    let pol_own = own_triple.and_then(one_hot_preview_policy);
     if let Some(rest) = spec.strip_prefix("v4:") {
         let (iters, adaptive) = if rest == "adaptive" {
             (BATTLE_CAP, true)
@@ -320,6 +336,9 @@ fn build_arm(
             ..Default::default()
         };
         let mut ag = BlindAgent::new(cfg, pool.clone(), None, seed);
+        if live_preview_iters > 0 {
+            ag = ag.with_preview_iterations(live_preview_iters);
+        }
         if adaptive {
             ag = ag.with_adaptive_battle_budget();
         }
@@ -342,6 +361,9 @@ fn build_arm(
             ..Default::default()
         };
         let mut ag = BlindAgent::new(cfg, stripped, None, seed);
+        if live_preview_iters > 0 {
+            ag = ag.with_preview_iterations(live_preview_iters);
+        }
         if adaptive {
             ag = ag.with_adaptive_battle_budget();
         }
@@ -363,6 +385,9 @@ fn build_arm(
             ..Default::default()
         };
         let mut ag = BlindAgent::new(cfg, pool.clone(), None, seed);
+        if live_preview_iters > 0 {
+            ag = ag.with_preview_iterations(live_preview_iters);
+        }
         if adaptive {
             ag = ag.with_adaptive_battle_budget();
         }
@@ -380,6 +405,9 @@ fn build_arm(
             ..Default::default()
         };
         let mut ag = OpenAgent::new(cfg, None, seed).with_opponent_sets(opp_sets.to_vec());
+        if live_preview_iters > 0 {
+            ag = ag.with_preview_iterations(live_preview_iters);
+        }
         if let Some(p) = pol_own {
             ag = ag.with_own_preview_policy(p);
         }
@@ -394,10 +422,13 @@ fn build_arm(
             ..Default::default()
         };
         let mut ag = OpenAgent::new(cfg, None, seed).with_opponent_sets(opp_sets.to_vec());
+        if live_preview_iters > 0 {
+            ag = ag.with_preview_iterations(live_preview_iters);
+        }
         if let Some(p) = pol_own {
             ag = ag.with_own_preview_policy(p);
         }
-        if let Some(op) = one_hot_preview_policy(opp_triple) {
+        if let Some(op) = opp_triple.and_then(one_hot_preview_policy) {
             ag = ag.with_opponent_pick_policy(op, 0.0);
         }
         Box::new(ag)
@@ -492,6 +523,7 @@ fn run_duel(dex: &Dex, args: &[String]) {
     let pair_start: usize = flag("--pair-start").map_or(0, |v| v.parse().unwrap());
     let pairs: usize = flag("--pairs").map_or(16, |v| v.parse().unwrap());
     let preview_iters: u32 = flag("--preview-iters").map_or(27_000, |v| v.parse().unwrap());
+    let live_preview_iters: u32 = flag("--live-preview-iters").map_or(0, |v| v.parse().unwrap());
     let seed: u64 = flag("--seed").map_or(2026112801, |v| v.parse().unwrap());
     let threads: usize = flag("--threads").map_or(8, |v| v.parse().unwrap()).max(1);
     let max_turns: u16 = flag("--max-turns").map_or(500, |v| v.parse().unwrap());
@@ -503,60 +535,64 @@ fn run_duel(dex: &Dex, args: &[String]) {
     let (catalog, scheds) = load_catalog_and_schedule(&catalog_path, total_pairs, seed);
 
     let t0 = Instant::now();
-    // Precompute shared previews ONLY for `pair_start..total_pairs`.
+    // Precompute shared previews ONLY for `pair_start..total_pairs` when `live_preview_iters == 0`.
     let prev_cursor = AtomicUsize::new(0);
-    let previews: HashMap<usize, ([u8; 3], [u8; 3])> = std::thread::scope(|s| {
-        let mut hs = Vec::new();
-        for _ in 0..threads.min(pairs).max(1) {
-            let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &prev_cursor);
-            hs.push(s.spawn(move || {
-                let mut loc = Vec::new();
-                loop {
-                    let k = cur_r.fetch_add(1, Ordering::Relaxed);
-                    if k >= pairs {
-                        break;
+    let previews: HashMap<usize, ([u8; 3], [u8; 3])> = if live_preview_iters > 0 {
+        HashMap::new()
+    } else {
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for _ in 0..threads.min(pairs).max(1) {
+                let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &prev_cursor);
+                hs.push(s.spawn(move || {
+                    let mut loc = Vec::new();
+                    loop {
+                        let k = cur_r.fetch_add(1, Ordering::Relaxed);
+                        if k >= pairs {
+                            break;
+                        }
+                        let pi = pair_start + k;
+                        let (ta, tb, ref bseed, psa, psb, _, _) = sch_r[pi];
+                        let mut b = Battle::from_fixture(
+                            dex,
+                            bseed,
+                            &cat_r.teams[ta].sets,
+                            &cat_r.teams[tb].sets,
+                        )
+                        .unwrap();
+                        b.set_log_enabled(true);
+                        let pa = compute_shared_preview_triple(
+                            dex,
+                            &b,
+                            0,
+                            &cat_r.teams[ta].sets,
+                            pool_r,
+                            preview_iters,
+                            psa,
+                        );
+                        let pb = compute_shared_preview_triple(
+                            dex,
+                            &b,
+                            1,
+                            &cat_r.teams[tb].sets,
+                            pool_r,
+                            preview_iters,
+                            psb,
+                        );
+                        loc.push((pi, (pa, pb)));
                     }
-                    let pi = pair_start + k;
-                    let (ta, tb, ref bseed, psa, psb, _, _) = sch_r[pi];
-                    let mut b = Battle::from_fixture(
-                        dex,
-                        bseed,
-                        &cat_r.teams[ta].sets,
-                        &cat_r.teams[tb].sets,
-                    )
-                    .unwrap();
-                    b.set_log_enabled(true);
-                    let pa = compute_shared_preview_triple(
-                        dex,
-                        &b,
-                        0,
-                        &cat_r.teams[ta].sets,
-                        pool_r,
-                        preview_iters,
-                        psa,
-                    );
-                    let pb = compute_shared_preview_triple(
-                        dex,
-                        &b,
-                        1,
-                        &cat_r.teams[tb].sets,
-                        pool_r,
-                        preview_iters,
-                        psb,
-                    );
-                    loc.push((pi, (pa, pb)));
-                }
-                loc
-            }));
-        }
-        let mut map = HashMap::with_capacity(pairs);
-        for h in hs {
-            for (k, v) in h.join().unwrap() {
-                map.insert(k, v);
+                    loc
+                }));
             }
-        }
-        map
-    });
+            let mut map = HashMap::with_capacity(pairs);
+            for h in hs {
+                for (k, v) in h.join().unwrap() {
+                    map.insert(k, v);
+                }
+            }
+            map
+        })
+    };
 
     struct GOut {
         game_idx: usize,
@@ -587,7 +623,12 @@ fn run_duel(dex: &Dex, args: &[String]) {
                     let gi = pi * 2 + (local_gi % 2);
                     let a_is_p1 = gi % 2 == 0;
                     let (ta, tb, ref bseed, _, _, sp1, sp2) = sch_r[pi];
-                    let (pa, pb) = prev_r[&pi];
+                    let (pa, pb) = if live_preview_iters > 0 {
+                        (None, None)
+                    } else {
+                        let (a, b) = prev_r[&pi];
+                        (Some(a), Some(b))
+                    };
                     let sets1 = &cat_r.teams[ta].sets;
                     let sets2 = &cat_r.teams[tb].sets;
                     let mut b = Battle::from_fixture(dex, bseed, sets1, sets2).unwrap();
@@ -598,8 +639,14 @@ fn run_duel(dex: &Dex, args: &[String]) {
                     } else {
                         (ab.as_str(), aa.as_str())
                     };
-                    let mut p1 = TimedWrap::new(build_arm(spec1, pool_r, sets2, pa, pb, sp1), pa);
-                    let mut p2 = TimedWrap::new(build_arm(spec2, pool_r, sets1, pb, pa, sp2), pb);
+                    let mut p1 = TimedWrap::new(
+                        build_arm(spec1, pool_r, sets2, pa, pb, live_preview_iters, sp1),
+                        pa,
+                    );
+                    let mut p2 = TimedWrap::new(
+                        build_arm(spec2, pool_r, sets1, pb, pa, live_preview_iters, sp2),
+                        pb,
+                    );
                     let res = play_game(dex, &mut b, &mut [&mut p1, &mut p2], max_turns).unwrap();
                     let p1_score = match res {
                         GameResult::Outcome(Outcome::P1Win) => 1.0,
@@ -1078,6 +1125,11 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
     };
     let br_mode = flag("--br-mode").unwrap_or_else(|| "blind".into()); // "blind" | "clairvoyant"
     assert!(br_mode == "blind" || br_mode == "clairvoyant");
+    let def_policy = flag("--def-policy").unwrap_or_else(|| "v5".into()); // "v5" | "fixed243k" | "mix005" | "c08_mix005"
+    assert!(matches!(def_policy.as_str(), "v5" | "fixed243k" | "mix005" | "c08_mix005"));
+    let def_fixed = def_policy == "fixed243k";
+    let def_mix005 = def_policy == "mix005" || def_policy == "c08_mix005";
+    let def_c: f64 = if def_policy == "c08_mix005" { 0.8 } else { 0.4 };
     let catalog_path = flag("--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
     let pair_start: usize = flag("--pair-start").map_or(0, |v| v.parse().unwrap());
     let pairs: usize = flag("--pairs").map_or(8, |v| v.parse().unwrap());
@@ -1089,6 +1141,8 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
     let threads: usize = flag("--threads").map_or(8, |v| v.parse().unwrap()).max(1);
     let max_turns: u16 = flag("--max-turns").map_or(500, |v| v.parse().unwrap());
     let out_path = flag("--out").map(PathBuf::from);
+    let trace_out_path = flag("--trace-out").map(PathBuf::from);
+    let want_trace = trace_out_path.is_some();
 
     let root = repo_root();
     let pool = Arc::new(load_meta_pool(&root.join("data/belief-pool-v3/belief-pool.json")));
@@ -1161,6 +1215,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
         def_mixed_turns: u32,
         pred_top1_hits: u32,
         pred_prob_sum: f64,
+        trace_rows: Vec<Value>,
     }
 
     let total_games = pairs * 2;
@@ -1230,6 +1285,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                     let mut def_mixed_turns = 0u32;
                     let mut pred_top1_hits = 0u32;
                     let mut pred_prob_sum = 0.0f64;
+                    let mut trace_rows: Vec<Value> = Vec::new();
 
                     let mut turn_cap_hit = false;
                     loop {
@@ -1266,7 +1322,8 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                             Vec::new()
                         };
 
-                        // 1. Defender chooses via exact production `policy-v4` (`adaptive 243k`).
+                        // 1. Defender chooses via exact production `policy-v5` (`adaptive 243k`).
+                        let mut def_trace_snap: Option<Value> = None;
                         let def_choice = if !needs[def_side] {
                             None
                         } else if def_legal.len() == 1 {
@@ -1278,7 +1335,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                             let cfg = RmConfig {
                                 iterations: def_cap,
                                 rule: SelRule::Ucb,
-                                c: 0.4,
+                                c: def_c,
                                 settlement: LeafSettlementMode::CfValuePuct,
                                 ..Default::default()
                             };
@@ -1289,12 +1346,52 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 def_side,
                                 rng_def.next(),
                             );
-                            step_adaptive_v4(&mut bs, dex, &bel_def, &obss[def_side], def_cap);
-                            let (_, is_mix) = extract_search_policy(&bs);
+                            let done_def = if def_fixed {
+                                bs.step(dex, &bel_def, &obss[def_side], def_cap)
+                            } else {
+                                step_adaptive_v4(&mut bs, dex, &bel_def, &obss[def_side], def_cap)
+                            };
+                            let (def_dist, is_mix) = extract_search_policy_mode(&bs, def_mix005);
                             if needs[att_side] && att_legal.len() >= 2 && is_mix {
                                 def_mixed_turns += 1;
                             }
-                            Some(bs.best().unwrap_or(def_legal[0]))
+                            let chosen_def = if def_mix005 && is_mix {
+                                sample_dist(&def_dist, &mut rng_def).unwrap_or(def_legal[0])
+                            } else {
+                                bs.best().unwrap_or(def_legal[0])
+                            };
+                            if want_trace && needs[att_side] && att_legal.len() >= 2 {
+                                let acts_lbl: Vec<String> = bs
+                                    .actions()
+                                    .iter()
+                                    .map(|&a| format_choice_short(&b, dex, def_side, a))
+                                    .collect();
+                                let def_acts_v: Vec<Value> = acts_lbl
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, lbl)| {
+                                        json!({"act": lbl, "n": bs.visits()[i], "mean": r4(bs.means()[i])})
+                                    })
+                                    .collect();
+                                let eq_v = bs.bayesian_equilibrium().map(|e| {
+                                    json!({
+                                        "eq_val": r4(e.equilibrium_value),
+                                        "override_val": r4(e.override_value),
+                                        "best_pure": acts_lbl[e.best_pure_action],
+                                        "best_pure_val": r4(e.best_pure_value),
+                                        "policy": acts_lbl.iter().zip(e.policy.iter()).filter(|(_, &p)| p > 1e-4).map(|(a, &p)| (a.clone(), r4(p))).collect::<Vec<_>>(),
+                                        "pure_g": acts_lbl.iter().zip(e.pure_guarantees.iter()).map(|(a, &g)| (a.clone(), r4(g))).collect::<Vec<_>>(),
+                                    })
+                                });
+                                def_trace_snap = Some(json!({
+                                    "def_done": done_def,
+                                    "def_choice": format_choice_short(&b, dex, def_side, chosen_def),
+                                    "def_is_mix": is_mix,
+                                    "def_acts": def_acts_v,
+                                    "def_eq": eq_v,
+                                }));
+                            }
+                            Some(chosen_def)
                         };
 
                         // 2. Attacker chooses via Best Response against fresh-RNG shadow prediction of `policy-v4`!
@@ -1332,7 +1429,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                 let sh_cfg = RmConfig {
                                     iterations: shadow_cap,
                                     rule: SelRule::Ucb,
-                                    c: 0.4,
+                                    c: def_c,
                                     settlement: LeafSettlementMode::CfValuePuct,
                                     ..Default::default()
                                 };
@@ -1358,14 +1455,18 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                     model_b.set_log_enabled(false);
                                     BlindSearch::new(&model_b, dex, sh_cfg, def_side, rng_shadow.next())
                                 };
-                                step_adaptive_v4(
-                                    &mut sh_bs,
-                                    dex,
-                                    &bel_def,
-                                    &obss[def_side],
-                                    shadow_cap,
-                                );
-                                let (dist, _) = extract_search_policy(&sh_bs);
+                                if def_fixed {
+                                    sh_bs.step(dex, &bel_def, &obss[def_side], shadow_cap);
+                                } else {
+                                    step_adaptive_v4(
+                                        &mut sh_bs,
+                                        dex,
+                                        &bel_def,
+                                        &obss[def_side],
+                                        shadow_cap,
+                                    );
+                                }
+                                let (dist, _) = extract_search_policy_mode(&sh_bs, def_mix005);
                                 for (ch, p) in dist {
                                     *pred_map.entry(ch).or_insert(0.0) += p / (n_worlds as f64);
                                 }
@@ -1484,7 +1585,47 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                                         ma.total_cmp(&mb)
                                     })
                                     .unwrap();
-                                Some(bs.actions()[elig_idxs[best_k]])
+                                let chosen_att = bs.actions()[elig_idxs[best_k]];
+                                if want_trace {
+                                    let active_str = |side: usize| -> String {
+                                        b.active_id(side).map_or_else(
+                                            || "none".to_string(),
+                                            |id| {
+                                                let m = &b.sides[side].roster[id.slot as usize];
+                                                let hp = (100 * m.hp.max(0)) / m.maxhp.max(1);
+                                                format!("{}({}%)", dex.species.get(m.species).name, hp)
+                                            },
+                                        )
+                                    };
+                                    let alive_cnt = |side: usize| -> usize { alive_count(&b, side) };
+                                    let br_acts_v: Vec<Value> = (0..k_el)
+                                        .map(|kk| {
+                                            let ch = bs.actions()[elig_idxs[kk]];
+                                            let m = br_w[kk] / f64::from(br_n[kk].max(1));
+                                            json!({"act": format_choice_short(&b, dex, att_side, ch), "n": br_n[kk], "mean": r4(m)})
+                                        })
+                                        .collect();
+                                    let pred_v: Vec<(String, f64)> = pred_dist
+                                        .iter()
+                                        .map(|&(ch, p)| (format_choice_short(&b, dex, def_side, ch), r4(p)))
+                                        .collect();
+                                    trace_rows.push(json!({
+                                        "game_idx": gi,
+                                        "pair_idx": pi,
+                                        "att_is_p1": att_is_p1,
+                                        "turn": b.turn,
+                                        "def_active": active_str(def_side),
+                                        "att_active": active_str(att_side),
+                                        "def_alive": alive_cnt(def_side),
+                                        "att_alive": alive_cnt(att_side),
+                                        "def": def_trace_snap,
+                                        "pred": pred_v,
+                                        "att_choice": format_choice_short(&b, dex, att_side, chosen_att),
+                                        "att_br_val": r4(br_w[best_k] / f64::from(br_n[best_k].max(1))),
+                                        "att_br_acts": br_acts_v,
+                                    }));
+                                }
+                                Some(chosen_att)
                             }
                         };
 
@@ -1513,6 +1654,7 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                         def_mixed_turns,
                         pred_top1_hits,
                         pred_prob_sum,
+                        trace_rows,
                     });
                 }
                 loc
@@ -1550,6 +1692,26 @@ fn run_br_duel(dex: &Dex, args: &[String]) {
                 });
                 serde_json::to_writer(&mut f, &row).unwrap();
                 writeln!(f).unwrap();
+            }
+        }
+        f.flush().unwrap();
+    }
+    if let Some(ref tp) = trace_out_path {
+        if let Some(parent) = tp.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+        }
+        let mut f = BufWriter::new(File::create(tp).unwrap());
+        for pi in pair_start..total_pairs {
+            for gi in [pi * 2, pi * 2 + 1] {
+                let g = &by_idx[&gi];
+                for tr in &g.trace_rows {
+                    let mut row = tr.clone();
+                    row["att_score"] = json!(g.att_score);
+                    serde_json::to_writer(&mut f, &row).unwrap();
+                    writeln!(f).unwrap();
+                }
             }
         }
         f.flush().unwrap();
