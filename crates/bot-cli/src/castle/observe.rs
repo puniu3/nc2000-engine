@@ -146,7 +146,12 @@ pub fn update_seen_foe(
                         sf.status = "fnt".to_string();
                     } else {
                         sf.fainted = false;
-                        sf.status = foe_top.status.clone();
+                        // Castle top table renders both `psn` and `tox` as `毒`; preserve `tox` if known.
+                        if foe_top.status == "psn" && sf.status == "tox" {
+                            // keep sf.status == "tox"
+                        } else {
+                            sf.status = foe_top.status.clone();
+                        }
                     }
                     // Castle EOT deductive item exclusions (mirrors `crates/bot/src/observe.rs:811-860`):
                     // Only run after a completed normal turn that did NOT trigger Castle Turn-Cut
@@ -646,6 +651,8 @@ pub fn build_position_spec(
             ms.hp_num = 0;
             ms.hp_exact = Some(0);
             ms.status = "fnt".to_string();
+        } else if !ms.active && ms.status == "tox" {
+            ms.status = "psn".to_string();
         }
         own_mons.push(ms);
     }
@@ -758,18 +765,22 @@ pub fn build_position_spec(
         let status = if fainted {
             "fnt".to_string()
         } else if top_shows_living_active {
-            battle_turn
-                .map(|bt| bt.sides[foe_side].status.clone())
-                .filter(|s| !s.is_empty() && s != "fnt")
-                .or_else(|| {
-                    sf.map(|s| s.status.clone())
-                        .filter(|s| !s.is_empty() && s != "fnt")
-                })
-                .or_else(|| {
-                    lm.map(|m| m.status.clone())
-                        .filter(|s| !s.is_empty() && s != "fnt")
-                })
-                .unwrap_or_default()
+            // The live top status table is authoritative for the active mon's current status
+            // (including `通常` / healthy after waking up or Berry cure); only preserve `tox`
+            // when the table displays generic `毒` (`psn`).
+            let top_st = battle_turn
+                .map(|bt| bt.sides[foe_side].status.as_str())
+                .unwrap_or("");
+            if top_st == "psn"
+                && (sf.is_some_and(|s| s.status == "tox")
+                    || lm.is_some_and(|m| m.status == "tox"))
+            {
+                "tox".to_string()
+            } else if top_st == "fnt" {
+                String::new()
+            } else {
+                top_st.to_string()
+            }
         } else {
             sf.map(|s| s.status.clone())
                 .filter(|s| !s.is_empty() && s != "fnt")
@@ -862,9 +873,31 @@ pub fn build_position_spec(
                 }
             }
         }
+        // Preserve persistent move-use counts from `seen_foe` even if LLOG fetch failed/truncated.
+        if let Some(s) = sf {
+            if !s.uses.is_empty() {
+                let mut merged_uses: BTreeMap<String, i32> = ms
+                    .uses
+                    .iter()
+                    .map(|u| (u.move_key.clone(), u.n))
+                    .collect();
+                for (mv, &cnt) in &s.uses {
+                    let entry = merged_uses.entry(mv.clone()).or_insert(0);
+                    if cnt > *entry {
+                        *entry = cnt;
+                    }
+                }
+                ms.uses = merged_uses
+                    .into_iter()
+                    .map(|(move_key, n)| UseSpec { move_key, n })
+                    .collect();
+            }
+        }
         if ms.fainted {
             ms.hp_num = 0;
             ms.status = "fnt".to_string();
+        } else if !ms.active && ms.status == "tox" {
+            ms.status = "psn".to_string();
         }
         foe_mons.push(ms);
     }
@@ -973,8 +1006,42 @@ impl PdatMoveExt for crate::castle::html::PdatMove {
 }
 
 fn apply_llog_mon_fields(ms: &mut MonSpec, lm: &crate::castle::llog::LlogMon) {
-    ms.rest = lm.rest;
-    ms.slept = lm.slept;
+    // Move usage persists across switches and faints.
+    ms.uses = lm
+        .uses
+        .iter()
+        .map(|(k, &n)| UseSpec {
+            move_key: k.clone(),
+            n,
+        })
+        .collect();
+    if ms.status == "slp" && !ms.fainted {
+        ms.rest = lm.rest;
+        ms.slept = lm.slept;
+    } else {
+        ms.rest = false;
+        ms.slept = 0;
+    }
+    // Field-only state (boosts, volatiles, locks, transform, toxic counter, companion flags)
+    // can only exist on a living active Pokémon. Guard here so any LLOG vs HTML active mismatch
+    // can never leak stale field state onto a benched or fainted Pokémon.
+    if !ms.active || ms.fainted {
+        ms.tox_counter = None;
+        ms.comp_brn = false;
+        ms.comp_par = false;
+        ms.boosts = [0; 7];
+        ms.volatiles.clear();
+        ms.locked = None;
+        ms.charging = None;
+        ms.must_recharge = false;
+        ms.transformed_into = None;
+        ms.mimic_overlay = None;
+        ms.last_move = None;
+        ms.stall_streak = 0;
+        ms.last_protect_turn = 0;
+        ms.protected_this_turn = false;
+        return;
+    }
     ms.tox_counter = lm.tox_counter;
     ms.comp_brn = lm.comp_brn;
     ms.comp_par = lm.comp_par;
@@ -988,14 +1055,6 @@ fn apply_llog_mon_fields(ms: &mut MonSpec, lm: &crate::castle::llog::LlogMon) {
             move_key: v.move_key.clone(),
             source: v.source,
             counter: v.counter,
-        })
-        .collect();
-    ms.uses = lm
-        .uses
-        .iter()
-        .map(|(k, &n)| UseSpec {
-            move_key: k.clone(),
-            n,
         })
         .collect();
     ms.locked = lm

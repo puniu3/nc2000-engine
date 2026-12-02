@@ -370,6 +370,30 @@ fn stat_key_from_label(label: &str) -> Option<&'static str> {
     }
 }
 
+fn finalize_imported_set(set: &mut PokemonSet) {
+    // Gen 2 Showdown exports often omit `EVs:` or list only non-max stats (e.g. `EVs: 0 Atk`).
+    // Mirror legacy `ps-client.js::normalizeImportedTeam`: pair Gen 2 Special EVs if only one
+    // of `spa`/`spd` was specified, then fill any omitted stat to 255.
+    let evs = set.evs.get_or_insert_with(BTreeMap::new);
+    match (evs.get("spa").copied(), evs.get("spd").copied()) {
+        (Some(v), None) => {
+            evs.insert("spd".to_string(), v);
+        }
+        (None, Some(v)) => {
+            evs.insert("spa".to_string(), v);
+        }
+        _ => {}
+    }
+    for &k in &STAT_KEYS {
+        evs.entry(k.to_string()).or_insert(255);
+    }
+    // Default Happiness to 0 when the set carries Frustration without an explicit `Happiness:` line.
+    if set.happiness.is_none() {
+        let has_frustration = set.moves.iter().any(|m| toid(m) == "frustration");
+        set.happiness = Some(if has_frustration { 0 } else { 255 });
+    }
+}
+
 /// Parse Pokemon Showdown export `.txt` format into `Vec<PokemonSet>`.
 pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, String> {
     let mut teams: Vec<PokemonSet> = Vec::new();
@@ -378,7 +402,8 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            if let Some(set) = cur.take() {
+            if let Some(mut set) = cur.take() {
+                finalize_imported_set(&mut set);
                 teams.push(set);
             }
             continue;
@@ -424,7 +449,7 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
                 level: 50,
                 evs: None,
                 ivs: None,
-                happiness: Some(255),
+                happiness: None,
                 gender,
             });
             continue;
@@ -473,7 +498,8 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
         }
         // Ignore Ability:, Nature:, Shiny:, Tera Type: (Gen 2 canonicalizer handles them)
     }
-    if let Some(set) = cur.take() {
+    if let Some(mut set) = cur.take() {
+        finalize_imported_set(&mut set);
         teams.push(set);
     }
     Ok(teams)
@@ -645,4 +671,35 @@ pub fn unpack_team(packed: &str, dex: &Dex) -> Result<Vec<PokemonSet>, String> {
         return Err("packed team decoded to zero pokemon".to_string());
     }
     Ok(sets)
+}
+
+#[cfg(test)]
+mod showdown_import_tests {
+    use super::*;
+
+    #[test]
+    fn partial_spreads_and_happiness_survive_packing_at_both_set_boundaries() {
+        let dex = crate::assets::load_dex();
+        let cases = [
+            ("EVs: 0 Atk / 7 SpD\n- fRuStRaTiOn", [255, 0, 255, 7, 7, 255], 0),
+            ("EVs: 0 SpA\n- Frustration\nHappiness: 255", [255, 255, 255, 0, 0, 255], 255),
+            ("Happiness: 0\n- Return", [255; 6], 0),
+            ("- Return", [255; 6], 255),
+        ];
+        for (body, expected_evs, happiness) in cases {
+            let subject = format!("Snorlax\n{body}");
+            let control = "Mew\nHappiness: 73\n- Frustration";
+            for (first, second, slot) in [(&*subject, control, 0), (control, &*subject, 1)] {
+                let text = format!("{first}\n  \n\n{second}").replace('\n', "\r\n");
+                let imported = import_showdown_txt(&text, &dex).unwrap();
+                let decoded = unpack_team(&pack_team(&imported), &dex).unwrap();
+                assert_eq!(decoded.len(), 2);
+                let set = &decoded[slot];
+                let evs = set.evs.as_ref().unwrap();
+                assert_eq!(STAT_KEYS.map(|k| evs[k]), expected_evs, "{text}");
+                assert_eq!(set.happiness, Some(happiness), "{text}");
+                assert_eq!(decoded[1 - slot].happiness, Some(73));
+            }
+        }
+    }
 }

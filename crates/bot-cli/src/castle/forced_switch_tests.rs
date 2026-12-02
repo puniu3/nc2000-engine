@@ -740,3 +740,92 @@ fn dropped_post_response_rechecks_room_and_retries_unchanged_input_once() {
     assert_eq!(actions[0], actions[1]);
     assert!(actions[0].contains("ACTION=INPUT") && actions[0].contains("MOVE=W1"));
 }
+
+#[test]
+fn healthy_foe_top_table_clears_stale_rest_after_waking() {
+    let b = Board::new(0, OWN);
+    let log = parse_llog_html(
+        "<P ALIGN=right>ゲンガーを繰り出した</P><HR><P ALIGN=right>ゲンガーの<B>ねむる</B></P>",
+        &b.preview,
+    );
+    assert!(log.sides[1].mons[4].rest);
+    let bt = parse_battle_turn_html(
+        "<TR><TD>ミュウ L50</TD><TD>ゲンガー L50</TD></TR>
+         <TR><TD>HP 100/200</TD><TD>HP 140/140</TD></TR><TR><TD>通常</TD><TD>通常</TD></TR>",
+    );
+    let spec = b.position(&bt, None, &log, false, false);
+    let foe = &spec.sides[1].mons[4];
+    assert_eq!((foe.status.as_str(), foe.rest, foe.slept), ("", false, 0));
+}
+
+#[test]
+fn missing_llog_after_switch_preserves_previously_observed_foe_move_uses() {
+    let b = Board::new(0, OWN);
+    let earlier = parse_llog_html(
+        "<P ALIGN=right>ゲンガーを繰り出した</P><HR><P ALIGN=right>ゲンガーの<B>ねむる</B></P>",
+        &b.preview,
+    );
+    let mut seen: Vec<_> = b.preview[1].iter().map(SeenFoeMon::from_preview).collect();
+    update_seen_foe(&mut seen, &earlier, 1, None, 1, false);
+    assert_eq!(seen[4].uses["rest"], 1);
+
+    // The polling loop parses an empty LLOG when its companion fetch fails.
+    let missing = parse_llog_html("", &b.preview);
+    let bt = parse_battle_turn_html(
+        "<TR><TD>ミュウ L50</TD><TD>ルージュラ L50</TD></TR>
+         <TR><TD>HP 100/200</TD><TD>HP 100/150</TD></TR><TR><TD>通常</TD><TD>通常</TD></TR>",
+    );
+    update_seen_foe(&mut seen, &missing, 1, Some(&bt), 2, false);
+    let spec = build_position_spec(
+        0, 2, "castle-free", &b.sets, &b.preview, Some(&PICK), Some(&bt),
+        None, Some(&missing), &seen, false, false,
+    );
+    let gengar = &spec.sides[1].mons[4];
+    assert!(!gengar.active && gengar.appeared);
+    assert!(gengar.revealed_moves.iter().any(|m| m == "rest"));
+    assert_eq!(gengar.uses.iter().find(|u| u.move_key == "rest").map(|u| u.n), Some(1));
+}
+
+#[test]
+fn stale_field_state_on_exit_preserves_only_persistent_observations() {
+    let b = Board::new(0, OWN);
+    let mut log = parse_llog_html(
+        "<P ALIGN=left>ミュウを繰り出した</P><P ALIGN=right>ゲンガーを繰り出した</P>",
+        &b.preview,
+    );
+    for (side, slot) in [(0, 3), (1, 4)] {
+        let mon = &mut log.sides[side].mons[slot];
+        mon.boosts[0] = 2;
+        mon.last_move = Some("rest".into());
+        mon.uses.insert("rest".into(), 2);
+    }
+    for (own_top, foe_top, hp, status, expected) in [
+        ("ピカチュウ", "ルージュラ", 100, "tox", "psn"),
+        ("ピカチュウ", "ルージュラ", 100, "slp", "slp"),
+        ("ミュウ", "ゲンガー", 0, "slp", "fnt"),
+    ] {
+        for (side, slot) in [(0, 3), (1, 4)] {
+            let mon = &mut log.sides[side].mons[slot];
+            mon.status = status.into();
+            mon.rest = status == "slp";
+            mon.slept = i32::from(mon.rest);
+            mon.tox_counter = (status == "tox").then_some(3);
+        }
+        let bt = parse_battle_turn_html(&format!(
+            "<TR><TD>{own_top} L50</TD><TD>{foe_top} L50</TD></TR>
+             <TR><TD>HP {hp}/200</TD><TD>HP {hp}/200</TD></TR><TR><TD></TD><TD></TD></TR>"
+        ));
+        let spec = b.position(&bt, None, &log, hp == 0, false);
+        spec.check().unwrap();
+        for (side, slot) in [(0, 3), (1, 4)] {
+            let mon = &spec.sides[side].mons[slot];
+            assert_eq!((mon.active, mon.fainted), (hp == 0, hp == 0));
+            assert_eq!(mon.status, expected);
+            assert_eq!((mon.rest, mon.slept), (expected == "slp", i32::from(expected == "slp")));
+            assert_eq!(mon.tox_counter, None);
+            assert_eq!(mon.boosts, [0; 7]);
+            assert_eq!(mon.last_move, None);
+            assert_eq!(mon.uses.iter().find(|u| u.move_key == "rest").map(|u| u.n), Some(2));
+        }
+    }
+}
