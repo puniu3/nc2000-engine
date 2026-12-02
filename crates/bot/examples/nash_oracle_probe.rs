@@ -61,6 +61,8 @@ enum ArmSpec {
         blind: bool,
         opp_pick_smoothing: Option<f64>,
         condition_on_lead: bool,
+        decay_tau: f64,
+        max_turn: u16,
     },
 }
 
@@ -132,6 +134,8 @@ fn parse_arm(spec: &str) -> ArmSpec {
             blind: false,
             opp_pick_smoothing: None,
             condition_on_lead: false,
+            decay_tau: 0.0,
+            max_turn: 0,
         }
     } else if let Some(rest) = spec.strip_prefix("root-do-blind:") {
         ArmSpec::RootDo {
@@ -139,6 +143,8 @@ fn parse_arm(spec: &str) -> ArmSpec {
             blind: true,
             opp_pick_smoothing: None,
             condition_on_lead: false,
+            decay_tau: 0.0,
+            max_turn: 0,
         }
     } else if let Some(rest) = spec.strip_prefix("root-do-opp-lead:") {
         let mut parts = rest.split(',');
@@ -147,10 +153,16 @@ fn parse_arm(spec: &str) -> ArmSpec {
             .expect("root-do-opp-lead:CAP")
             .parse()
             .expect("bad root-do-opp-lead cap");
-        let mut smoothing = 0.15f64;
+        let mut smoothing = 0.35f64;
+        let mut decay_tau = 0.0f64;
+        let mut max_turn = 0u16;
         for kv in parts {
             if let Some(v) = kv.strip_prefix("s=") {
                 smoothing = v.parse().expect("bad s");
+            } else if let Some(v) = kv.strip_prefix("tau=") {
+                decay_tau = v.parse().expect("bad tau");
+            } else if let Some(v) = kv.strip_prefix("mt=") {
+                max_turn = v.parse().expect("bad mt");
             } else if !kv.is_empty() {
                 panic!("unknown root-do-opp-lead option: {kv}");
             }
@@ -160,6 +172,8 @@ fn parse_arm(spec: &str) -> ArmSpec {
             blind: true,
             opp_pick_smoothing: Some(smoothing),
             condition_on_lead: true,
+            decay_tau,
+            max_turn,
         }
     } else if let Some(rest) = spec.strip_prefix("root-do-opp:") {
         let mut parts = rest.split(',');
@@ -181,9 +195,11 @@ fn parse_arm(spec: &str) -> ArmSpec {
             blind: true,
             opp_pick_smoothing: Some(smoothing),
             condition_on_lead: false,
+            decay_tau: 0.0,
+            max_turn: 0,
         }
     } else {
-        panic!("unknown arm spec {spec:?} (expected oracle:D[,opts] | tree:ITERS[,opts] | root-do:CAP | root-do-blind:CAP | root-do-opp:CAP[,s=0.15] | root-do-opp-lead:CAP[,s=0.15])");
+        panic!("unknown arm spec {spec:?} (expected oracle:D[,opts] | tree:ITERS[,opts] | root-do:CAP | root-do-blind:CAP | root-do-opp:CAP[,s=0.15] | root-do-opp-lead:CAP[,s=0.35,tau=4,mt=8])");
     }
 }
 
@@ -329,6 +345,26 @@ fn compute_shared_preview_triple(
     seed: u64,
 ) -> [u8; 3] {
     compute_shared_preview_triple_and_opp_pol(dex, b, side, own_sets, pool, iters, false, seed).0
+}
+
+/// Effective smoothing at battle `turn` (`>= 1`) under optional turn cutoff `max_turn`
+/// and exponential decay `decay_tau` toward uniform (`s -> 1.0`). Returns `None` once
+/// the Turn-0 prior should be retired (reverting cleanly to bit-identical uniform `blind`).
+#[inline]
+fn effective_opp_smoothing(s0: f64, turn: u16, decay_tau: f64, max_turn: u16) -> Option<f64> {
+    if max_turn > 0 && turn > max_turn {
+        return None;
+    }
+    let s = if decay_tau > 0.0 && turn > 1 {
+        1.0 - (1.0 - s0) * (-f64::from(turn - 1) / decay_tau).exp()
+    } else {
+        s0
+    };
+    if s >= 0.995 {
+        None
+    } else {
+        Some(s.clamp(0.0, 1.0))
+    }
 }
 
 /// Exact Bayes conditioning of a 60-action canonical preview policy on the publicly revealed
@@ -570,27 +606,33 @@ impl PlayerRuntime {
             return (legal[0], vec![(legal[0], 1.0)]);
         }
         let is_blind = matches!(self.spec, ArmSpec::RootDo { blind: true, .. });
-        let (opp_smoothing, cond_lead) = match self.spec {
+        let (opp_smoothing, cond_lead, decay_tau, max_turn) = match self.spec {
             ArmSpec::RootDo {
                 opp_pick_smoothing,
                 condition_on_lead,
+                decay_tau,
+                max_turn,
                 ..
-            } => (opp_pick_smoothing, condition_on_lead),
-            _ => (None, false),
+            } => (opp_pick_smoothing, condition_on_lead, decay_tau, max_turn),
+            _ => (None, false, 0.0, 0),
         };
         self.bel.sync(dex, obs);
         if is_blind {
-            if let (Some(sm), Some(ref pol)) = (opp_smoothing, &self.opp_pol60) {
+            if let (Some(sm0), Some(ref pol)) = (opp_smoothing, &self.opp_pol60) {
                 if cond_lead {
-                    if let Some(lead) = self.opp_lead_1based {
-                        if let Some(cond_pol) = condition_opp_pol60_on_lead(pol, lead, 0.05) {
-                            self.bel.condition_canonical_pick_policy(&cond_pol, sm, obs);
-                        } else {
-                            self.bel.clear_pick_draws();
+                    if let Some(sm) = effective_opp_smoothing(sm0, b.turn, decay_tau, max_turn) {
+                        if let Some(lead) = self.opp_lead_1based {
+                            if let Some(cond_pol) = condition_opp_pol60_on_lead(pol, lead, 0.05) {
+                                self.bel.condition_canonical_pick_policy(&cond_pol, sm, obs);
+                            } else {
+                                self.bel.clear_pick_draws();
+                            }
                         }
+                    } else {
+                        self.bel.clear_pick_draws();
                     }
                 } else {
-                    self.bel.condition_canonical_pick_policy(pol, sm, obs);
+                    self.bel.condition_canonical_pick_policy(pol, sm0, obs);
                 }
             }
         } else if let Some(op) = one_hot_preview_policy(opp_pick) {
@@ -676,6 +718,8 @@ fn run_duel(dex: &Dex, args: &[String]) {
     let pairs: usize = flag_val(args, "--pairs").map_or(16, |v| v.parse().unwrap());
     let preview_iters: u32 = flag_val(args, "--preview-iters").map_or(27_000, |v| v.parse().unwrap());
     let live_preview = args.iter().any(|a| a == "--live-preview");
+    let pick_source = flag_val(args, "--pick-source").unwrap_or_else(|| "live".into());
+    assert!(matches!(pick_source.as_str(), "live" | "ucb27k" | "random"));
     let seed: u64 = flag_val(args, "--seed").map_or(2026120201, |v| v.parse().unwrap());
     let threads: usize = flag_val(args, "--threads").map_or(8, |v| v.parse().unwrap()).max(1);
     let max_turns: u16 = flag_val(args, "--max-turns").map_or(250, |v| v.parse().unwrap());
@@ -692,7 +736,8 @@ fn run_duel(dex: &Dex, args: &[String]) {
     let previews: Vec<([u8; 3], [u8; 3], Option<Vec<f64>>, Option<Vec<f64>>)> = std::thread::scope(|s| {
         let mut hs = Vec::new();
         for _ in 0..threads.min(pairs).max(1) {
-            let (cat_r, pool_r, sch_r, cur_r) = (&catalog, &pool, &scheds, &prev_cursor);
+            let (cat_r, pool_r, sch_r, cur_r, ps_r) =
+                (&catalog, &pool, &scheds, &prev_cursor, &pick_source);
             hs.push(s.spawn(move || {
                 let mut loc = Vec::new();
                 loop {
@@ -710,7 +755,7 @@ fn run_duel(dex: &Dex, args: &[String]) {
                     )
                     .unwrap();
                     b.set_log_enabled(true);
-                    let (pa, op_a) = compute_shared_preview_triple_and_opp_pol(
+                    let (mut pa, op_a) = compute_shared_preview_triple_and_opp_pol(
                         dex,
                         &b,
                         0,
@@ -720,7 +765,7 @@ fn run_duel(dex: &Dex, args: &[String]) {
                         live_preview,
                         psa,
                     );
-                    let (pb, op_b) = compute_shared_preview_triple_and_opp_pol(
+                    let (mut pb, op_b) = compute_shared_preview_triple_and_opp_pol(
                         dex,
                         &b,
                         1,
@@ -730,6 +775,38 @@ fn run_duel(dex: &Dex, args: &[String]) {
                         live_preview,
                         psb,
                     );
+                    if ps_r == "ucb27k" {
+                        pa = compute_shared_preview_triple(
+                            dex,
+                            &b,
+                            0,
+                            &cat_r.teams[ta].sets,
+                            pool_r,
+                            27_000,
+                            psa ^ 0x55AA_1234,
+                        );
+                        pb = compute_shared_preview_triple(
+                            dex,
+                            &b,
+                            1,
+                            &cat_r.teams[tb].sets,
+                            pool_r,
+                            27_000,
+                            psb ^ 0x55AA_5678,
+                        );
+                    } else if ps_r == "random" {
+                        let mut pr0 = SplitMix64::new(psa ^ 0xCAFE_1111);
+                        let mut pr1 = SplitMix64::new(psb ^ 0xCAFE_2222);
+                        let mut b0 = b.clone();
+                        let c0 = b0.legal_choices(dex, 0);
+                        let c1 = b0.legal_choices(dex, 1);
+                        if let Some(SearchChoice::Team(t)) = c0.get(pr0.below(c0.len().max(1))).copied() {
+                            pa = t;
+                        }
+                        if let Some(SearchChoice::Team(t)) = c1.get(pr1.below(c1.len().max(1))).copied() {
+                            pb = t;
+                        }
+                    }
                     loc.push((k, (pa, pb, op_a, op_b)));
                 }
                 loc
@@ -2484,6 +2561,480 @@ fn run_nested_audit(dex: &Dex, args: &[String]) {
     );
 }
 
+/// Exact L133 Trigger-Conditioned Maximal-Coupling CRN Counterfactual evaluator
+/// (`BOT-STRENGTH-HANDOFF.md` §5):
+/// Plays `games` real `root-do-blind:243k` games with live `720k` `SteppedCfPreview`,
+/// filters strictly on pre-outcome policy shift `tv >= tv_min` on hidden-bench turns,
+/// evaluates only `supp(p_+) U supp(p_-)` via paired CRN `cont_cap` continuations against
+/// the exact simultaneous opponent policy, and reports game-cluster-robust SEs and
+/// first-order full-game Elo impact.
+fn run_l133_cf(dex: &Dex, args: &[String]) {
+    let catalog_path =
+        flag_val(args, "--catalog").unwrap_or_else(|| "data/team-pool-v4/team-pool.json".into());
+    let smoothing: f64 = flag_val(args, "--smoothing").map_or(0.35, |v| v.parse().unwrap());
+    let decay_tau: f64 = flag_val(args, "--decay-tau").map_or(0.0, |v| v.parse().unwrap());
+    let max_turn: u16 = flag_val(args, "--max-turn").map_or(0, |v| v.parse().unwrap());
+    let game_start: usize = flag_val(args, "--game-start").map_or(0, |v| v.parse().unwrap());
+    let games: usize = flag_val(args, "--games").map_or(32, |v| v.parse().unwrap());
+    let battle_cap: u32 = flag_val(args, "--battle-cap").map_or(BATTLE_CAP, |v| v.parse().unwrap());
+    let preview_iters: u32 = flag_val(args, "--preview-iters").map_or(720_000, |v| v.parse().unwrap());
+    let pick_source = flag_val(args, "--pick-source").unwrap_or_else(|| "live".into());
+    assert!(matches!(pick_source.as_str(), "live" | "ucb27k" | "random"));
+    let tv_min: f64 = flag_val(args, "--tv-min").map_or(0.02, |v| v.parse().unwrap());
+    let cf_k: usize = flag_val(args, "--cf-k").map_or(16, |v| v.parse().unwrap());
+    let cont_cap: u32 = flag_val(args, "--cont-cap").map_or(27_000, |v| v.parse().unwrap());
+    let seed: u64 = flag_val(args, "--seed").map_or(2026120277, |v| v.parse().unwrap());
+    let threads: usize = flag_val(args, "--threads").map_or(8, |v| v.parse().unwrap()).max(1);
+    let out_path = flag_val(args, "--out").map(PathBuf::from);
+
+    let root = repo_root();
+    let pool = Arc::new(load_meta_pool(&root.join("data/belief-pool-v3/belief-pool.json")));
+    let total_games = game_start + games;
+    let (catalog, scheds) = load_catalog_and_schedule(&catalog_path, total_games, seed);
+    let t0 = Instant::now();
+
+    struct GameCfOut {
+        game_idx: usize,
+        total_decisions: u32,
+        hidden_decisions: u32,
+        triggers: u32,
+        tv_trig_sum: f64,
+        tv_skip_sum: f64,
+        weighted_delta_sum: f64,
+        cond_deltas: Vec<(f64, f64)>, // (tv, delta_cond)
+    }
+
+    let cursor = AtomicUsize::new(0);
+    let results: Vec<GameCfOut> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(games).max(1) {
+            let (cat_r, pool_r, sch_r, cur_r, ps_r) =
+                (&catalog, &pool, &scheds, &cursor, &pick_source);
+            hs.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                loop {
+                    let k = cur_r.fetch_add(1, Ordering::Relaxed);
+                    if k >= games {
+                        break;
+                    }
+                    let gi = game_start + k;
+                    let (ta, tb, ref bseed, psa, psb, sp1, sp2) = sch_r[gi];
+                    let sets = [&cat_r.teams[ta].sets, &cat_r.teams[tb].sets];
+                    let mut b = Battle::from_fixture(dex, bseed, sets[0], sets[1]).unwrap();
+                    b.set_log_enabled(true);
+
+                    let (mut pa, op_a) = compute_shared_preview_triple_and_opp_pol(
+                        dex,
+                        &b,
+                        0,
+                        sets[0],
+                        pool_r,
+                        preview_iters,
+                        true,
+                        psa,
+                    );
+                    let (mut pb, op_b) = compute_shared_preview_triple_and_opp_pol(
+                        dex,
+                        &b,
+                        1,
+                        sets[1],
+                        pool_r,
+                        preview_iters,
+                        true,
+                        psb,
+                    );
+                    if ps_r == "ucb27k" {
+                        pa = compute_shared_preview_triple(dex, &b, 0, sets[0], pool_r, 27_000, psa ^ 0x55AA_1234);
+                        pb = compute_shared_preview_triple(dex, &b, 1, sets[1], pool_r, 27_000, psb ^ 0x55AA_5678);
+                    } else if ps_r == "random" {
+                        let mut pr0 = SplitMix64::new(psa ^ 0xCAFE_1111);
+                        let mut pr1 = SplitMix64::new(psb ^ 0xCAFE_2222);
+                        let mut b0 = b.clone();
+                        let c0 = b0.legal_choices(dex, 0);
+                        let c1 = b0.legal_choices(dex, 1);
+                        if let Some(SearchChoice::Team(t)) = c0.get(pr0.below(c0.len().max(1))).copied() {
+                            pa = t;
+                        }
+                        if let Some(SearchChoice::Team(t)) = c1.get(pr1.below(c1.len().max(1))).copied() {
+                            pb = t;
+                        }
+                    }
+
+                    let (mut lp0, mut obs0) =
+                        LocalPlayer::new_with_own_sets(&b, dex, 0, sets[0].clone()).unwrap();
+                    let (mut lp1, mut obs1) =
+                        LocalPlayer::new_with_own_sets(&b, dex, 1, sets[1].clone()).unwrap();
+                    lp0.observe(&b, dex, &mut obs0).unwrap();
+                    lp1.observe(&b, dex, &mut obs1).unwrap();
+                    let mut bel0 = Belief::new(dex, pool_r, &obs0);
+                    let mut bel1 = Belief::new(dex, pool_r, &obs1);
+                    bel0.sync(dex, &obs0);
+                    bel1.sync(dex, &obs1);
+
+                    b.apply_choices(dex, [Some(SearchChoice::Team(pa)), Some(SearchChoice::Team(pb))])
+                        .unwrap();
+
+                    let opp_leads = [pb[0], pa[0]]; // publicly revealed on Turn 1
+                    let cond_pols = [
+                        op_a.as_deref()
+                            .and_then(|p| condition_opp_pol60_on_lead(p, opp_leads[0], 0.05)),
+                        op_b.as_deref()
+                            .and_then(|p| condition_opp_pol60_on_lead(p, opp_leads[1], 0.05)),
+                    ];
+
+                    let mut lps = [lp0, lp1];
+                    let mut obss = [obs0, obs1];
+                    let mut bels = [bel0, bel1];
+                    let mut rngs = [SplitMix64::new(sp1), SplitMix64::new(sp2)];
+
+                    let mut total_decisions = 0u32;
+                    let mut hidden_decisions = 0u32;
+                    let mut triggers = 0u32;
+                    let mut tv_trig_sum = 0.0f64;
+                    let mut tv_skip_sum = 0.0f64;
+                    let mut weighted_delta_sum = 0.0f64;
+                    let mut cond_deltas = Vec::new();
+
+                    while b.outcome().is_none() && b.turn < 250 {
+                        if max_turn > 0 && b.turn > max_turn {
+                            break;
+                        }
+                        let needs = b.needs_choice();
+                        if !needs[0] && !needs[1] {
+                            break;
+                        }
+                        for side in 0..2 {
+                            lps[side].observe(&b, dex, &mut obss[side]).unwrap();
+                            bels[side].sync(dex, &obss[side]);
+                        }
+                        // Exact early exit once both sides have revealed all 3 opponent mons
+                        // (zero further triggers possible).
+                        let rev0 = obss[0].mons().iter().filter(|m| m.appeared).count();
+                        let rev1 = obss[1].mons().iter().filter(|m| m.appeared).count();
+                        if rev0 >= 3 && rev1 >= 3 {
+                            break;
+                        }
+                        let leg0 = if needs[0] { b.legal_choices(dex, 0) } else { Vec::new() };
+                        let leg1 = if needs[1] { b.legal_choices(dex, 1) } else { Vec::new() };
+                        let legs = [&leg0, &leg1];
+
+                        // Step 1: Compute baseline `blind` policies for both sides.
+                        let mut base_pols: [Vec<(SearchChoice, f64)>; 2] = [Vec::new(), Vec::new()];
+                        let mut base_choices: [Option<SearchChoice>; 2] = [None, None];
+                        let mut dec_seeds = [0u64; 2];
+
+                        for side in 0..2 {
+                            if !needs[side] {
+                                continue;
+                            }
+                            if legs[side].len() <= 1 {
+                                base_choices[side] = legs[side].first().copied();
+                                if let Some(c) = base_choices[side] {
+                                    base_pols[side] = vec![(c, 1.0)];
+                                }
+                                continue;
+                            }
+                            total_decisions += 1;
+                            let dseed = rngs[side].next();
+                            dec_seeds[side] = dseed;
+                            let mut pos_rng = SplitMix64::new(dseed ^ 0x1111_2222);
+                            let pos = lps[side]
+                                .position(dex, &mut bels[side], &obss[side], &mut pos_rng)
+                                .unwrap();
+                            let cfg = RmConfig {
+                                iterations: battle_cap,
+                                rule: SelRule::Ucb,
+                                c: 0.4,
+                                settlement: LeafSettlementMode::CfValuePuct,
+                                ..Default::default()
+                            };
+                            let mut bs = BlindSearch::from_observation(&pos, dex, cfg, side, dseed);
+                            let res = bs.run_root_double_oracle(
+                                dex,
+                                &bels[side],
+                                &obss[side],
+                                RootDoConfig::for_budget(battle_cap),
+                            );
+                            base_choices[side] = Some(res.choice);
+                            base_pols[side] = res.policy;
+                        }
+
+                        // Step 2: On each side with hidden opponent bench (`appeared < 3`) and
+                        // an active lead-conditioned `opp_pol`, run counterfactual `opp_lead(s)`
+                        // with the EXACT same `dseed` and evaluate `supp(p_+) U supp(p_-)` via CRN!
+                        for side in 0..2 {
+                            if !needs[side] || legs[side].len() <= 1 {
+                                continue;
+                            }
+                            let revealed_opp = obss[side]
+                                .mons()
+                                .iter()
+                                .filter(|m| m.appeared)
+                                .count();
+                            if revealed_opp >= 3 {
+                                continue;
+                            }
+                            hidden_decisions += 1;
+                            let Some(eff_sm) =
+                                effective_opp_smoothing(smoothing, b.turn, decay_tau, max_turn)
+                            else {
+                                continue;
+                            };
+                            let Some(ref cpol) = cond_pols[side] else {
+                                continue;
+                            };
+                            let dseed = dec_seeds[side];
+                            let mut bel_after = Belief::new(dex, pool_r, &obss[side]);
+                            bel_after.sync(dex, &obss[side]);
+                            bel_after.condition_canonical_pick_policy(cpol, eff_sm, &obss[side]);
+
+                            let mut pos_rng = SplitMix64::new(dseed ^ 0x1111_2222);
+                            let pos = lps[side]
+                                .position(dex, &mut bel_after, &obss[side], &mut pos_rng)
+                                .unwrap();
+                            let cfg = RmConfig {
+                                iterations: battle_cap,
+                                rule: SelRule::Ucb,
+                                c: 0.4,
+                                settlement: LeafSettlementMode::CfValuePuct,
+                                ..Default::default()
+                            };
+                            let mut bs = BlindSearch::from_observation(&pos, dex, cfg, side, dseed);
+                            let res_after = bs.run_root_double_oracle(
+                                dex,
+                                &bel_after,
+                                &obss[side],
+                                RootDoConfig::for_budget(battle_cap),
+                            );
+                            let pol_before = &base_pols[side];
+                            let pol_after = &res_after.policy;
+                            let tv = policy_l1_tv(pol_after, pol_before);
+                            if tv < tv_min {
+                                tv_skip_sum += tv;
+                                continue;
+                            }
+                            triggers += 1;
+                            tv_trig_sum += tv;
+
+                            // Build exact maximal-coupling residual distributions `p_+` and `p_-`.
+                            let mut all_acts: Vec<SearchChoice> = Vec::new();
+                            for &(c, _) in pol_after.iter().chain(pol_before.iter()) {
+                                if !all_acts.contains(&c) {
+                                    all_acts.push(c);
+                                }
+                            }
+                            let mut p_plus: Vec<(SearchChoice, f64)> = Vec::new();
+                            let mut p_minus: Vec<(SearchChoice, f64)> = Vec::new();
+                            let mut eval_acts: Vec<SearchChoice> = Vec::new();
+                            for &c in &all_acts {
+                                let pa_c = pol_after.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or(0.0);
+                                let pb_c = pol_before.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or(0.0);
+                                if pa_c > pb_c + 1e-9 {
+                                    p_plus.push((c, (pa_c - pb_c) / tv));
+                                    eval_acts.push(c);
+                                } else if pb_c > pa_c + 1e-9 {
+                                    p_minus.push((c, (pb_c - pa_c) / tv));
+                                    eval_acts.push(c);
+                                }
+                            }
+
+                            // Paired CRN continuations across `eval_acts` against exact simultaneous `opp_pol`.
+                            let opp = 1 - side;
+                            let opp_pol = &base_pols[opp];
+                            let mut act_scores = vec![0.0f64; eval_acts.len()];
+                            let mut crn_rng = SplitMix64::new(
+                                dseed ^ (u64::from(b.turn) << 32) ^ 0xC0FF_EE13_3001,
+                            );
+                            let obs_pair_base = [Observer::new(&b, 0), Observer::new(&b, 1)];
+                            let sets_owned = [sets[0].clone(), sets[1].clone()];
+                            let picks = [pa, pb];
+                            for ck in 0..cf_k {
+                                let opp_act = if needs[opp] {
+                                    sample_dist(opp_pol, &mut crn_rng)
+                                        .or_else(|| legs[opp].first().copied())
+                                } else {
+                                    None
+                                };
+                                let gseed = crn_rng.next()
+                                    ^ (ck as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                for (ai, &my_act) in eval_acts.iter().enumerate() {
+                                    let mut sim = b.clone();
+                                    sim.reseed(gseed);
+                                    let mut chs = [None, None];
+                                    chs[side] = Some(my_act);
+                                    chs[opp] = opp_act;
+                                    sim.apply_choices(dex, chs).unwrap();
+                                    // Finish game with fast blind `cont_cap` continuation (open-picks
+                                    // `run_crn_continuation_game` continuation values are unbiased and
+                                    // fast; we run symmetric `cont_cap` on both sides).
+                                    let mut cont_rng = SplitMix64::new(gseed ^ 0xCAFE_BABE_1234_5678);
+                                    let mut obss_c = [obs_pair_base[0].clone(), obs_pair_base[1].clone()];
+                                    obss_c[0].observe(&sim, dex);
+                                    obss_c[1].observe(&sim, dex);
+                                    let mut bels_c = [
+                                        Belief::pinned_from_sets(dex, "open", &sets_owned[1], &obss_c[0]).unwrap(),
+                                        Belief::pinned_from_sets(dex, "open", &sets_owned[0], &obss_c[1]).unwrap(),
+                                    ];
+                                    while sim.outcome().is_none() && sim.turn < 250 {
+                                        let ns = sim.needs_choice();
+                                        if !ns[0] && !ns[1] {
+                                            break;
+                                        }
+                                        let mut cs = [None, None];
+                                        for s2 in 0..2 {
+                                            if !ns[s2] {
+                                                continue;
+                                            }
+                                            let lg = sim.legal_choices(dex, s2);
+                                            if lg.len() <= 1 {
+                                                cs[s2] = lg.first().copied();
+                                                continue;
+                                            }
+                                            obss_c[s2].observe(&sim, dex);
+                                            bels_c[s2].sync(dex, &obss_c[s2]);
+                                            if let Some(op) = one_hot_preview_policy(picks[1 - s2]) {
+                                                bels_c[s2].condition_canonical_pick_policy(&op, 0.0, &obss_c[s2]);
+                                            }
+                                            let ccfg = RmConfig {
+                                                iterations: cont_cap,
+                                                rule: SelRule::Ucb,
+                                                c: 0.4,
+                                                settlement: LeafSettlementMode::CfValuePuct,
+                                                ..Default::default()
+                                            };
+                                            let mut cbs = BlindSearch::new(&sim, dex, ccfg, s2, cont_rng.next());
+                                            cbs.step(dex, &bels_c[s2], &obss_c[s2], cont_cap);
+                                            cs[s2] = Some(cbs.best().unwrap_or(lg[0]));
+                                        }
+                                        sim.apply_choices(dex, cs).unwrap();
+                                    }
+                                    act_scores[ai] += outcome_score_for_side(sim.outcome(), side);
+                                }
+                            }
+                            for sc in &mut act_scores {
+                                *sc /= cf_k.max(1) as f64;
+                            }
+                            let ev_plus: f64 = p_plus
+                                .iter()
+                                .map(|&(c, w)| {
+                                    let idx = eval_acts.iter().position(|&x| x == c).unwrap();
+                                    w * act_scores[idx]
+                                })
+                                .sum();
+                            let ev_minus: f64 = p_minus
+                                .iter()
+                                .map(|&(c, w)| {
+                                    let idx = eval_acts.iter().position(|&x| x == c).unwrap();
+                                    w * act_scores[idx]
+                                })
+                                .sum();
+                            let delta_cond = ev_plus - ev_minus;
+                            weighted_delta_sum += tv * delta_cond;
+                            cond_deltas.push((tv, delta_cond));
+                        }
+
+                        b.apply_choices(dex, base_choices).unwrap();
+                    }
+
+                    loc.push(GameCfOut {
+                        game_idx: gi,
+                        total_decisions,
+                        hidden_decisions,
+                        triggers,
+                        tv_trig_sum,
+                        tv_skip_sum,
+                        weighted_delta_sum,
+                        cond_deltas,
+                    });
+                }
+                loc
+            }));
+        }
+        let mut all = Vec::with_capacity(games);
+        for h in hs {
+            all.extend(h.join().unwrap());
+        }
+        all.sort_by_key(|g| g.game_idx);
+        all
+    });
+
+    if let Some(ref p) = out_path {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut w = BufWriter::new(File::create(p).expect("create --out"));
+        for g in &results {
+            writeln!(
+                w,
+                "{}",
+                json!({
+                    "game_idx": g.game_idx,
+                    "total_decisions": g.total_decisions,
+                    "hidden_decisions": g.hidden_decisions,
+                    "triggers": g.triggers,
+                    "tv_trig_sum": r4(g.tv_trig_sum),
+                    "tv_skip_sum": r4(g.tv_skip_sum),
+                    "weighted_delta_sum": r4(g.weighted_delta_sum),
+                })
+            )
+            .unwrap();
+        }
+    }
+
+    let n_g = results.len().max(1) as f64;
+    let tot_dec: u32 = results.iter().map(|g| g.total_decisions).sum();
+    let hid_dec: u32 = results.iter().map(|g| g.hidden_decisions).sum();
+    let trigs: u32 = results.iter().map(|g| g.triggers).sum();
+    let tv_trig: f64 = results.iter().map(|g| g.tv_trig_sum).sum();
+    let tv_skip: f64 = results.iter().map(|g| g.tv_skip_sum).sum();
+    // First-order full-game win-rate impact per player-game = sum(tv * delta_cond) / (2 * N).
+    let per_game_wr: Vec<f64> = results.iter().map(|g| 0.5 * g.weighted_delta_sum).collect();
+    let full_wr_delta = per_game_wr.iter().sum::<f64>() / n_g;
+    let var_g = if per_game_wr.len() > 1 {
+        per_game_wr
+            .iter()
+            .map(|&x| (x - full_wr_delta).powi(2))
+            .sum::<f64>()
+            / ((per_game_wr.len() - 1) as f64)
+    } else {
+        0.0
+    };
+    let full_se = (var_g / n_g).sqrt();
+    let z = if full_se > 1e-12 { full_wr_delta / full_se } else { 0.0 };
+    // First-order Elo scale near 50%: dElo/dWR = 400 / (0.25 * ln(10)) = 694.87 Elo per 1.0 WR.
+    let elo_scale = 400.0 / (0.25 * 10.0f64.ln());
+    let delta_cond_tv_weighted = if tv_trig > 1e-12 {
+        results.iter().map(|g| g.weighted_delta_sum).sum::<f64>() / tv_trig
+    } else {
+        0.0
+    };
+    let skip_bound_elo = (0.5 * tv_skip / n_g) * elo_scale;
+
+    println!(
+        "{}",
+        json!({
+            "cmd": "l133-cf",
+            "catalog": catalog_path,
+            "smoothing": smoothing,
+            "pick_source": pick_source,
+            "games": results.len(),
+            "total_decisions": tot_dec,
+            "hidden_decisions": hid_dec,
+            "triggers": trigs,
+            "trig_rate_all": r4(f64::from(trigs) / f64::from(tot_dec.max(1))),
+            "trig_rate_hidden": r4(f64::from(trigs) / f64::from(hid_dec.max(1))),
+            "delta_cond_tv_pp": r4(delta_cond_tv_weighted * 100.0),
+            "full_wr_delta_pp": r4(full_wr_delta * 100.0),
+            "full_se_pp": r4(full_se * 100.0),
+            "full_elo": r4(full_wr_delta * elo_scale),
+            "full_elo_se": r4(full_se * elo_scale),
+            "z": r4(z),
+            "skip_tv_bound_elo": r4(skip_bound_elo),
+            "wall_s": r4(t0.elapsed().as_secs_f64()),
+        })
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dex = load_dex();
@@ -2492,8 +3043,9 @@ fn main() {
         Some("br-duel") => run_br_duel(&dex, &args[1..]),
         Some("audit") => run_audit(&dex, &args[1..]),
         Some("nested-audit") => run_nested_audit(&dex, &args[1..]),
+        Some("l133-cf") => run_l133_cf(&dex, &args[1..]),
         other => {
-            panic!("unknown subcommand {other:?} (expected duel | br-duel | audit | nested-audit)");
+            panic!("unknown subcommand {other:?} (expected duel | br-duel | audit | nested-audit | l133-cf)");
         }
     }
 }
