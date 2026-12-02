@@ -17,4 +17,4 @@ Keep literal epoch values in code only (do not hardcode them in docs):
 ## 3. Architectural Boundary Discipline
 
 - **Single observation core**: All Gen 2 / Castle battle tracking and belief rules live in `crates/bot` (`ProtocolAgent`, `ProtocolTracker`, `Observer`, `Belief`). Do NOT duplicate battle mechanics or state machines in `crates/bot-cli/src/castle/`.
-- **Playing-strength & source hygiene**: Consult [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md) and live code under `crates/`; do NOT consult gitignored local scratch/archive directories (`findings/`, `tmp/`, `.git/sota/`).
+- **Playing-strength & source hygiene**: Consult [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md) and live code under `crates/`; do NOT search or consult gitignored local scratch/archive directories (`archive/`, `findings/`, `tmp/`, `.git/sota/`).

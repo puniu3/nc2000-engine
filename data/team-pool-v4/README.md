@@ -1,13 +1,13 @@
 # `team-pool-v4` (Curated 10-Shell Equal-Weight Strong Generalist Bot Pool & Preserved 32-Shell Environment Knowledge)
 
-Generated deterministically from committed repo sources ([`data/team-pool-v3/team-pool.json`](../team-pool-v3/team-pool.json) and [`docs/reports/policy-v4-strong-pool-variants.json`](../../docs/reports/policy-v4-strong-pool-variants.json)).
+Generated deterministically from `team-pool-v3` (archived) and [`docs/reports/policy-v4-strong-pool-variants.json`](../../docs/reports/policy-v4-strong-pool-variants.json).
 
 ## Product Architecture
 
 Rather than shipping brittle self-play exact-Nash support weights (where narrow specialist assassins such as `rental-cban-13` can enter at 2% solely to counter one shell, and marginal support weights swing sharply with self-play meta composition), `team-pool-v4` cleanly separates **the bot's playable strong pool** from **metagame environment knowledge**:
 
 - **Bot Playable Pool**: [`data/team-pool-v4/team-pool.json`](./team-pool.json) and matching [`data/team-pool-v4/flagship-mixture.json`](./flagship-mixture.json) — **10 broadly strong NC2000 generalist shells** drawn with **equal probability (`1/10 = 10.0%` per shell, `15` total teams, exact weight sum `1.000000`)**. Every shell in this pool is empirically verified broadly strong under production **`policy-v4`** (`CF-V_net v3` 192-dim PUCT adaptive `243k` + `SteppedCfPreview 720k` [`65%` `128i/128t1` `Present19` `TrajCalib`], `c = 0.4`, strict `NASH_PREVIEW_CACHE=0` LIVE). Targeted **low-poison `6/6`-same-item camouflage** is applied **exclusively** to the 4 shells where shared-seed CRN proved net positive rent without weak-twin drag; 3 shells deploy CRN-verified upgraded singletons where camouflage proved null or negative; 3 shells preserve their verified clean bases.
-- **Preserved 32-Shell Environment Knowledge**: [`data/team-pool-v4/environment-pool-32.json`](./environment-pool-32.json) preserves all **32 pairwise-distinct baseline shells (`33` teams)** intact (retaining all 22 cut shells — including narrow specialist `rental-cban-13` and lower-tier archetypes — as permanent metagame evaluation knowledge alongside untouched [`data/belief-pool-v3/`](../belief-pool-v3/) and [`data/team-pool-v3/`](../team-pool-v3/)).
+- **Preserved 32-Shell Environment Knowledge**: [`data/team-pool-v4/environment-pool-32.json`](./environment-pool-32.json) preserves all **32 pairwise-distinct baseline shells (`33` teams)** intact (retaining all 22 cut shells — including narrow specialist `rental-cban-13` and lower-tier archetypes — as permanent metagame evaluation knowledge alongside untouched [`data/belief-pool-v3/`](../belief-pool-v3/)).
 
 Full experimental evidence:
 - **51,556-Game `policy-v4` Camouflage, Poison-Pill Optimization & 10-Shell Strong Pool Certification**: [`docs/reports/policy-v4-strong-pool-camo.md`](../../docs/reports/policy-v4-strong-pool-camo.md)

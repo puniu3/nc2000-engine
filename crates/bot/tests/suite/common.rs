@@ -36,11 +36,6 @@ pub fn belief_pool_v3() -> &'static MetaPool {
     POOL.get_or_init(|| load_meta_pool(&repo_root().join("data/belief-pool-v3/belief-pool.json")))
 }
 
-pub fn team_pool_v2() -> &'static MetaPool {
-    static POOL: OnceLock<MetaPool> = OnceLock::new();
-    POOL.get_or_init(|| load_meta_pool(&repo_root().join("data/team-pool-v2/team-pool.json")))
-}
-
 pub fn corpus_json_values() -> &'static [(String, Value)] {
     static CORPUS: OnceLock<Vec<(String, Value)>> = OnceLock::new();
     CORPUS.get_or_init(|| {

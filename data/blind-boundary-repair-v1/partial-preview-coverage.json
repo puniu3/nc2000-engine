@@ -1,9 +1,0 @@
-{
-  "matchups": 1089,
-  "uniqueKeys": 990,
-  "validKeys": 810,
-  "invalidKeys": 180,
-  "slotsPerKey": 64,
-  "slotChecks": 69696,
-  "allLegal": true
-}

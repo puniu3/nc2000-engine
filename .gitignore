@@ -1,8 +1,10 @@
 /target
+/archive/
 __pycache__/
+.pytest_cache/
 node_modules
 /tmp
-/web/dist
+/web/
 /crates/wasm/pkg-web
 /crates/wasm/pkg-node
 # external human-play logs: contain real player handles; public repo → Pages, do not redistribute
@@ -25,19 +27,8 @@ data/meta-nash-v1/r2pricing.log
 data/eco-r*/
 data/eco-ring/
 data/kodoku-r*/
-!data/kodoku-r3/
-data/kodoku-r3/*
-!data/kodoku-r3/conclusion-equilibrium-deme.json
-!data/kodoku-r3/conclusion-equilibrium-r1.json
-!data/kodoku-r3/majinjima-assassins.json
-!data/kodoku-r3/majinjima-eval-report.json
-!data/kodoku-r3/majinjima-new-eval-report.json
-!data/kodoku-r3/apex-candidates.json
 data/psro-r*/
 data/dominance-audit-*/
-!data/dominance-audit-v8-clean/
-data/dominance-audit-v8-clean/*
-!data/dominance-audit-v8-clean/converged-report-v6.json
 data/team-selection-v2/stage-a-3000/
 /findings/
 /dist/

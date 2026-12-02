@@ -34,9 +34,9 @@ fn config() -> RmConfig {
 fn product_search_ignores_real_hp_counters_moves_and_battle_rng_on_both_sides() {
     let dex = super::common::dex();
     let pool = load_meta_pool(&repo_root().join("data/belief-pool-v3/belief-pool.json"));
-    let catalog = load_meta_pool(&repo_root().join("data/team-pool-v2/team-pool.json"));
+    let catalog = load_meta_pool(&repo_root().join("data/team-pool-v4/team-pool.json"));
     for side in 0..2 {
-        let own = &catalog.teams[0].sets;
+        let own = &catalog.teams[3].sets;
         let foe = &pool.teams[0].sets;
         let teams = if side == 0 { [own, foe] } else { [foe, own] };
         let base = Battle::from_fixture(&dex, "1,2,3,4", teams[0], teams[1]).unwrap();
