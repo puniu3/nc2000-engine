@@ -80,10 +80,53 @@ impl RootCorrelation {
             let keys:BTreeSet<_>=cell.successors.iter().filter(|(_,mass)|*mass>0.).map(|(key,_)|*key).collect();
             for key in keys { incidence[key]+=1; }
         }
-        let gap=cell_gap.min(successor_gap).min(1.);
-        CorrelatedLoss {cell_gap:cell_gap.min(1.),successor_gap:successor_gap.min(1.),
-            max_loss:self.independent_loss.map(|v|v.min(gap)),
-            shared_children:incidence.into_iter().filter(|&n|n>1).count()}
+        let gap = cell_gap.min(successor_gap).min(1.);
+        // Recompute sound independent policy loss directly from `cell_bounds` and
+        // `policies` so a mutated or stale `self.independent_loss` can never under-report loss.
+        let lo_mat: Vec<f64> = self.cell_bounds.iter().map(|b| b[0]).collect();
+        let hi_mat: Vec<f64> = self.cell_bounds.iter().map(|b| b[1]).collect();
+        let game_bound = |mat: &[f64], upper: bool| -> f64 {
+            if rows == 1 && cols == 1 {
+                mat[0]
+            } else if cols == 1 {
+                mat.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            } else if rows == 1 {
+                mat.iter().copied().fold(f64::INFINITY, f64::min)
+            } else {
+                let (v, g) = crate::exact::solve_matrix(mat, rows, cols);
+                if upper {
+                    (v + g * 0.5).min(1.0)
+                } else {
+                    (v - g * 0.5).max(0.0)
+                }
+            }
+        };
+        let v_lo = game_bound(&lo_mat, false);
+        let v_hi = game_bound(&hi_mat, true);
+        let row_floor = (0..cols)
+            .map(|j| {
+                (0..rows)
+                    .map(|i| policies[0][i] * self.cell_bounds[i * cols + j][0])
+                    .sum::<f64>()
+            })
+            .fold(f64::INFINITY, f64::min);
+        let col_ceil = (0..rows)
+            .map(|i| {
+                (0..cols)
+                    .map(|j| policies[1][j] * self.cell_bounds[i * cols + j][1])
+                    .sum::<f64>()
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        let indep_loss = [
+            if rows == 1 { 0.0 } else { (v_hi - row_floor).clamp(0.0, 1.0) },
+            if cols == 1 { 0.0 } else { (col_ceil - v_lo).clamp(0.0, 1.0) },
+        ];
+        CorrelatedLoss {
+            cell_gap: cell_gap.min(1.),
+            successor_gap: successor_gap.min(1.),
+            max_loss: [indep_loss[0].min(gap), indep_loss[1].min(gap)],
+            shared_children: incidence.into_iter().filter(|&n| n > 1).count(),
+        }
     }
 }
 

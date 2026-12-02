@@ -121,8 +121,11 @@ struct TrackMon {
     transformed_into: Option<(usize, usize)>,
     transformed_uses: Vec<(MoveId, i32)>,
     mimic_overlay: Option<MoveId>,
+    mimic_uses: i32,
     sketch_overlay: Option<MoveId>,
+    type_override: Option<Vec<String>>,
     last_move: Option<MoveId>,
+    last_move_encore: Option<MoveId>,
     stall_streak: i32,
     last_protect_turn: u16,
     protected_this_turn: bool,
@@ -161,8 +164,11 @@ impl TrackMon {
             transformed_into: None,
             transformed_uses: Vec::new(),
             mimic_overlay: None,
+            mimic_uses: 0,
             sketch_overlay: None,
+            type_override: None,
             last_move: None,
+            last_move_encore: None,
             stall_streak: 0,
             last_protect_turn: 0,
             protected_this_turn: false,
@@ -195,7 +201,10 @@ impl TrackMon {
         self.transformed_into = None;
         self.transformed_uses.clear();
         self.mimic_overlay = None;
+        self.mimic_uses = 0;
+        self.type_override = None;
         self.last_move = None;
+        self.last_move_encore = None;
         self.stall_streak = 0;
         self.protected_this_turn = false;
         self.comp_res = None;
@@ -255,6 +264,14 @@ struct TVol {
     counter: Option<i64>,
 }
 
+#[derive(Clone, Debug)]
+struct TFutureSight {
+    start_turn: u16,
+    upkeeps: u8,
+    source: Option<(usize, usize)>,
+    damage: Option<i16>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct TrackSide {
     mons: Vec<TrackMon>,
@@ -269,6 +286,8 @@ struct TrackSide {
     fainted_last_turn: Option<usize>,
     /// Last move by this side (Stadium self-KO clause bookkeeping).
     side_last_move: Option<MoveId>,
+    /// Pending Future Sight slot condition targeting this side.
+    future_sight: Option<TFutureSight>,
 }
 
 /// Player-visible protocol accumulator for one battle.
@@ -284,6 +303,10 @@ pub struct ProtocolTracker {
     /// Transient current move `((side, slot), move_id, crit)` while resolving
     /// a `|move|` block (used to estimate Substitute `[damage]`).
     cur_move: Option<((usize, usize), MoveId, bool)>,
+    /// Castle PBS #45: deferred Lock-On / Mind Reader consumption `(user, target)`
+    /// for the in-flight `|move|` block; cancelled if `|-immune|` / Protect blocks
+    /// before the accuracy check, and flushed once the move resolves.
+    pending_castle_lockon: Option<((usize, usize), (usize, usize))>,
 }
 
 /// Locking (thrash-class) move keys: `lockedmove` continuation turns emit
@@ -310,6 +333,15 @@ impl ProtocolTracker {
             turn: 0,
             upkeep_this_turn: false,
             cur_move: None,
+            pending_castle_lockon: None,
+        }
+    }
+
+    fn flush_pending_castle_lockon(&mut self) {
+        if let Some(((s, m), tf)) = self.pending_castle_lockon.take() {
+            if let Some(mon) = self.sides[s].mons.get_mut(m) {
+                mon.vols.retain(|v| !(v.key == "lockon" && v.source == Some(tf)));
+            }
         }
     }
 
@@ -566,6 +598,7 @@ impl ProtocolTracker {
                 }
             }
             "turn" => {
+                self.flush_pending_castle_lockon();
                 self.turn = arg(1).parse().unwrap_or(self.turn + 1);
                 self.upkeep_this_turn = false;
                 self.cur_move = None;
@@ -587,14 +620,23 @@ impl ProtocolTracker {
                 }
             }
             "upkeep" => {
+                self.flush_pending_castle_lockon();
                 self.upkeep_this_turn = true;
                 self.cur_move = None;
+                let is_castle = self.ruleset.is_castle();
                 for side in self.sides.iter_mut() {
+                    if let Some(fs) = side.future_sight.as_mut() {
+                        fs.upkeeps = fs.upkeeps.saturating_add(1);
+                    }
                     if let Some(a) = side.active {
                         let m = &mut side.mons[a];
                         if !m.fainted {
                             for v in &mut m.vols {
                                 v.upkeeps = v.upkeeps.saturating_add(1);
+                            }
+                            if !is_castle {
+                                // PS Lock-On/Mind Reader has duration 2 with no |-end| announcement.
+                                m.vols.retain(|v| !(v.key == "lockon" && v.upkeeps >= 2));
                             }
                             if m.locked.is_some() {
                                 m.locked_upkeeps = m.locked_upkeeps.saturating_add(1);
@@ -604,6 +646,7 @@ impl ProtocolTracker {
                 }
             }
             "switch" | "drag" => {
+                self.flush_pending_castle_lockon();
                 self.cur_move = None;
                 self.on_switch(dex, &parts, cmd == "drag");
             }
@@ -621,13 +664,16 @@ impl ProtocolTracker {
             }
             "move" => self.on_move(dex, &parts),
             "cant" => {
+                self.flush_pending_castle_lockon();
                 self.cur_move = None;
                 if let Some((s, m)) = self.subject(arg(1)) {
                     self.sides[s].acted_this_turn = true;
                     self.sides[s].pending_bp = false;
                     let mon = &mut self.sides[s].mons[m];
                     mon.locked = None;
+                    mon.locked_upkeeps = 0;
                     mon.called_locked = false;
+                    mon.vols.retain(|v| v.key != "destinybond");
                     match arg(2) {
                         "slp" => {
                             mon.slept += 1;
@@ -641,11 +687,51 @@ impl ProtocolTracker {
                             mon.charging = None; // twoturnmove aborts on cant
                         }
                     }
+                    if let Some(fa) = self.sides[1 - s].active {
+                        self.sides[1 - s].mons[fa].vols.retain(|v| v.key != "destinybond");
+                    }
                 }
             }
             "-damage" | "-heal" | "-sethp" => {
+                if cmd == "-damage" && !parts.iter().any(|p| p.starts_with("[from] ")) {
+                    self.flush_pending_castle_lockon();
+                }
                 if let Some((s, m)) = self.subject(arg(1)) {
+                    let prev_hp = (
+                        self.sides[s].mons[m].pixels,
+                        self.sides[s].mons[m].hp_den,
+                        self.sides[s].mons[m].hp_observed,
+                    );
                     self.apply_hp_status(s, m, arg(2));
+                    if cmd == "-damage"
+                        && !parts.iter().any(|p| p.starts_with("[from] "))
+                        && self.sides[s].mons[m].vols.iter().any(|v| v.key == "bide")
+                    {
+                        if let Some((atk, _, _)) = self.cur_move {
+                            if atk.0 != s {
+                                let new_hp = (
+                                    self.sides[s].mons[m].pixels,
+                                    self.sides[s].mons[m].hp_den,
+                                    self.sides[s].mons[m].hp_observed,
+                                );
+                                let dmg = estimate_bide_damage_delta(
+                                    dex,
+                                    &self.sides[s].mons[m],
+                                    prev_hp,
+                                    new_hp,
+                                    self.ruleset.is_castle(),
+                                );
+                                if let Some(v) = self.sides[s].mons[m]
+                                    .vols
+                                    .iter_mut()
+                                    .find(|v| v.key == "bide")
+                                {
+                                    *v.counter.get_or_insert(0) += dmg;
+                                    v.source = Some(atk);
+                                }
+                            }
+                        }
+                    }
                     if parts.iter().any(|p| *p == "[from] psn" || *p == "[from] brn") {
                         let mon = &mut self.sides[s].mons[m];
                         if let Some(n) = mon.comp_res.as_mut() {
@@ -660,7 +746,12 @@ impl ProtocolTracker {
                         let mon = &mut self.sides[s].mons[m];
                         mon.charging = None;
                         mon.locked = None;
+                        mon.locked_upkeeps = 0;
                         mon.called_locked = false;
+                        mon.vols.retain(|v| v.key != "destinybond");
+                        if let Some(fa) = self.sides[1 - s].active {
+                            self.sides[1 - s].mons[fa].vols.retain(|v| v.key != "destinybond");
+                        }
                     }
                 }
             }
@@ -750,6 +841,10 @@ impl ProtocolTracker {
             "-end" => {
                 if let Some((s, m)) = self.subject(arg(1)) {
                     let key = toid(arg(2).strip_prefix("move: ").unwrap_or(arg(2)));
+                    if key == "futuresight" {
+                        self.sides[s].future_sight = None;
+                        return;
+                    }
                     // binding traps end under their MOVE's name
                     let key = if BIND_CLASS.contains(&key.as_str()) {
                         "partiallytrapped".to_string()
@@ -839,13 +934,23 @@ impl ProtocolTracker {
             }
             "-transform" => {
                 if let (Some((s, m)), Some(t)) = (self.subject(arg(1)), self.subject(arg(2))) {
-                    // Transform copies the target's stat stages (public: both
-                    // sides' boost lines are announced) — seed the tracked
-                    // boosts with the copy; later lines mutate them normally.
+                    // Transform copies the target's stat stages AND its current types
+                    // at copy time (including Conversion/Conversion 2 overrides, which
+                    // persist on the transformed user even after the target switches out).
                     let tb = self.sides[t.0].mons[t.1].boosts;
+                    let t_types = self.sides[t.0].mons[t.1]
+                        .type_override
+                        .clone()
+                        .unwrap_or_else(|| {
+                            dex.species
+                                .get(self.sides[t.0].mons[t.1].species)
+                                .types
+                                .clone()
+                        });
                     let mon = &mut self.sides[s].mons[m];
                     mon.transformed_into = Some(t);
                     mon.transformed_uses.clear();
+                    mon.type_override = Some(t_types);
                     mon.boosts = tb;
                 }
             }
@@ -860,6 +965,13 @@ impl ProtocolTracker {
                 }
             }
             "-miss" | "-fail" => {
+                if cmd == "-miss" {
+                    // Invulnerability / accuracy-check miss consumes Castle Lock-On.
+                    self.flush_pending_castle_lockon();
+                } else {
+                    // Pre-accuracy Try / TryHit failures leave Castle Lock-On intact.
+                    self.pending_castle_lockon = None;
+                }
                 // rollout's lock, fury cutter's streak, and any pending Baton Pass end on a whiff
                 if let Some((s, m)) = self.subject(arg(1)) {
                     self.sides[s].pending_bp = false;
@@ -874,8 +986,15 @@ impl ProtocolTracker {
                 }
             }
             "-immune" => {
-                // subject is the TARGET; the attacker's rollout streak ends
-                if let Some((s, _)) = self.subject(arg(1)) {
+                // Type / Dream Eater / OHKO-level immunities run before accuracy check:
+                // Castle Lock-On is NOT consumed.
+                if let Some((s, m)) = self.subject(arg(1)) {
+                    if self
+                        .pending_castle_lockon
+                        .is_some_and(|(_, tf)| tf == (s, m) || tf.0 == s)
+                    {
+                        self.pending_castle_lockon = None;
+                    }
                     let atk = &mut self.sides[1 - s];
                     if let Some(a) = atk.active {
                         let mon = &mut atk.mons[a];
@@ -914,9 +1033,11 @@ impl ProtocolTracker {
         // outgoing
         let bp = self.sides[side].pending_bp && !is_drag;
         let mut inherit: Option<([i8; 7], Vec<TVol>, Option<i32>, bool, bool)> = None;
+        let mut outgoing_alive = false;
         if let Some(old) = self.sides[side].active {
             if old != slot {
                 let om = &mut self.sides[side].mons[old];
+                outgoing_alive = !om.fainted;
                 om.active = false;
                 if bp {
                     let castle_bp = self.ruleset.is_castle();
@@ -924,6 +1045,9 @@ impl ProtocolTracker {
                         .vols
                         .iter()
                         .filter(|v| {
+                            if castle_bp && v.key == "lockon" {
+                                return false;
+                            }
                             (castle_bp && matches!(v.key.as_str(), "defensecurl" | "minimize"))
                                 || dex.conds_id(&v.key).map_or(false, |c| !dex.cond(c).no_copy)
                         })
@@ -933,6 +1057,11 @@ impl ProtocolTracker {
                 }
                 om.clear_on_exit();
                 self.clear_sourced_vols(side, old, bp.then_some(slot));
+            }
+        }
+        if outgoing_alive {
+            if let Some(fa) = self.sides[1 - side].active {
+                self.sides[1 - side].mons[fa].vols.retain(|v| v.key != "destinybond");
             }
         }
         self.sides[side].pending_bp = false;
@@ -954,6 +1083,13 @@ impl ProtocolTracker {
             }
         }
         self.sides[side].active = Some(slot);
+        // Gen <= 2 runSwitch clears `last_move` for ALL actives (Mirror Move/Disable),
+        // while keeping `last_move_encore` on the non-switching active.
+        for s_idx in 0..2 {
+            if let Some(a) = self.sides[s_idx].active {
+                self.sides[s_idx].mons[a].last_move = None;
+            }
+        }
         self.sides[0].side_last_move = None;
         self.sides[1].side_last_move = None;
         self.apply_hp_status(side, slot, parts.get(3).copied().unwrap_or(""));
@@ -969,6 +1105,7 @@ impl ProtocolTracker {
     }
 
     fn on_move(&mut self, dex: &Dex, parts: &[&str]) {
+        self.flush_pending_castle_lockon();
         let Some((s, m)) = self.subject(parts.get(1).copied().unwrap_or("")) else { return };
         self.sides[s].acted_this_turn = true;
         let name = parts.get(2).copied().unwrap_or("");
@@ -1002,7 +1139,7 @@ impl ProtocolTracker {
             let continuing_called_lock =
                 mon.called_locked && mon.locked.is_some_and(|(lm, _)| lm == mid);
             if !called && !continuing_called_lock {
-                mon.last_move = if matches!(
+                let recorded = if matches!(
                     key,
                     "metronome" | "mimic" | "mirrormove" | "sketch" | "sleeptalk" | "transform"
                 ) {
@@ -1010,6 +1147,8 @@ impl ProtocolTracker {
                 } else {
                     Some(mid)
                 };
+                mon.last_move = recorded;
+                mon.last_move_encore = recorded;
             }
             if key == "batonpass" {
                 side.pending_bp = true;
@@ -1023,6 +1162,39 @@ impl ProtocolTracker {
             }
             if key != "furycutter" {
                 mon.vols.retain(|v| v.key != "furycutter");
+            }
+        }
+        // Foe's Destiny Bond expires once this actor executes a non-self-switch move
+        // (`DestinyBondFoeAfterMoveSelf`).
+        if !called && key != "batonpass" {
+            if let Some(fa) = self.sides[1 - s].active {
+                self.sides[1 - s].mons[fa].vols.retain(|v| v.key != "destinybond");
+            }
+        }
+        // Castle PBS #45: Lock-On / Mind Reader is consumed when an accuracy-checked
+        // move targeting the locked foe reaches the accuracy check (or Dig/Fly invuln).
+        // Defer removal until the move resolves so `|-immune|` / Protect / `|-fail|`
+        // before accuracy preserve the unused Lock-On.
+        let ms = dex.move_static(mid);
+        if self.ruleset.is_castle()
+            && !matches!(key, "lockon" | "mindreader")
+            && !parts.iter().any(|p| *p == "[notarget]")
+            && !ms.always_hit
+            && matches!(ms.accuracy, nc2000_engine::dex::Accuracy::Pct(_))
+        {
+            let target_subj = parts.get(3).and_then(|t| self.subject(t));
+            let target_foe = target_subj.filter(|&(ts, _)| ts != s).or_else(|| {
+                self.sides[1 - s].active.map(|fa| (1 - s, fa))
+            });
+            if let Some(tf) = target_foe {
+                if target_subj != Some((s, m))
+                    && self.sides[s].mons[m]
+                        .vols
+                        .iter()
+                        .any(|v| v.key == "lockon" && v.source == Some(tf))
+                {
+                    self.pending_castle_lockon = Some(((s, m), tf));
+                }
             }
         }
         if called {
@@ -1073,6 +1245,8 @@ impl ProtocolTracker {
         // temporary transformed slots without polluting submitted base-set PP.
         if mon.transformed_into.is_some() {
             mon.deduct_transformed(mid);
+        } else if mon.mimic_overlay.is_some_and(|ov| move_matches(dex, ov, mid)) {
+            mon.mimic_uses += 1;
         } else {
             mon.deduct(mid);
         }
@@ -1138,6 +1312,31 @@ impl ProtocolTracker {
             return;
         }
         let key = toid(what.strip_prefix("move: ").unwrap_or(what));
+        if key == "futuresight" {
+            let target_side = 1 - s;
+            let dmg = self.sides[target_side]
+                .active
+                .map(|fa| estimate_future_sight_damage(dex, &self.sides, (s, m), (target_side, fa)));
+            self.sides[target_side].future_sight = Some(TFutureSight {
+                start_turn: turn,
+                upkeeps: 0,
+                source: Some((s, m)),
+                damage: dmg,
+            });
+            return;
+        }
+        if key == "typechange" {
+            let raw = parts.get(3).copied().unwrap_or("");
+            let types: Vec<String> = raw
+                .split('/')
+                .filter_map(|t| dex.type_id(&toid(t)).map(|tid| dex.type_name(tid).to_string()))
+                .take(2)
+                .collect();
+            if !types.is_empty() {
+                self.sides[s].mons[m].type_override = Some(types);
+            }
+            return;
+        }
         // fatigue confusion ends a thrash lock (indistinguishable from other
         // confusion sources — clearing is the conservative reading for PP),
         // and silently replaces any prior confusion counter (`lockedmove` onEnd)
@@ -1149,7 +1348,7 @@ impl ProtocolTracker {
             mon.vols.retain(|v| v.key != "confusion");
         }
         if dex.conds_id(&key).is_none() {
-            return; // not a runtime condition we can plant (e.g. typechange)
+            return; // not a runtime condition we can plant
         }
         if key == "substitute" {
             let mon = &mut self.sides[s].mons[m];
@@ -1166,8 +1365,11 @@ impl ProtocolTracker {
             return;
         }
         let move_id = match key.as_str() {
-            // encore locks the subject's last move; disable names it in arg 3
-            "encore" => self.sides[s].mons[m].last_move,
+            // encore locks the subject's last_move_encore (which survives foe switch-ins);
+            // disable names the move in arg 3 or falls back to last_move.
+            "encore" => self.sides[s].mons[m]
+                .last_move_encore
+                .or(self.sides[s].mons[m].last_move),
             "disable" => parts
                 .get(3)
                 .and_then(|n| dex.moves.id(&toid(n)))
@@ -1251,6 +1453,10 @@ impl ProtocolTracker {
             return;
         }
         if what == "Protect" || what == "Detect" {
+            // Protect/Detect run in TryHit before accuracy: Castle Lock-On is preserved.
+            if self.pending_castle_lockon.is_some_and(|(_, tf)| tf.0 == s) {
+                self.pending_castle_lockon = None;
+            }
             // the attacker was blocked: its rollout streak ends
             let atk = &mut self.sides[1 - s];
             if let Some(a) = atk.active {
@@ -1271,17 +1477,27 @@ impl ProtocolTracker {
             if let Some(mid) = parts.get(3).and_then(|n| dex.moves.id(&toid(n))) {
                 let is_castle = self.ruleset.is_castle();
                 let mon = &mut self.sides[s].mons[m];
-                let list = if mon.transformed_into.is_some() {
-                    &mut mon.transformed_uses
-                } else {
-                    &mut mon.uses
-                };
-                if let Some((_, n)) = list.iter_mut().find(|(id, _)| *id == mid) {
+                if mon.transformed_into.is_none()
+                    && mon.mimic_overlay.is_some_and(|ov| move_matches(dex, ov, mid))
+                {
                     if is_castle {
-                        // Castle Mystery Berry adds +5 PP without clamping to maxpp.
-                        *n -= 5;
+                        mon.mimic_uses -= 5;
                     } else {
-                        *n = (*n - 5).max(0);
+                        mon.mimic_uses = (mon.mimic_uses - 5).max(0);
+                    }
+                } else {
+                    let list = if mon.transformed_into.is_some() {
+                        &mut mon.transformed_uses
+                    } else {
+                        &mut mon.uses
+                    };
+                    if let Some((_, n)) = list.iter_mut().find(|(id, _)| *id == mid) {
+                        if is_castle {
+                            // Castle Mystery Berry adds +5 PP without clamping to maxpp.
+                            *n -= 5;
+                        } else {
+                            *n = (*n - 5).max(0);
+                        }
                     }
                 }
             }
@@ -1295,15 +1511,22 @@ impl ProtocolTracker {
                     parts.get(3).and_then(|n| dex.moves.id(&toid(n))),
                     parts.get(4).and_then(|n| n.parse::<i32>().ok()),
                 ) {
+                    let is_castle = self.ruleset.is_castle();
                     let mon = &mut self.sides[s].mons[m];
-                    let list = if mon.transformed_into.is_some() {
-                        &mut mon.transformed_uses
+                    if mon.transformed_into.is_some() {
+                        match mon.transformed_uses.iter_mut().find(|(id, _)| *id == mid) {
+                            Some((_, u)) => *u = (*u + n).min(5),
+                            None => mon.transformed_uses.push((mid, n.min(5))),
+                        }
+                    } else if mon.mimic_overlay.is_some_and(|ov| move_matches(dex, ov, mid)) {
+                        let cap = if is_castle { 8 } else { 5 };
+                        mon.mimic_uses = (mon.mimic_uses + n).min(cap);
                     } else {
-                        &mut mon.uses
-                    };
-                    match list.iter_mut().find(|(id, _)| *id == mid) {
-                        Some((_, u)) => *u += n,
-                        None => list.push((mid, n)),
+                        let cap = canonical_max_pp(dex, mid, is_castle);
+                        match mon.uses.iter_mut().find(|(id, _)| *id == mid) {
+                            Some((_, u)) => *u = (*u + n).min(cap),
+                            None => mon.uses.push((mid, n.min(cap))),
+                        }
                     }
                 }
                 return;
@@ -1312,7 +1535,9 @@ impl ProtocolTracker {
                 if let Some(overlay) =
                     parts.get(3).and_then(|n| dex.moves.id(&toid(n)))
                 {
-                    self.sides[s].mons[m].mimic_overlay = Some(overlay);
+                    let mon = &mut self.sides[s].mons[m];
+                    mon.mimic_overlay = Some(overlay);
+                    mon.mimic_uses = 0;
                 }
                 return;
             }
@@ -1322,6 +1547,25 @@ impl ProtocolTracker {
                 {
                     self.sides[s].mons[m].sketch_overlay = Some(overlay);
                 }
+                return;
+            }
+            if matches!(key.as_str(), "lockon" | "mindreader") {
+                let source = parts
+                    .iter()
+                    .find_map(|p| p.strip_prefix("[of] "))
+                    .and_then(|of| self.subject(of))
+                    .or_else(|| self.sides[1 - s].active.map(|fa| (1 - s, fa)));
+                let mon = &mut self.sides[s].mons[m];
+                mon.vols.retain(|v| v.key != "lockon");
+                mon.vols.push(TVol {
+                    key: "lockon".to_string(),
+                    start_turn: turn,
+                    upkeeps: 0,
+                    acted_on_start: false,
+                    move_id: None,
+                    source,
+                    counter: None,
+                });
                 return;
             }
             if BIND_CLASS.contains(&key.as_str()) {
@@ -1352,6 +1596,7 @@ impl ProtocolTracker {
     /// to the incoming recipient (`bp_new_slot`). Attract's end is always
     /// announced (`-end ... [silent]` is still a line), so it is NOT cleared.
     fn clear_sourced_vols(&mut self, src_side: usize, src_slot: usize, bp_new_slot: Option<usize>) {
+        let is_castle = self.ruleset.is_castle();
         for s in 0..2 {
             for mon in self.sides[s].mons.iter_mut() {
                 mon.vols.retain_mut(|v| {
@@ -1368,6 +1613,7 @@ impl ProtocolTracker {
                             }
                         }
                         "partiallytrapped" => false,
+                        "foresight" | "lockon" if is_castle => false,
                         _ => true,
                     }
                 });
@@ -1401,6 +1647,129 @@ fn cure(mon: &mut TrackMon) {
     mon.status = Status::None;
     mon.rest = false;
     mon.slept = 0;
+}
+
+fn canonical_max_pp(dex: &Dex, mid: MoveId, is_castle: bool) -> i32 {
+    let ms = dex.move_static(mid);
+    let pp_ups = if ms.no_pp_boosts { 0 } else { 3 };
+    let mut maxpp = ms.pp * (5 + pp_ups) / 5;
+    if ms.pp == 40 && !is_castle {
+        maxpp -= pp_ups;
+    }
+    maxpp.max(1)
+}
+
+fn estimate_bide_damage_delta(
+    dex: &Dex,
+    mon: &TrackMon,
+    prev_hp: (i32, i32, bool),
+    new_hp: (i32, i32, bool),
+    is_castle: bool,
+) -> i64 {
+    let base_hp = dex.species.get(mon.species).base_stats.hp as i32;
+    let est_maxhp = (((2 * base_hp + 30 + 63) * mon.level as i32) / 100 + mon.level as i32 + 10)
+        .max(1) as f64;
+    let exact_of = |(cur, den, obs): (i32, i32, bool)| -> Option<i32> {
+        if cur <= 0 {
+            Some(0)
+        } else if den == 0 {
+            // Castle LLOG exact current HP with unknown maximum (`170/?`).
+            Some(cur)
+        } else if obs && (is_castle || (den != HP_DEN_PERCENT && den != HP_DEN_PIXELS)) {
+            Some(cur)
+        } else {
+            None
+        }
+    };
+    let (old_cur, old_den, _) = prev_hp;
+    let (new_cur, new_den, _) = new_hp;
+    match (exact_of(prev_hp), exact_of(new_hp)) {
+        (Some(old_e), Some(new_e)) => (old_e - new_e).max(1) as i64,
+        (None, Some(new_e)) => {
+            let denom = if new_den > 0 && (is_castle || (new_den != HP_DEN_PERCENT && new_den != HP_DEN_PIXELS)) {
+                new_den as f64
+            } else {
+                est_maxhp
+            };
+            let old_frac = (old_cur as f64 / old_den.max(1) as f64).clamp(0.0, 1.0);
+            let old_e = (old_frac * denom).round() as i32;
+            (old_e - new_e).max(1) as i64
+        }
+        (Some(old_e), None) => {
+            let denom = if old_den > 0 && (is_castle || (old_den != HP_DEN_PERCENT && old_den != HP_DEN_PIXELS)) {
+                old_den as f64
+            } else {
+                est_maxhp
+            };
+            let new_frac = (new_cur as f64 / new_den.max(1) as f64).clamp(0.0, 1.0);
+            let new_e = (new_frac * denom).round() as i32;
+            (old_e - new_e).max(1) as i64
+        }
+        (None, None) => {
+            let old_frac = (old_cur as f64 / old_den.max(1) as f64).clamp(0.0, 1.0);
+            let new_frac = (new_cur as f64 / new_den.max(1) as f64).clamp(0.0, 1.0);
+            (((old_frac - new_frac) * est_maxhp).round() as i64).max(1)
+        }
+    }
+}
+
+fn estimate_future_sight_damage(
+    dex: &Dex,
+    sides: &[TrackSide; 2],
+    atk: (usize, usize),
+    def: (usize, usize),
+) -> i16 {
+    const POS_BOOST: [f64; 7] = [1.0, 1.33, 1.66, 2.0, 2.33, 2.66, 3.0];
+    const NEG_BOOST: [f64; 7] = [1.0, 0.75, 0.6, 0.5, 0.43, 0.36, 0.33];
+    let Some(att_mon) = sides.get(atk.0).and_then(|s| s.mons.get(atk.1)) else { return 1 };
+    let Some(def_mon) = sides.get(def.0).and_then(|s| s.mons.get(def.1)) else { return 1 };
+    let att_sp = match att_mon.transformed_into {
+        Some((ts, tslot)) => sides
+            .get(ts)
+            .and_then(|s| s.mons.get(tslot))
+            .map(|m| m.species)
+            .unwrap_or(att_mon.species),
+        None => att_mon.species,
+    };
+    let def_sp = match def_mon.transformed_into {
+        Some((ts, tslot)) => sides
+            .get(ts)
+            .and_then(|s| s.mons.get(tslot))
+            .map(|m| m.species)
+            .unwrap_or(def_mon.species),
+        None => def_mon.species,
+    };
+    let stat_at = |base: u16, lv: u8| -> i32 {
+        (((2 * base as i32 + 30 + 63) * lv as i32) / 100 + 5).max(1)
+    };
+    let raw_atk = stat_at(dex.species.get(att_sp).base_stats.spa, att_mon.level);
+    let raw_def = stat_at(dex.species.get(def_sp).base_stats.spd, def_mon.level);
+    let boost_mul = |st: i8| -> f64 {
+        let st = st.clamp(-6, 6);
+        if st >= 0 { POS_BOOST[st as usize] } else { NEG_BOOST[(-st) as usize] }
+    };
+    let mut a = ((raw_atk as f64 * boost_mul(att_mon.boosts[2])).floor() as i32).clamp(1, 999);
+    let mut d = ((raw_def as f64 * boost_mul(def_mon.boosts[3])).floor() as i32).clamp(1, 999);
+    if sides[def.0].conds.iter().any(|(k, _)| k == "lightscreen") {
+        d *= 2;
+    }
+    if a > 255 || d > 255 {
+        a = (a >> 2).max(1);
+        d = (d >> 2).max(1);
+    }
+    let mut base_dmg = (((2 * att_mon.level as i32 / 5 + 2) * 80 * a) / d) / 50;
+    base_dmg = base_dmg.min(997) + 2;
+    base_dmg = (base_dmg * 236) / 255;
+    base_dmg.clamp(1, i16::MAX as i32) as i16
+}
+
+fn type_list_from_names(dex: &Dex, names: &[String]) -> Option<nc2000_engine::dex::TypeList> {
+    let mut tids = names.iter().filter_map(|t| dex.type_id(&toid(t)));
+    let first = tids.next()?;
+    match tids.next() {
+        Some(second) => Some(nc2000_engine::dex::TypeList::two(first, second)),
+        None => Some(nc2000_engine::dex::TypeList::one(first)),
+    }
 }
 
 fn boost_index(name: &str) -> Option<usize> {
@@ -1756,6 +2125,13 @@ impl ProtocolTracker {
             b.battle_mask = b.recompute_battle_mask(dex);
             return Ok(b);
         }
+        if self.sides[me].mons.len() != b.sides[me].roster.len() {
+            return Err(format!(
+                "own/public roster length mismatch: tracker has {}, own_sets has {}",
+                self.sides[me].mons.len(),
+                b.sides[me].roster.len()
+            ));
+        }
 
         // ------------------------------------------------- battle phase
         b.queue.clear(); // drop the preview Start action
@@ -1950,14 +2326,28 @@ impl ProtocolTracker {
                             } else {
                                 ms.pp.min(5)
                             };
+                            let pp = (pp - tm.mimic_uses).max(0);
                             p.move_slots[i] = MoveSlot {
                                 id: overlay,
                                 pp,
                                 maxpp,
                                 disabled: false,
-                                used: false,
+                                used: tm.mimic_uses > 0,
                                 shared: false,
                             };
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- pre-transform type overrides (so Transform copies Conversion types)
+        for s in 0..2 {
+            for (slot, tm) in self.sides[s].mons.iter().enumerate() {
+                if tm.transformed_into.is_none() {
+                    if let Some(names) = tm.type_override.as_deref() {
+                        if let Some(tl) = type_list_from_names(dex, names) {
+                            b.set_type(PokeId { side: s as u8, slot: slot as u8 }, tl);
                         }
                     }
                 }
@@ -1989,6 +2379,11 @@ impl ProtocolTracker {
                         let t = b.poke_mut(target);
                         t.fainted = true;
                         t.hp = was_hp;
+                    }
+                    if let Some(names) = tm.type_override.as_deref() {
+                        if let Some(tl) = type_list_from_names(dex, names) {
+                            b.set_type(id, tl);
+                        }
                     }
                     if !tm.transformed_uses.is_empty() {
                         let p = b.poke_mut(id);
@@ -2030,12 +2425,12 @@ impl ProtocolTracker {
                 let id = PokeId { side: s as u8, slot: slot as u8 };
                 let p = b.poke_mut(id);
                 p.last_move = tm.last_move;
-                p.last_move_encore = tm.last_move;
+                p.last_move_encore = tm.last_move_encore;
                 p.last_move_used = tm.last_move;
             }
         }
 
-        // ---- side conditions + weather
+        // ---- side conditions + slot conditions + weather
         for s in 0..2 {
             let Some(active) = b.active_id(s) else { continue };
             for (key, start) in &self.sides[s].conds {
@@ -2048,6 +2443,36 @@ impl ProtocolTracker {
                     if let Some(d) = sc.1.duration {
                         let elapsed = self.turn.saturating_sub(*start) as i32;
                         sc.1.duration = Some((d - elapsed).max(1));
+                    }
+                }
+            }
+            if let Some(fs) = &self.sides[s].future_sight {
+                let src = fs
+                    .source
+                    .map(|(ss, sm)| PokeId { side: ss as u8, slot: sm as u8 });
+                b.add_slot_condition(dex, active, "futuremove", src, EffectHandle::None);
+                if let Some(fm) = dex.conds_id("futuremove") {
+                    if let Some((_, st)) = b.sides[s]
+                        .slot_conditions
+                        .iter_mut()
+                        .find(|(c, _)| *c == fm)
+                    {
+                        st.duration = Some((3 - fs.upkeeps as i32).max(1));
+                        st.set_int(DK::EndingTurn, fs.start_turn as i64 + 1);
+                        if let Some(fs_mid) = dex.moves.id("futuresight") {
+                            st.set(DK::Move, nc2000_engine::state::Scalar::MoveK(fs_mid));
+                        }
+                        st.source = src;
+                        st.future_damage = fs.damage.or_else(|| {
+                            fs.source.map(|src_pair| {
+                                estimate_future_sight_damage(
+                                    dex,
+                                    &self.sides,
+                                    src_pair,
+                                    (s, active.slot as usize),
+                                )
+                            })
+                        });
                     }
                 }
             }
@@ -2177,8 +2602,54 @@ impl ProtocolTracker {
                 .count() as i32;
         }
 
-        // ---- request bookkeeping + mid-turn queue
+        // ---- refresh masks and run opponent DisableMove / TrapPokemon before queue & make_request
+        for s in 0..2u8 {
+            for slot in 0..b.sides[s as usize].roster.len() {
+                b.refresh_poke_mask(dex, PokeId { side: s, slot: slot as u8 });
+            }
+        }
+        b.battle_mask = b.recompute_battle_mask(dex);
         let kind = if req.force_switch { RequestState::Switch } else { RequestState::Move };
+        if let Some(active) = b.active_id(opp) {
+            if !b.poke(active).fainted {
+                {
+                    let p = b.poke_mut(active);
+                    for ms in &mut p.move_slots {
+                        ms.disabled = false;
+                    }
+                    for ms in &mut p.base_move_slots {
+                        ms.disabled = false;
+                    }
+                }
+                b.run_event(
+                    dex,
+                    &ev::DisableMove,
+                    EvTarget::Poke(active),
+                    None,
+                    EffectHandle::None,
+                    None,
+                    false,
+                    false,
+                );
+                if kind == RequestState::Move {
+                    let p = b.poke_mut(active);
+                    p.trapped = false;
+                    p.maybe_trapped = false;
+                    b.run_event(
+                        dex,
+                        &ev::TrapPokemon,
+                        EvTarget::Poke(active),
+                        None,
+                        EffectHandle::None,
+                        None,
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // ---- request bookkeeping + mid-turn queue
         if kind == RequestState::Switch {
             for s in 0..2 {
                 if let Some(active) = b.active_id(s) {
@@ -2279,14 +2750,6 @@ impl ProtocolTracker {
         }
         b.update_all_speeds(dex);
         b.battle_mask = b.recompute_battle_mask(dex);
-        if kind == RequestState::Move {
-            if let Some(active) = b.active_id(opp) {
-                b.run_event(
-                    dex, &ev::TrapPokemon, EvTarget::Poke(active), None,
-                    EffectHandle::None, None, false, false,
-                );
-            }
-        }
         Ok(b)
     }
 
@@ -2424,6 +2887,44 @@ impl ProtocolTracker {
                         }
                     }
                 }
+                "bide" => {
+                    let src = src_id(v.source);
+                    b.add_volatile(dex, id, "bide", None, EffectHandle::None);
+                    if let Some(c) = dex.conds_id("bide") {
+                        if let Some(vs) = b.poke_mut(id).volatile_mut(c) {
+                            if let Some(dmg) = v.counter {
+                                vs.set_int(DK::TotalDamage, dmg.max(0));
+                                vs.last_damage_source = src;
+                            }
+                        }
+                    }
+                }
+                "lockon" => {
+                    if self.pending_castle_lockon == Some(((id.side as usize, id.slot as usize), v.source.unwrap_or((usize::MAX, usize::MAX)))) {
+                        continue;
+                    }
+                    let src = src_id(v.source);
+                    b.add_volatile(dex, id, "lockon", src, EffectHandle::None);
+                    if self.ruleset.is_castle() {
+                        if let Some(c) = dex.conds_id("lockon") {
+                            if let Some(vs) = b.poke_mut(id).volatile_mut(c) {
+                                vs.duration = None;
+                            }
+                        }
+                    }
+                }
+                "nightmare" => {
+                    let src = src_id(v.source);
+                    if self.ruleset.is_castle() && b.poke(id).status != Status::Slp {
+                        // Castle PBS #13: Nightmare persists after Miracle Berry wakes the target.
+                        let saved = b.poke(id).status;
+                        b.poke_mut(id).status = Status::Slp;
+                        b.add_volatile(dex, id, "nightmare", src, EffectHandle::None);
+                        b.poke_mut(id).status = saved;
+                    } else {
+                        b.add_volatile(dex, id, "nightmare", src, EffectHandle::None);
+                    }
+                }
                 key => {
                     let src = src_id(v.source);
                     b.add_volatile(dex, id, key, src, EffectHandle::None);
@@ -2466,18 +2967,22 @@ impl ProtocolTracker {
                 }
             }
         }
-        if tm.stall_streak > 0 && tm.last_protect_turn + 1 >= self.turn && self.turn > 0 {
+        let eff_streak = tm.stall_streak + i32::from(tm.protected_this_turn);
+        if eff_streak > 0
+            && (tm.protected_this_turn || tm.last_protect_turn + 1 >= self.turn)
+            && self.turn > 0
+        {
             b.add_volatile(dex, id, "stall", None, EffectHandle::None);
             if let Some(c) = dex.conds_id("stall") {
                 if let Some(vs) = b.poke_mut(id).volatile_mut(c) {
                     if self.ruleset.is_castle() {
                         vs.set(
                             DK::Counter,
-                            nc2000_engine::state::Scalar::Int(tm.stall_streak.clamp(1, 8) as i64),
+                            nc2000_engine::state::Scalar::Int(eff_streak.clamp(1, 8) as i64),
                         );
                     } else {
                         let mut counter = 127.0f64;
-                        for _ in 1..tm.stall_streak {
+                        for _ in 1..eff_streak {
                             counter /= 2.0;
                         }
                         if counter.fract() == 0.0 {
@@ -2486,7 +2991,11 @@ impl ProtocolTracker {
                             vs.set(DK::Counter, nc2000_engine::state::Scalar::Float(counter));
                         }
                     }
-                    vs.duration = Some(if tm.protected_this_turn { 2 } else { 1 });
+                    vs.duration = Some(if tm.protected_this_turn && !self.upkeep_this_turn {
+                        2
+                    } else {
+                        1
+                    });
                 }
             }
         }
@@ -2815,14 +3324,29 @@ impl ProtocolAgent {
             return Err("pinned opponent team is empty".to_string());
         }
         if let Some(obs) = self.observer.as_ref() {
-            let belief = Belief::pinned_checked(dex, "opponent", &sets, obs)?;
-            self.belief = Some(belief);
+            let mut new_belief = Belief::pinned_checked(dex, "opponent", &sets, obs)?;
+            if let Some(req) = self.request.clone() {
+                new_belief.sync_checked(dex, obs)?;
+                let mut new_rng = self.rng.clone();
+                let pos = self.tracker.reconstruct_position(
+                    dex,
+                    &self.own_sets,
+                    &mut new_belief,
+                    obs,
+                    &req,
+                    &mut new_rng,
+                )?;
+                self.belief = Some(new_belief);
+                self.pinned_sets = Some(sets);
+                self.pick_prior = None;
+                self.rng = new_rng;
+                self.install_prepared(dex, req, pos);
+                return Ok(());
+            }
+            self.belief = Some(new_belief);
         }
         self.pinned_sets = Some(sets);
         self.pick_prior = None;
-        if let (Some(_), Some(req)) = (self.observer.as_ref(), self.request.clone()) {
-            self.install(dex, req)?;
-        }
         Ok(())
     }
 
@@ -2972,6 +3496,18 @@ impl ProtocolAgent {
         let pos =
             self.tracker
                 .reconstruct_position(dex, &self.own_sets, belief, obs, &req, &mut self.rng)?;
+        self.install_prepared(dex, req, pos);
+        Ok(true)
+    }
+
+    fn install_prepared(
+        &mut self,
+        dex: &Dex,
+        req: Request,
+        pos: crate::player_state::ObservedPosition,
+    ) {
+        let obs = self.observer.as_ref().unwrap();
+        let belief = self.belief.as_ref().unwrap();
         let battle = pos.model().clone();
         // search + preview policy
         let mut search =
@@ -3029,7 +3565,6 @@ impl ProtocolAgent {
         self.search = Some(search);
         self.adaptive_budget = adaptive_budget;
         self.request = Some(req);
-        Ok(true)
     }
 
     pub fn step(&mut self, dex: &Dex, n: u32) -> Result<u32, String> {
@@ -3857,6 +4392,7 @@ mod m17a_tests {
             "|-damage|p2a: Zapdos|82/100",
             "|move|p2a: Zapdos|Thunderbolt|p1a: Miltank",
             "|-damage|p1a: Miltank|118/202",
+            "|-heal|p2a: Zapdos|88/100|[from] item: Leftovers",
             "|upkeep",
             "|turn|2",
         ] {
@@ -4513,8 +5049,8 @@ mod m17a_tests {
 // ================================================== hand-entered positions
 
 use crate::position::{
-    CondSpec, ItemKnowledge, MonSpec, PositionSpec, PpSpec, SideSpec, UseSpec, VolSpec,
-    WeatherSpec, SCHEMA,
+    CondSpec, FutureSightSpec, ItemKnowledge, MonSpec, PositionSpec, PpSpec, SideSpec, UseSpec,
+    VolSpec, WeatherSpec, SCHEMA,
 };
 
 fn gender_of(s: &str) -> Gender {
@@ -4574,6 +5110,8 @@ impl TrackMon {
                 .map(|v| VolSpec {
                     key: v.key.clone(),
                     start_turn: v.start_turn,
+                    upkeeps: Some(v.upkeeps),
+                    acted_on_start: v.acted_on_start,
                     move_key: v.move_id.map(|m| move_key(dex, m)),
                     source: v.source.map(|(s, slot)| [s, slot]),
                     counter: v.counter,
@@ -4585,6 +5123,7 @@ impl TrackMon {
                 .map(|&(m, n)| UseSpec { move_key: move_key(dex, m), n })
                 .collect(),
             locked: self.locked.map(|(m, n)| UseSpec { move_key: move_key(dex, m), n }),
+            locked_upkeeps: self.locked.map(|_| self.locked_upkeeps),
             charging: self.charging.map(|m| move_key(dex, m)),
             must_recharge: self.must_recharge,
             transformed_into: self.transformed_into.map(|(s, slot)| [s, slot]),
@@ -4594,8 +5133,13 @@ impl TrackMon {
                 .map(|&(m, n)| UseSpec { move_key: move_key(dex, m), n })
                 .collect(),
             mimic_overlay: self.mimic_overlay.map(|m| move_key(dex, m)),
+            mimic_uses: self.mimic_uses,
             sketch_overlay: self.sketch_overlay.map(|m| move_key(dex, m)),
+            type_override: self.type_override.clone(),
             last_move: self.last_move.map(|m| move_key(dex, m)),
+            last_move_encore: (self.last_move_encore != self.last_move)
+                .then(|| self.last_move_encore.map(|m| move_key(dex, m)))
+                .flatten(),
             stall_streak: self.stall_streak,
             last_protect_turn: self.last_protect_turn,
             protected_this_turn: self.protected_this_turn,
@@ -4603,7 +5147,13 @@ impl TrackMon {
         }
     }
 
-    fn from_spec(dex: &Dex, m: &MonSpec, is_opp: bool) -> Result<TrackMon, String> {
+    fn from_spec(
+        dex: &Dex,
+        m: &MonSpec,
+        is_opp: bool,
+        spec_turn: u16,
+        upkeep_this_turn: bool,
+    ) -> Result<TrackMon, String> {
         let species = dex
             .species
             .id(&toid(&m.species))
@@ -4653,11 +5203,14 @@ impl TrackMon {
         tm.comp_par = m.comp_par;
         tm.boosts = m.boosts;
         for v in &m.volatiles {
+            let inferred_upkeeps = (spec_turn.saturating_sub(v.start_turn)
+                + u16::from(upkeep_this_turn))
+            .min(255) as u8;
             tm.vols.push(TVol {
                 key: v.key.clone(),
                 start_turn: v.start_turn,
-                upkeeps: 0,
-                acted_on_start: false,
+                upkeeps: v.upkeeps.unwrap_or(inferred_upkeeps),
+                acted_on_start: v.acted_on_start,
                 move_id: v.move_key.as_deref().map(|k| move_id_of(dex, k)).transpose()?,
                 source: v.source.map(|[s, slot]| (s, slot)),
                 counter: v.counter,
@@ -4670,7 +5223,9 @@ impl TrackMon {
             Some(u) => Some((move_id_of(dex, &u.move_key)?, u.n)),
             None => None,
         };
-        tm.locked_upkeeps = tm.locked.map_or(0, |(_, u)| (u - 1).clamp(0, 2) as u8);
+        tm.locked_upkeeps = m
+            .locked_upkeeps
+            .unwrap_or_else(|| tm.locked.map_or(0, |(_, u)| (u - 1).clamp(0, 2) as u8));
         tm.charging = m.charging.as_deref().map(|k| move_id_of(dex, k)).transpose()?;
         tm.must_recharge = m.must_recharge;
         tm.transformed_into = m.transformed_into.map(|[s, slot]| (s, slot));
@@ -4678,8 +5233,14 @@ impl TrackMon {
             tm.transformed_uses.push((move_id_of(dex, &u.move_key)?, u.n));
         }
         tm.mimic_overlay = m.mimic_overlay.as_deref().map(|k| move_id_of(dex, k)).transpose()?;
+        tm.mimic_uses = m.mimic_uses;
         tm.sketch_overlay = m.sketch_overlay.as_deref().map(|k| move_id_of(dex, k)).transpose()?;
+        tm.type_override = m.type_override.clone();
         tm.last_move = m.last_move.as_deref().map(|k| move_id_of(dex, k)).transpose()?;
+        tm.last_move_encore = match m.last_move_encore.as_deref() {
+            Some(k) => Some(move_id_of(dex, k)?),
+            None => tm.last_move,
+        };
         tm.stall_streak = m.stall_streak;
         tm.last_protect_turn = m.last_protect_turn;
         tm.protected_this_turn = m.protected_this_turn;
@@ -4719,6 +5280,12 @@ impl ProtocolTracker {
                 fainted_this_turn: ts.fainted_this_turn,
                 fainted_last_turn: ts.fainted_last_turn,
                 last_move: ts.side_last_move.map(|m| move_key(dex, m)),
+                future_sight: ts.future_sight.as_ref().map(|fs| FutureSightSpec {
+                    start_turn: fs.start_turn,
+                    upkeeps: fs.upkeeps,
+                    source: fs.source.map(|(ss, sm)| [ss, sm]),
+                    damage: fs.damage,
+                }),
                 party: Vec::new(),
                 teamsize: ts.teamsize.filter(|&n| n != ts.mons.len().min(3)),
             }
@@ -4765,6 +5332,7 @@ impl ProtocolTracker {
         // observer's roster (both follow `|poke|` order).
         for (slot, mo) in obs.mons().iter().enumerate() {
             let Some(m) = sides[opp].mons.get_mut(slot) else { break };
+            m.observed_maxhp = mo.observed_maxhp;
             m.hp_type_mask = mo.hp_type_mask;
             m.revealed_moves = mo.revealed_moves.iter().map(|&x| move_key(dex, x)).collect();
             m.item_original =
@@ -4807,7 +5375,13 @@ impl ProtocolTracker {
             let dst = &mut tr.sides[s];
             let is_opp = s != spec.side;
             for m in &src.mons {
-                dst.mons.push(TrackMon::from_spec(dex, m, is_opp)?);
+                dst.mons.push(TrackMon::from_spec(
+                    dex,
+                    m,
+                    is_opp,
+                    spec.turn,
+                    spec.upkeep_this_turn,
+                )?);
             }
             dst.active = src.active;
             dst.teamsize = src.teamsize;
@@ -4817,6 +5391,12 @@ impl ProtocolTracker {
             dst.fainted_this_turn = src.fainted_this_turn;
             dst.fainted_last_turn = src.fainted_last_turn;
             dst.side_last_move = src.last_move.as_deref().map(|k| move_id_of(dex, k)).transpose()?;
+            dst.future_sight = src.future_sight.as_ref().map(|fs| TFutureSight {
+                start_turn: fs.start_turn,
+                upkeeps: fs.upkeeps,
+                source: fs.source.map(|[ss, sm]| (ss, sm)),
+                damage: fs.damage,
+            });
         }
         Ok(tr)
     }
@@ -4833,6 +5413,14 @@ impl ProtocolTracker {
             .and_then(|s| s.mons.get(slot))
             .map(|m| m.status)
             .unwrap_or(Status::None)
+    }
+
+    /// Read-only flag indicating whether `(side, slot)` is currently Transformed.
+    pub fn mon_is_transformed(&self, side: usize, slot: usize) -> bool {
+        self.sides
+            .get(side)
+            .and_then(|s| s.mons.get(slot))
+            .is_some_and(|m| m.transformed_into.is_some())
     }
 
     /// Read-only forced auto-move key for the analyzing side's active mon
@@ -4924,20 +5512,40 @@ impl ProtocolAgent {
         }
         let request_json = resolved_spec.request_json(dex)?;
         let req = Request::parse(dex, &request_json)?;
-        self.own_sets = resolved_spec.own_sets.clone();
-        self.tracker = ProtocolTracker::from_spec(dex, &resolved_spec)?;
-        self.tracker.set_ruleset(ruleset);
-        self.history.clear();
-        let obs = Observer::from_position_with_ruleset(dex, &resolved_spec, ruleset)?;
-        let mut belief = match &self.pinned_sets {
-            Some(sets) => Belief::pinned_checked(dex, "opponent", sets, &obs)?,
-            None => Belief::with_fallback_policy(dex, &self.pool, &obs, self.fallback_policy),
+        let mut new_tracker = ProtocolTracker::from_spec(dex, &resolved_spec)?;
+        new_tracker.set_ruleset(ruleset);
+        let new_obs = Observer::from_position_with_ruleset(dex, &resolved_spec, ruleset)?;
+        let mut new_belief = match &self.pinned_sets {
+            Some(sets) => Belief::pinned_checked(dex, "opponent", sets, &new_obs)?,
+            None => Belief::with_fallback_policy(dex, &self.pool, &new_obs, self.fallback_policy),
         };
         if let (Some(prior), None) = (self.prior.clone(), &self.pinned_sets) {
-            belief.set_prior(prior);
+            new_belief.set_prior(prior);
         }
-        self.observer = Some(obs);
-        self.belief = Some(belief);
-        self.install(dex, req).map(|_| ())
+        let new_own_sets = resolved_spec.own_sets.clone();
+        let mut new_rng = self.rng.clone();
+        new_belief.sync_checked(dex, &new_obs)?;
+        if self.pinned_sets.is_none() {
+            if let Some(ref pick_prior) = self.pick_prior {
+                let preview = new_tracker.preview_mons_or_sets(dex, self.side, &new_own_sets);
+                new_belief.condition_pick_prior(dex, pick_prior, &preview, &new_obs);
+            }
+        }
+        let pos = new_tracker.reconstruct_position(
+            dex,
+            &new_own_sets,
+            &mut new_belief,
+            &new_obs,
+            &req,
+            &mut new_rng,
+        )?;
+        self.own_sets = new_own_sets;
+        self.tracker = new_tracker;
+        self.history.clear();
+        self.observer = Some(new_obs);
+        self.belief = Some(new_belief);
+        self.rng = new_rng;
+        self.install_prepared(dex, req, pos);
+        Ok(())
     }
 }

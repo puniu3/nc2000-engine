@@ -5269,18 +5269,35 @@ impl ActiveTrajGame {
         let mut qc = Battle::roll_quick_claw_with(table.ruleset, &mut prng);
         if crn_mode == TrajCrnMode::PairedCrnStratified {
             const PHI: f64 = 0.618_033_988_749_894_9;
-            for s in 0..2usize {
-                let item = cb.mons[s * 3].item;
-                if item > 0 {
-                    let ispec = &table.item_specs
-                        [(item as usize - 1).min(table.item_specs.len().saturating_sub(1))];
-                    if ispec.is_quick_claw {
-                        let u0 = (splitmix_hash(game_seed ^ ((s as u64 + 1) * 0x517C_C1B7)) >> 11)
-                            as f64
-                            * (1.0 / ((1u64 << 53) as f64));
-                        let u = (u0 + f64::from(cell_visit_k) * PHI).fract();
-                        qc[s] = u < (60.0 / 256.0);
+            if table.ruleset.independent_quick_claw() {
+                for s in 0..2usize {
+                    let item = cb.mons[s * 3].item;
+                    if item > 0 {
+                        let ispec = &table.item_specs
+                            [(item as usize - 1).min(table.item_specs.len().saturating_sub(1))];
+                        if ispec.is_quick_claw {
+                            let u0 = (splitmix_hash(game_seed ^ ((s as u64 + 1) * 0x517C_C1B7))
+                                >> 11) as f64
+                                * (1.0 / ((1u64 << 53) as f64));
+                            let u = (u0 + f64::from(cell_visit_k) * PHI).fract();
+                            qc[s] = u < (60.0 / 256.0);
+                        }
                     }
+                }
+            } else {
+                let any_qc = (0..2usize).any(|s| {
+                    let item = cb.mons[s * 3].item;
+                    item > 0
+                        && table.item_specs
+                            [(item as usize - 1).min(table.item_specs.len().saturating_sub(1))]
+                        .is_quick_claw
+                });
+                if any_qc {
+                    let u0 = (splitmix_hash(game_seed ^ 0x517C_C1B7) >> 11) as f64
+                        * (1.0 / ((1u64 << 53) as f64));
+                    let u = (u0 + f64::from(cell_visit_k) * PHI).fract();
+                    let shared = u < (60.0 / 256.0);
+                    qc = [shared, shared];
                 }
             }
         }
@@ -5409,19 +5426,22 @@ impl ActiveTrajGame {
                     _ => {}
                 }
 
-                // Reseed idle-turn PRNG (turn-indexed for CRN synchronization).
-                let prng_s = match cfg.crn_mode {
-                    TrajCrnMode::Independent => self.indep_rng.next(),
-                    TrajCrnMode::PairedCrn | TrajCrnMode::PairedCrnStratified => splitmix_hash(
-                        self.game_seed
-                            ^ ((u64::from(self.cb.turn)).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                            ^ 0x1357_9BDF,
-                    ),
-                };
-                let mut prng = nc2000_engine::prng::Prng::new(prng_s);
-                let qc = Battle::roll_quick_claw_with(self.table.ruleset, &mut prng);
-                self.cb.quick_claw_roll = (qc[0] as u8) | ((qc[1] as u8) << 1);
-                self.cb.prng_seed = prng.seed();
+                // Reseed idle-turn PRNG (turn-indexed for CRN synchronization), except on Turn 1's
+                // initial entry where `new()` already seeded/stratified Turn-1 Quick Claw and confusion.
+                if !(self.steps_taken == 0 && self.cb.turn == 1) {
+                    let prng_s = match cfg.crn_mode {
+                        TrajCrnMode::Independent => self.indep_rng.next(),
+                        TrajCrnMode::PairedCrn | TrajCrnMode::PairedCrnStratified => splitmix_hash(
+                            self.game_seed
+                                ^ ((u64::from(self.cb.turn)).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                ^ 0x1357_9BDF,
+                        ),
+                    };
+                    let mut prng = nc2000_engine::prng::Prng::new(prng_s);
+                    let qc = Battle::roll_quick_claw_with(self.table.ruleset, &mut prng);
+                    self.cb.quick_claw_roll = (qc[0] as u8) | ((qc[1] as u8) << 1);
+                    self.cb.prng_seed = prng.seed();
+                }
             }
 
             let mut a0 = [0u8; 7];

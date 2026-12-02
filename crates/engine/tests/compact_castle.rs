@@ -2631,15 +2631,24 @@ fn fuzzer_parity_medium_fixes_futuresight_hp_berserk_toxic_spite_rest_conf_psych
         assert_ne!(c1.mons[1].vol_flags & vol_bit::CONFUSION, 0, "Berserk Gene must confuse on switch-in");
         assert_eq!(c1.mons[1].item, 0, "Berserk Gene must be consumed");
 
-        // Switch-in with Safeguard: +2 Atk, NO confusion, item consumed.
+        // Switch-in with Safeguard: +2 Atk, still confused (matching `Battle::BerserkGeneUpdate` / PS gen2), item consumed.
         let mut c2 = base;
         c2.step_turn(&t, [0, 0]); // Jolteon sets Safeguard
         c2.step_turn(&t, [5, 0]); // Switch to Berserk Gene Snorlax
+        let mut b2 = Battle::from_fixture_with_ruleset(&dex, "1,2,3,4", &p1, &p2, Ruleset::PsStadium2).unwrap();
+        b2.choose(&dex, 0, "team 1,2").unwrap();
+        b2.choose(&dex, 1, "team 1").unwrap();
+        b2.choose(&dex, 0, "move 1").unwrap();
+        b2.choose(&dex, 1, "move 1").unwrap();
+        b2.choose(&dex, 0, "switch 2").unwrap();
+        b2.choose(&dex, 1, "move 1").unwrap();
+        let conf_id = dex.conds_id("confusion").unwrap();
+        let b2_conf = b2.poke(b2.active_id(0).unwrap()).has_volatile(conf_id);
         assert_eq!(c2.mons[1].boosts[stat_idx::ATK], 2);
         assert_eq!(
-            c2.mons[1].vol_flags & vol_bit::CONFUSION,
-            0,
-            "Safeguard must block Berserk Gene confusion"
+            (c2.mons[1].vol_flags & vol_bit::CONFUSION) != 0,
+            b2_conf,
+            "CompactBattle Berserk Gene under Safeguard must match Battle"
         );
         assert_eq!(c2.mons[1].item, 0);
     }

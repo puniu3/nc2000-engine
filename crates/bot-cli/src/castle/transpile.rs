@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use crate::assets::raw_dex_json;
 use crate::castle::page::{
     fold_fullwidth_ascii, jp_dict, norm_jp, norm_jp_keep_gender, parse_team_preview_html,
-    strip_html_comments, strip_html_tags, OptionKind, ParsedBattleTurn, ParsedPdat, ParsedPreview,
-    PbsOption, PreviewMonInfo,
+    strip_html_comments, strip_html_tags, JpDict, OptionKind, ParsedBattleTurn, ParsedPdat,
+    ParsedPreview, PbsOption, PreviewMonInfo,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,26 +439,13 @@ pub fn transpile_llog(
         let blocks = parse_turn_blocks(seg, &players);
         let is_last = t_idx == n_turns;
 
-        // Pre-scan which (side, species_id) actually print `は倒れた。。` in this turn (Trap 1).
-        let mut faint_markers: HashMap<(usize, String), usize> = HashMap::new();
-        for blk in &blocks {
-            let s_hint = blk.alt_side.or(blk.align);
-            for ln in &blk.lines {
-                if let Some(sp_raw) = ln.text.strip_suffix("は倒れた。。") {
-                    if let (Some(s), Some(sp_id)) = (s_hint, dict.lookup_species(sp_raw)) {
-                        *faint_markers.entry((s, sp_id.to_string())).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-
         let mut cur_actor: Option<usize> = None;
         let mut cur_move_id: Option<String> = None;
         let mut caller_move: Option<&'static str> = None;
         let mut pending_hyperbeam: Option<(usize, usize)> = None;
+        let mut pending_confusion_self_hit: Option<usize> = None;
         let mut emitted_sleep_cant: [bool; 2] = [false, false];
         let mut saw_eot_phase = false;
-        let mut upkeep_emitted = false;
 
         let flush_hyperbeam = |pending: &mut Option<(usize, usize)>,
                                active: &[Option<usize>; 2],
@@ -507,6 +494,7 @@ pub fn transpile_llog(
                         cur_actor = Some(s_idx);
                         cur_move_id = None;
                         caller_move = None;
+                        pending_confusion_self_hit = None;
                         active[s_idx] = Some(slot);
                         appeared[s_idx][slot] = true;
                         let mon = &rosters[s_idx][slot];
@@ -515,6 +503,12 @@ pub fn transpile_llog(
                         let hp_str =
                             format_switch_hp(s_idx, slot, &cur_hp, &max_hp, &status_wire);
                         lines.push(format!("|switch|{ident}|{det}|{hp_str}"));
+                        if hp_str.is_empty() && !status_wire[s_idx][slot].is_empty() {
+                            lines.push(format!(
+                                "|-status|{ident}|{}|[silent]",
+                                status_wire[s_idx][slot]
+                            ));
+                        }
                     }
                     continue;
                 }
@@ -540,6 +534,12 @@ pub fn transpile_llog(
                             let hp_str =
                                 format_switch_hp(ds, slot, &cur_hp, &max_hp, &status_wire);
                             lines.push(format!("|drag|{ident}|{det}|{hp_str}"));
+                            if hp_str.is_empty() && !status_wire[ds][slot].is_empty() {
+                                lines.push(format!(
+                                    "|-status|{ident}|{}|[silent]",
+                                    status_wire[ds][slot]
+                                ));
+                            }
                         }
                     }
                     continue;
@@ -563,6 +563,7 @@ pub fn transpile_llog(
                     let mv_raw = &ln.bolds[1];
                     let expected_decl = format!("{sp_raw}の{mv_raw}！");
                     if text == expected_decl {
+                        pending_confusion_self_hit = None;
                         flush_hyperbeam(
                             &mut pending_hyperbeam,
                             &active,
@@ -570,6 +571,19 @@ pub fn transpile_llog(
                             &rosters,
                             &mut lines,
                         );
+                        // Castle prints `<Sp>の<Move>！` followed immediately by `は封じられている！`
+                        // when a Disabled move is attempted (Encore + Disable). Do not emit `|move|`
+                        // or arm `pending_hyperbeam` for an aborted Disabled move.
+                        if blk
+                            .lines
+                            .get(li + 1)
+                            .is_some_and(|nx| nx.text.ends_with("は封じられている！"))
+                        {
+                            cur_actor = Some(s);
+                            cur_move_id = None;
+                            caller_move = None;
+                            continue;
+                        }
                         if let (Some(slot), Some(mut mv_id)) = (
                             find_roster_slot(&rosters[s], sp_raw),
                             dict.lookup_move(mv_raw).map(str::to_string),
@@ -581,11 +595,13 @@ pub fn transpile_llog(
                                     .any(|x| x.text.contains("をスケッチした！"));
                                 if !has_sketch {
                                     if let Some(next_blk) = blocks.get(bi + 1) {
-                                        has_sketch = next_blk
-                                            .lines
-                                            .iter()
-                                            .take(2)
-                                            .any(|x| x.text.contains("をスケッチした！"));
+                                        if next_blk.alt_side.or(next_blk.align) == Some(s) {
+                                            has_sketch = next_blk
+                                                .lines
+                                                .iter()
+                                                .take(2)
+                                                .any(|x| x.text.contains("をスケッチした！"));
+                                        }
                                     }
                                 }
                                 if has_sketch {
@@ -642,19 +658,38 @@ pub fn transpile_llog(
                 if let Some(charge_id) = parse_two_turn_charge_line(text) {
                     if let Some(s) = eff_side.or(cur_actor) {
                         if let Some(slot) = active[s] {
+                            pending_confusion_self_hit = None;
+                            flush_hyperbeam(
+                                &mut pending_hyperbeam,
+                                &active,
+                                &fainted,
+                                &rosters,
+                                &mut lines,
+                            );
                             let actor_ident = format_ident(s, &rosters[s][slot]);
                             let tgt_ident = active[1 - s]
                                 .map(|ts| format_ident(1 - s, &rosters[1 - s][ts]))
                                 .unwrap_or_else(|| actor_ident.clone());
                             let mv_display = dict.move_display(charge_id);
-                            if cur_actor == Some(s) {
-                                if let Some(caller) = caller_move.take() {
-                                    lines.push(format!(
-                                        "|move|{actor_ident}|{mv_display}|{tgt_ident}|[from] move: {caller}|[still]"
-                                    ));
-                                }
+                            let from_caller = if cur_actor == Some(s) {
+                                caller_move.take()
+                            } else {
+                                caller_move = None;
+                                None
+                            };
+                            if let Some(caller) = from_caller {
+                                lines.push(format!(
+                                    "|move|{actor_ident}|{mv_display}|{tgt_ident}|[from] move: {caller}|[still]"
+                                ));
+                            } else if !(cur_actor == Some(s)
+                                && cur_move_id.as_deref() == Some(charge_id))
+                            {
+                                lines.push(format!(
+                                    "|move|{actor_ident}|{mv_display}|{tgt_ident}|[still]"
+                                ));
                             }
                             lines.push(format!("|-prepare|{actor_ident}|{mv_display}"));
+                            cur_actor = Some(s);
                             cur_move_id = Some(charge_id.to_string());
                         }
                     }
@@ -863,7 +898,9 @@ pub fn transpile_llog(
                             continue;
                         }
                         if text.ends_with("はわけもわからず自分を攻撃した！") {
-                            // The accompanying `HP old→new` line carries `[from] confusion`.
+                            // PS.cgi places the resulting `HP old→new` in the next `<P>` block,
+                            // so arm `pending_confusion_self_hit` across block boundaries.
+                            pending_confusion_self_hit = Some(s);
                             continue;
                         }
                         if text.ends_with("は正気に戻った！") {
@@ -931,7 +968,11 @@ pub fn transpile_llog(
                             continue;
                         }
                         if text.contains("タイプを自分に貼り付けた") {
-                            lines.push(format!("|-start|{ident}|typechange"));
+                            if let Some(en_type) = extract_typechange_en(text, &ln.bolds) {
+                                lines.push(format!("|-start|{ident}|typechange|{en_type}"));
+                            } else {
+                                lines.push(format!("|-start|{ident}|typechange"));
+                            }
                             continue;
                         }
                         if text.ends_with("を奪った！") {
@@ -1123,10 +1164,11 @@ pub fn transpile_llog(
                     continue;
                 }
                 if text.ends_with("はあくむをみはじめた！") {
-                    if let Some(s) = eff_side {
-                        if let Some(slot) = active[s] {
-                            let ident = format_ident(s, &rosters[s][slot]);
-                            lines.push(format!("|-start|{ident}|Nightmare"));
+                    let tgt_side = cur_actor.map(|a| 1 - a).or_else(|| eff_side.map(|s| 1 - s));
+                    if let Some(ts_side) = tgt_side {
+                        if let Some(ts) = active[ts_side] {
+                            let tgt = format_ident(ts_side, &rosters[ts_side][ts]);
+                            lines.push(format!("|-start|{tgt}|Nightmare"));
                         }
                     }
                     continue;
@@ -1358,10 +1400,21 @@ pub fn transpile_llog(
                                     status_wire[s][slot] = "";
                                     lines.push(format!("|-curestatus|{ident}|{st}"));
                                 }
-                                BerryCure::Hp => {
-                                    saw_eot_phase = true;
+                                BerryCure::Hp => {}
+                                BerryCure::Pp => {
+                                    let mv_opt = extract_mystery_berry_move(text, &ln.bolds)
+                                        .or_else(|| {
+                                            (cur_actor == Some(s))
+                                                .then(|| cur_move_id.clone())
+                                                .flatten()
+                                        });
+                                    if let Some(mv_id) = mv_opt {
+                                        lines.push(format!(
+                                            "|-activate|{ident}|item: Mystery Berry|{}",
+                                            dict.move_display(&mv_id)
+                                        ));
+                                    }
                                 }
-                                BerryCure::Pp => {}
                             }
                             continue;
                         }
@@ -1470,7 +1523,7 @@ pub fn transpile_llog(
                         {
                             let sp_id = rosters[s][slot].species_id.clone();
                             let mut will_faint =
-                                faint_markers.get(&(s, sp_id)).copied().unwrap_or(0) > 0;
+                                hp_change_faints_immediately(&blocks, bi, li, s, &sp_id, dict);
                             // Trap 1 final-turn Selfdestruct/Explosion double-KO exception:
                             // PS.cgi prints target HP X->0, exploder は倒れた。。, then WIN!
                             // (omitting target's は倒れた。。). Preserve the terminal KO.
@@ -1536,11 +1589,16 @@ pub fn transpile_llog(
                                 };
                                 lines.push(format!("|-heal|{ident}|{hp_token}{from_tag}"));
                             } else {
+                                let is_conf_hit = pending_confusion_self_hit == Some(s)
+                                    || prev_text.contains("わけもわからず自分を攻撃した");
+                                if pending_confusion_self_hit == Some(s) {
+                                    pending_confusion_self_hit = None;
+                                }
                                 let from_tag = if prev_text.contains("毒のダメージ") {
                                     "|[from] psn"
                                 } else if prev_text.contains("火傷のダメージ") {
                                     "|[from] brn"
-                                } else if prev_text.contains("わけもわからず自分を攻撃した") {
+                                } else if is_conf_hit {
                                     "|[from] confusion"
                                 } else if prev_text.contains("まきびしのダメージ") {
                                     "|[from] Spikes"
@@ -1615,12 +1673,9 @@ pub fn transpile_llog(
         // Emit `|upkeep|` + `|turn|{t_idx + 1}` if another segment follows, OR if this is
         // the last segment and we are now entering the next move turn (`emit_next_turn_on_tail`).
         if !is_last || opts.emit_next_turn_on_tail {
-            if !upkeep_emitted {
-                lines.push("|upkeep".to_string());
-                upkeep_emitted = true;
-            }
+            lines.push("|upkeep".to_string());
             lines.push(format!("|turn|{}", t_idx + 1));
-        } else if saw_eot_phase && !upkeep_emitted {
+        } else if saw_eot_phase {
             // Forced switch after EOT damage (Sandstorm / Perish Song): mark upkeep already ran.
             lines.push("|upkeep".to_string());
         }
@@ -1731,6 +1786,97 @@ fn maybe_confirm_max_hp(
         return Some(new_hp);
     }
     None
+}
+
+fn hp_change_faints_immediately(
+    blocks: &[ParsedBlock],
+    bi: usize,
+    li: usize,
+    side: usize,
+    sp_id: &str,
+    dict: &JpDict,
+) -> bool {
+    for (b_idx, blk) in blocks.iter().enumerate().skip(bi) {
+        let s_hint = blk.alt_side.or(blk.align);
+        let start_l = if b_idx == bi { li + 1 } else { 0 };
+        for ln in blk.lines.iter().skip(start_l) {
+            let text = ln.text.as_str();
+            if let Some(sp_raw) = text.strip_suffix("は倒れた。。") {
+                if s_hint == Some(side) && dict.lookup_species(sp_raw) == Some(sp_id) {
+                    return true;
+                }
+                continue;
+            }
+            // Another HP change for this same mon proves it survived the earlier `-> 0` (Focus Band).
+            if let Some((hp_sp_raw, _, _)) = parse_hp_change_line(text) {
+                if s_hint == Some(side) && dict.lookup_species(&hp_sp_raw) == Some(sp_id) {
+                    return false;
+                }
+            }
+            // A subsequent move declaration starts a new action after Focus Band survival.
+            if text.ends_with('！')
+                && ln.bolds.len() >= 2
+                && text == format!("{}の{}！", ln.bolds[0], ln.bolds[1])
+            {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn extract_typechange_en(text: &str, bolds: &[String]) -> Option<&'static str> {
+    let map_type = |raw: &str| -> Option<&'static str> {
+        let t = raw.trim().trim_end_matches("タイプ");
+        match t {
+            "ノーマル" => Some("Normal"),
+            "ほのお" | "炎" => Some("Fire"),
+            "みず" | "水" => Some("Water"),
+            "でんき" | "電気" => Some("Electric"),
+            "くさ" | "草" => Some("Grass"),
+            "こおり" | "氷" => Some("Ice"),
+            "かくとう" | "格闘" => Some("Fighting"),
+            "どく" | "毒" => Some("Poison"),
+            "じめん" | "地面" => Some("Ground"),
+            "ひこう" | "飛行" => Some("Flying"),
+            "エスパー" => Some("Psychic"),
+            "むし" | "虫" => Some("Bug"),
+            "いわ" | "岩" => Some("Rock"),
+            "ゴースト" => Some("Ghost"),
+            "ドラゴン" => Some("Dragon"),
+            "あく" | "悪" => Some("Dark"),
+            "はがね" | "鋼" => Some("Steel"),
+            _ => None,
+        }
+    };
+    for b in bolds.iter().rev() {
+        if let Some(en) = map_type(b) {
+            return Some(en);
+        }
+    }
+    let before = text.split("タイプを自分に貼り付けた").next()?;
+    let after_ha = before.rsplit_once('は').map(|(_, r)| r).unwrap_or(before);
+    map_type(after_ha)
+}
+
+fn extract_mystery_berry_move(text: &str, bolds: &[String]) -> Option<String> {
+    let dict = jp_dict();
+    for b in bolds.iter().rev() {
+        if let Some(mid) = dict.lookup_move(b) {
+            return Some(mid.to_string());
+        }
+    }
+    let before_pp = text
+        .split("のＰＰを回復")
+        .next()
+        .filter(|s| s.len() < text.len())
+        .or_else(|| {
+            text.split("のPPを回復")
+                .next()
+                .filter(|s| s.len() < text.len())
+        })?;
+    let mv_part = before_pp.rsplit_once('で').map(|(_, r)| r).unwrap_or(before_pp);
+    dict.lookup_move(mv_part).map(str::to_string)
 }
 
 fn side_has_later_activity(blocks: &[ParsedBlock], bi: usize, li: usize, side: usize) -> bool {
@@ -2121,9 +2267,7 @@ pub fn build_battle_request(
                 o.hp.unwrap_or(fallback_max),
                 o.max_hp.unwrap_or(fallback_max).max(1),
             )
-        } else if is_active && phase == TurnPhase::Change {
-            (0, fallback_max)
-        } else if tracked_fainted {
+        } else if (is_active && phase == TurnPhase::Change) || tracked_fainted {
             (0, fallback_max)
         } else if let Some((c, m)) = tracked_hp_pair {
             (c, m.max(1))
@@ -2136,10 +2280,10 @@ pub fn build_battle_request(
         let tracked_st = tracker.mon_status(my_side, slot);
         let raw_st = if hp <= 0 {
             "fnt".to_string()
-        } else if is_active && bt.sides[my_side].hp.is_some() {
-            bt.sides[my_side].status.clone()
         } else if let Some(m) = pdat_mon {
             m.status.clone()
+        } else if is_active && bt.sides[my_side].status_parsed {
+            bt.sides[my_side].status.clone()
         } else if let Some(o) = sw_opt.filter(|o| !o.status.is_empty()) {
             o.status.clone()
         } else if tracked_st != Status::None {
@@ -2240,13 +2384,14 @@ pub fn build_battle_request(
         .collect();
 
     let mut req_moves: Vec<Value> = Vec::new();
+    let is_transformed = tracker.mon_is_transformed(my_side, active_slot);
     let has_foreign_move_opt = move_opts.iter().any(|o| {
         o.move_id
             .as_deref()
             .is_some_and(|mid| !set_move_keys.iter().any(|k| k == mid))
     });
 
-    if !move_opts.is_empty() && !has_foreign_move_opt {
+    if !move_opts.is_empty() && !has_foreign_move_opt && !is_transformed {
         // Normal moveset: emit all own moves, marking moves omitted from `<select>` as disabled
         // (Castle omits Disabled / non-Encored / 0-PP moves).
         for (m_idx, key) in set_move_keys.iter().enumerate() {
@@ -2305,9 +2450,20 @@ pub fn build_battle_request(
                         .bindings
                         .insert(format!("move {mid}"), o.value.clone());
                 }
+                let canonical_maxpp = dex.moves.id(mid).map(|id| {
+                    let ms = dex.move_static(id);
+                    let pp_ups = if ms.no_pp_boosts { 0 } else { 3 };
+                    ms.pp * (5 + pp_ups) / 5
+                });
+                let maxpp = if is_transformed {
+                    canonical_maxpp.map(|m| m.min(5)).or(Some(5))
+                } else {
+                    canonical_maxpp
+                };
                 req_moves.push(json!({
                     "id": mid,
                     "pp": o.pp,
+                    "maxpp": maxpp,
                     "disabled": disabled,
                 }));
             }

@@ -826,7 +826,23 @@ fn validate_set(
     }
 
     // ---- gen-2 stat consistency (PS validateStats, mirrored on raw values)
-    let given_ivs = six(&set.ivs, 31);
+    let mut given_ivs = six(&set.ivs, 31);
+    if is_castle {
+        if let Some(m) = &set.ivs {
+            let has_spa = m.contains_key("spa");
+            let has_spd = m.contains_key("spd");
+            if has_spa && !has_spd {
+                given_ivs[4] = given_ivs[3];
+            } else if !has_spa && has_spd {
+                given_ivs[3] = given_ivs[4];
+            }
+        }
+    }
+    for (i, k) in STAT_KEYS.iter().enumerate() {
+        if !(0..=31).contains(&given_ivs[i]) {
+            out.push(err("iv-range", mon_with(json!({ "stat": k, "value": given_ivs[i] }))));
+        }
+    }
     // typed Hidden Power: with maxed IVs PS silently rewrites the DVs to the
     // canonical spread; otherwise the derived type must match the move.
     let mut ivs = given_ivs;
@@ -1351,6 +1367,17 @@ fn canonicalize_set(
 
     // IVs: materialize + clamp, then the derivable DV fixes
     let mut ivs = six(&set.ivs, 31);
+    if is_castle {
+        if let Some(m) = &set.ivs {
+            let has_spa = m.contains_key("spa");
+            let has_spd = m.contains_key("spd");
+            if has_spa && !has_spd {
+                ivs[4] = ivs[3];
+            } else if !has_spa && has_spd {
+                ivs[3] = ivs[4];
+            }
+        }
+    }
     let clamped: Vec<usize> = (0..6).filter(|&i| !(0..=31).contains(&ivs[i])).collect();
     if !clamped.is_empty() {
         note(fix("iv-range", mon_with(json!({ "stats": clamped.iter().map(|&i| STAT_KEYS[i]).collect::<Vec<_>>() }))));

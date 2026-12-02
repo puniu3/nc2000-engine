@@ -82,7 +82,10 @@ impl ObservedPosition {
         observer: &Observer,
         rng: &mut SplitMix64,
     ) -> Self {
-        Self::reconstructed(belief.determinize(dex, &self.battle, observer, rng))
+        Self::reconstructed_with_timers(
+            belief.determinize(dex, &self.battle, observer, rng),
+            self.hidden_timers.clone(),
+        )
     }
 }
 

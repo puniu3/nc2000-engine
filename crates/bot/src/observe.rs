@@ -234,12 +234,15 @@ pub struct Observer {
     opp_hp: Vec<Option<(u32, u32)>>,
     opp_active: Option<usize>,
     opp_confused: bool,
+    opp_confused_silent_residual: bool,
     opp_leftovers_healed: bool,
     opp_safeguard: bool,
     turn_had_faint: bool,
     own_active_species: Option<SpeciesId>,
     own_active_alive: bool,
     own_type_modified: bool,
+    own_foresight: bool,
+    own_pending_bp: bool,
     pending_hp: Option<(usize, SpeciesId)>,
     revision: u64,
 }
@@ -337,17 +340,19 @@ impl Observer {
                 || ((m.hp_den == crate::import::HP_DEN_PERCENT
                     || m.hp_den == crate::import::HP_DEN_PIXELS)
                     && !den_is_plausible_maxhp);
-            let observed_maxhp = if !m.fainted
-                && m.hp_den > 0
-                && !is_scaled_placeholder
-                && ((is_castle && m.appeared)
-                    || (m.hp_den != crate::import::HP_DEN_PERCENT
-                        && m.hp_den != crate::import::HP_DEN_PIXELS))
-            {
-                Some(m.hp_den)
-            } else {
-                None
-            };
+            let observed_maxhp = m.observed_maxhp.or_else(|| {
+                if !m.fainted
+                    && m.hp_den > 0
+                    && !is_scaled_placeholder
+                    && ((is_castle && m.appeared)
+                        || (m.hp_den != crate::import::HP_DEN_PERCENT
+                            && m.hp_den != crate::import::HP_DEN_PIXELS))
+                {
+                    Some(m.hp_den)
+                } else {
+                    None
+                }
+            });
             let sketch_overlay = if is_castle {
                 match m.sketch_overlay.as_deref() {
                     Some(key) => Some(
@@ -386,8 +391,12 @@ impl Observer {
             if let Some(ms) = spec.sides[spec.side].mons.get(a) {
                 obs.own_active_species = dex.species.id(&toid(&ms.species));
                 obs.own_active_alive = !ms.fainted;
+                obs.own_type_modified =
+                    ms.transformed_into.is_some() || ms.type_override.is_some();
+                obs.own_foresight = ms.volatiles.iter().any(|v| v.key == "foresight");
             }
         }
+        obs.own_pending_bp = spec.sides[spec.side].pending_bp;
         let opp = spec.foe();
         if let Some(a) = spec.sides[opp].active {
             if a < obs.mons.len() {
@@ -400,6 +409,15 @@ impl Observer {
         }
         for (slot, ms) in spec.sides[opp].mons.iter().enumerate() {
             if slot < obs.mons.len() {
+                obs.log_suppress[slot] = ms.transformed_into.is_some();
+                obs.mimic_overlay[slot] = match ms.mimic_overlay.as_deref() {
+                    Some(k) => Some(
+                        dex.moves
+                            .id(&toid(k))
+                            .ok_or_else(|| format!("unknown move `{k}`"))?,
+                    ),
+                    None => None,
+                };
                 obs.opp_hp[slot] = if ms.fainted {
                     Some((0, crate::import::HP_DEN_PERCENT as u32))
                 } else if ms.hp_exact.is_some()
@@ -453,12 +471,15 @@ impl Observer {
             opp_hp: vec![None; n],
             opp_active: None,
             opp_confused: false,
+            opp_confused_silent_residual: false,
             opp_leftovers_healed: false,
             opp_safeguard: false,
             turn_had_faint: false,
             own_active_species: None,
             own_active_alive: false,
             own_type_modified: false,
+            own_foresight: false,
+            own_pending_bp: false,
             pending_hp: None,
             revision: 0,
         }
@@ -529,12 +550,15 @@ impl Observer {
             opp_hp: vec![None; n],
             opp_active: None,
             opp_confused: false,
+            opp_confused_silent_residual: false,
             opp_leftovers_healed: false,
             opp_safeguard: false,
             turn_had_faint: false,
             own_active_species: None,
             own_active_alive: false,
             own_type_modified: false,
+            own_foresight: false,
+            own_pending_bp: false,
             pending_hp: None,
             revision: 0,
         }
@@ -809,6 +833,9 @@ impl Observer {
                 dirty |= self.check_on_update_exclusions();
                 let subj = parts.get(1).copied().unwrap_or("");
                 let reason = parts.get(2).copied().unwrap_or("");
+                if self.subject_is_own_side(subj) {
+                    self.own_pending_bp = false;
+                }
                 if let Some(m) = self.opp_subject(subj) {
                     self.called_charging[m] = None;
                     if reason == "slp" {
@@ -819,11 +846,22 @@ impl Observer {
                 }
             }
             "move" => {
+                let subj = parts.get(1).copied().unwrap_or("");
+                if self.subject_is_own_side(subj) {
+                    let mv = toid(parts.get(2).copied().unwrap_or(""));
+                    if mv == "batonpass" {
+                        self.own_pending_bp = true;
+                    } else if !parts.iter().any(|p| p.starts_with("[from] ")) {
+                        self.own_pending_bp = false;
+                    }
+                }
                 dirty |= self.scan_move(&parts, dex);
             }
             "turn" => {
                 self.opp_leftovers_healed = false;
+                self.opp_confused_silent_residual = false;
                 self.turn_had_faint = false;
+                self.own_pending_bp = false;
                 dirty |= self.check_on_update_exclusions();
             }
             "upkeep" => {
@@ -853,7 +891,9 @@ impl Observer {
                                 let mut status_bits = 0u16;
                                 if self.opp_status[m] == Status::Slp {
                                     status_bits |= ITEM_MINT_BERRY | ITEM_MIRACLE_BERRY;
-                                } else if self.opp_status[m] != Status::None || self.opp_confused {
+                                } else if self.opp_status[m] != Status::None
+                                    || (self.opp_confused && !self.opp_confused_silent_residual)
+                                {
                                     status_bits |= ITEM_MIRACLE_BERRY;
                                 }
                                 if self.ruleset.is_castle() {
@@ -890,7 +930,11 @@ impl Observer {
                     self.called_charging.iter_mut().for_each(|c| *c = None);
                     self.called_locked.iter_mut().for_each(|c| *c = None);
                     self.opp_confused = false;
+                    self.opp_confused_silent_residual = false;
                     self.opp_leftovers_healed = false;
+                    if self.ruleset.is_castle() {
+                        self.own_foresight = false;
+                    }
                     let slot = self.opp_subject(subj).or_else(|| self.opp_switch_slot(det, dex));
                     self.opp_active = slot;
                     if let Some(m) = slot {
@@ -903,11 +947,16 @@ impl Observer {
                         }
                     }
                 } else if self.subject_is_own_side(subj) {
+                    let bp = self.own_pending_bp && cmd != "drag";
+                    self.own_pending_bp = false;
                     let sp_name = det.split(',').next().unwrap_or("");
                     self.own_active_species = dex.species.id(&toid(sp_name));
                     let (hp, _, _) = Self::parse_hp_status(hp_s);
                     self.own_active_alive = hp.map_or(true, |(n, _)| n > 0);
                     self.own_type_modified = false;
+                    if !bp {
+                        self.own_foresight = false;
+                    }
                 }
             }
             "faint" => {
@@ -919,6 +968,10 @@ impl Observer {
                     self.called_charging.iter_mut().for_each(|c| *c = None);
                     self.called_locked.iter_mut().for_each(|c| *c = None);
                     self.opp_confused = false;
+                    self.opp_confused_silent_residual = false;
+                    if self.ruleset.is_castle() {
+                        self.own_foresight = false;
+                    }
                     if let Some(m) = self.opp_subject(subj).or(self.opp_active) {
                         self.opp_hp[m] = Some((0, crate::import::HP_DEN_PERCENT as u32));
                         self.opp_status[m] = Status::None;
@@ -927,6 +980,8 @@ impl Observer {
                 } else if self.subject_is_own_side(subj) {
                     self.own_active_alive = false;
                     self.own_type_modified = false;
+                    self.own_foresight = false;
+                    self.own_pending_bp = false;
                 }
             }
             "-damage" => {
@@ -975,6 +1030,7 @@ impl Observer {
                     if st_s == "confusion" {
                         if self.opp_active == Some(m) {
                             self.opp_confused = false;
+                            self.opp_confused_silent_residual = false;
                         }
                     } else {
                         self.opp_status[m] = Status::None;
@@ -992,12 +1048,19 @@ impl Observer {
                 let subj = parts.get(1).copied().unwrap_or("");
                 let what = parts.get(2).copied().unwrap_or("");
                 if self.opp_subject(subj).is_some() && what == "confusion" {
+                    let silent = parts.iter().any(|p| *p == "[silent]");
                     self.opp_confused = true;
+                    // On PS Stadium 2, `lockedmove` fatigue emits `|-start|...|confusion|[silent]`
+                    // AFTER `MiracleBerryCheck` (Order 5) in Residual; Miracle Berry hasn't had a
+                    // chance to proc yet until next turn's `onBeforeMove`.
+                    self.opp_confused_silent_residual = !self.ruleset.is_castle() && silent;
                 }
-                if self.subject_is_own_side(subj)
-                    && (what == "typechange" || what.contains("Foresight"))
-                {
-                    self.own_type_modified = true;
+                if self.subject_is_own_side(subj) {
+                    if what == "typechange" {
+                        self.own_type_modified = true;
+                    } else if what.contains("Foresight") {
+                        self.own_foresight = true;
+                    }
                 }
             }
             "-end" => {
@@ -1005,6 +1068,10 @@ impl Observer {
                 let what = parts.get(2).copied().unwrap_or("");
                 if self.opp_subject(subj).is_some() && what == "confusion" {
                     self.opp_confused = false;
+                    self.opp_confused_silent_residual = false;
+                }
+                if self.subject_is_own_side(subj) && what.contains("Foresight") {
+                    self.own_foresight = false;
                 }
             }
             "-sidestart" | "-sideend" => {
@@ -1190,7 +1257,7 @@ impl Observer {
         }
         if dex.moves.key(id) == "hiddenpower" {
             let tgt = parts.get(3).copied().unwrap_or("");
-            if self.subject_is_own_side(tgt) && !self.own_type_modified {
+            if self.subject_is_own_side(tgt) && !self.own_type_modified && !self.own_foresight {
                 if let Some(def_sp) = self.own_active_species {
                     self.pending_hp = Some((m, def_sp));
                 }
@@ -1333,8 +1400,16 @@ impl Observer {
             return None;
         }
         let rest = &s[2..];
+        let has_active_subpos = rest.starts_with(|c: char| c.is_ascii_lowercase());
         let rest = rest.strip_prefix(|c: char| c.is_ascii_lowercase()).unwrap_or(rest);
         let name = rest.strip_prefix(": ")?;
+        if has_active_subpos {
+            if let Some(a) = self.opp_active {
+                if self.mons.get(a).is_some_and(|m| m.name == name) {
+                    return Some(a);
+                }
+            }
+        }
         let mut found = None;
         for (i, m) in self.mons.iter().enumerate() {
             if m.name == name {

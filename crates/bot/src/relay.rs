@@ -617,9 +617,14 @@ pub fn is_relay_eligible(cb: &CompactBattle, table: &MatchTable, side: usize) ->
     let mut bp_slot: Option<usize> = None;
     let mut has_sub_move = false;
     let mut has_boost_move = false;
+    let act_encored = (act_mon.vol_flags & vol_bit::ENCORE) != 0;
+    let act_enc_slot = act_mon.encore_slot() as usize;
 
     for m_i in 0..spec.num_moves as usize {
-        if act_mon.pp[m_i] == 0 || act_mon.is_slot_disabled(m_i) {
+        if act_mon.pp[m_i] == 0
+            || act_mon.is_slot_disabled(m_i)
+            || (act_encored && m_i != act_enc_slot)
+        {
             continue;
         }
         let ms = &table.move_specs[act_idx][m_i];
@@ -1036,8 +1041,10 @@ fn canonical_mon_key(
     let spec = &table.mons[idx];
     let mut usable_mask = 0u8;
     let mut own_axis_mask = 0u8;
+    let mon_encored = (mon.vol_flags & vol_bit::ENCORE) != 0;
+    let mon_enc_slot = mon.encore_slot() as usize;
     for m_i in 0..spec.num_moves as usize {
-        if mon.pp[m_i] > 0 && !mon.is_slot_disabled(m_i) {
+        if mon.pp[m_i] > 0 && !mon.is_slot_disabled(m_i) && (!mon_encored || m_i == mon_enc_slot) {
             usable_mask |= 1 << m_i;
             if !include_b8 {
                 if let Some(ax) = classify_self_boost_move(table, idx, m_i) {
@@ -1108,8 +1115,41 @@ fn canonical_mon_key(
         | (boost_hash << 25)
         | (dyn_item_extra << 53);
     let mut h = hash_mix(spec.static_fp, packed);
+    let extra_vol = (((mon.vol_flags & vol_bit::FORESIGHT) != 0) as u64)
+        | ((mon_encored as u64) << 1)
+        | ((if mon_encored { mon_enc_slot as u64 } else { 0 }) << 2);
+    if extra_vol != 0 {
+        h = hash_mix(h, extra_vol ^ 0xA5A5_5A5A);
+    }
     if !include_b8 && (mon.status_raw() == Status::Tox as u8 || (mon.status_counter() & 0x10) != 0) {
         h = hash_mix(h, (mon.status_counter() & 0x1F) as u64);
+    }
+    h
+}
+
+#[inline]
+fn eval_weights_fingerprint(w: &EvalWeights) -> u64 {
+    let mut h = 0x243F_6A88_85A3_08D3u64;
+    for &v in &[
+        w.hp,
+        w.alive,
+        w.brn,
+        w.par,
+        w.slp,
+        w.frz,
+        w.psn,
+        w.tox,
+        w.threat,
+        w.pp,
+        w.scale,
+        w.substitute,
+        w.race,
+        w.spikes,
+    ] {
+        h = hash_mix(h, v.to_bits());
+    }
+    for &b in &w.boost {
+        h = hash_mix(h, b.to_bits());
     }
     h
 }
@@ -1129,6 +1169,7 @@ struct FastRelayProbe {
 fn probe_fast_relay(
     cb: &CompactBattle,
     table: &MatchTable,
+    w: &EvalWeights,
     side: usize,
 ) -> Option<(FastRelayProbe, [CanonBench; 2], [CanonBench; 2])> {
     if !is_relay_eligible(cb, table, side) {
@@ -1222,6 +1263,9 @@ fn probe_fast_relay(
         | ((n_recv as u64) << 12)
         | ((n_def_bench as u64) << 14);
     h_lo = hash_mix(h_lo, field_bits);
+    let w_fp = eval_weights_fingerprint(w);
+    h_lo = hash_mix(h_lo, w_fp);
+    h_hi = hash_mix(h_hi, w_fp.rotate_left(31));
     let ruleset_tag = table.ruleset.fingerprint_tag();
     if ruleset_tag != 0 {
         h_lo = hash_mix(h_lo, ruleset_tag);
@@ -1275,8 +1319,13 @@ fn build_cold_lookup(
 
     let mut bp_move_slot = NO_MOVE_SLOT;
     let mut sub_move_slot = NO_MOVE_SLOT;
+    let act_encored = (act_mon.vol_flags & vol_bit::ENCORE) != 0;
+    let act_enc_slot = act_mon.encore_slot() as usize;
     for m_i in 0..act_spec.num_moves as usize {
-        if act_mon.pp[m_i] == 0 || act_mon.is_slot_disabled(m_i) {
+        if act_mon.pp[m_i] == 0
+            || act_mon.is_slot_disabled(m_i)
+            || (act_encored && m_i != act_enc_slot)
+        {
             continue;
         }
         let ms = &table.move_specs[act_idx][m_i];
@@ -2630,8 +2679,8 @@ fn solve_relay_subgame_into(
 
                 for sigma in 0..2usize {
                     let r_i = recv_idx(ell, sigma, k1, k2, k1_len, k2_len);
-                    let mut best_no = 0.01f32;
-                    let mut best_in = 0.01f32;
+                    let mut best_no = -1.0f32;
+                    let mut best_in = -1.0f32;
                     let mut best_rc = 0u8;
 
                     for (rc_i, r_cand) in recv_arr[..n_recv].iter().enumerate() {
@@ -2691,8 +2740,8 @@ fn solve_relay_subgame_into(
                             best_in = v_in;
                         }
                     }
-                    w_pass_no_atk[r_i] = best_no;
-                    w_pass_in_atk[r_i] = best_in;
+                    w_pass_no_atk[r_i] = best_no.max(0.01);
+                    w_pass_in_atk[r_i] = best_in.max(0.01);
                     out.best_receiver_canon[r_i] = best_rc;
 
                     // Precompute direct-combat value for u_R itself attacking without Baton Passing
@@ -2764,8 +2813,15 @@ fn solve_relay_subgame_into(
 
     let zero_b = [0i8; 7];
     let r_bp_item = table.item_spec(cb.mons[act_idx].item).is_brightpowder;
+    let r_encored = (cb.mons[act_idx].vol_flags & vol_bit::ENCORE) != 0;
+    let r_enc_slot = cb.mons[act_idx].encore_slot();
 
-    for pass_i in 0..n_outer_passes {
+    // Seed all DP states up front before outer passes so Haze lookups into
+    // `(k1=0, k2=0)` never read stale LRU-evicted values from `out`.
+    out.v_star = v_direct_tbl;
+    out.v_no_relay = v_direct_tbl;
+
+    for _pass_i in 0..n_outer_passes {
         let ell_start = if has_counter_pivot { 1usize } else { 0usize };
         for ell_rev in 0..=ell_start {
             let ell = ell_start - ell_rev; // 1 -> 0 so ell=1 is finalized before ell=0 Pivot reads it
@@ -2993,41 +3049,44 @@ fn solve_relay_subgame_into(
                             0.0
                         };
 
-                        // Initialize (sigma=0, sigma=1) pair and run 2 exact Bellman sweeps
+                        // Run exact Bellman sweeps over `(sigma=0, sigma=1)`
                         let idx_s0 = state_idx(ell, h_r, 0, k1, k2, k1_len, k2_len);
                         let idx_s1 = state_idx(ell, h_r, 1, k1, k2, k1_len, k2_len);
-                        if pass_i == 0 {
-                            out.v_star[idx_s0] = v_direct_tbl[idx_s0];
-                            out.v_star[idx_s1] = v_direct_tbl[idx_s1];
-                            out.v_no_relay[idx_s0] = v_direct_tbl[idx_s0];
-                            out.v_no_relay[idx_s1] = v_direct_tbl[idx_s1];
-                        }
 
                         for _vi in 0..3usize {
                             for sigma in 0..2usize {
                                 let cur_idx = if sigma == 0 { idx_s0 } else { idx_s1 };
                                 let v_dir_here = v_direct_tbl[cur_idx];
 
-                                // Enumerate active R actions: Pass requires holding >= 1 asset (sigma==1 or boost > 0)
+                                // Enumerate active R actions: Pass requires holding >= 1 asset (sigma==1 or boost > 0);
+                                // if Encored, restrict to the Encored move action.
                                 let mut r_acts = [0usize; MAX_R_ACTIONS];
                                 let mut m = 0usize;
-                                r_acts[m] = ACT_R_ATTACK;
-                                m += 1;
-                                if lookup.sub_move_slot < 4 && sigma == 0 && h_r >= 2 {
+                                if !r_encored || lookup.atk_move_slot == r_enc_slot {
+                                    r_acts[m] = ACT_R_ATTACK;
+                                    m += 1;
+                                }
+                                if !r_encored && lookup.sub_move_slot < 4 && sigma == 0 && h_r >= 2 {
                                     r_acts[m] = ACT_R_SUB;
                                     m += 1;
                                 }
-                                if ax1.move_slot < 4 && k1 + 1 < k1_len && h_r > ax1.hp_cost as usize {
+                                if !r_encored && ax1.move_slot < 4 && k1 + 1 < k1_len && h_r > ax1.hp_cost as usize {
                                     r_acts[m] = ACT_R_BOOST1;
                                     m += 1;
                                 }
-                                if ax2.move_slot < 4 && k2 + 1 < k2_len && h_r > ax2.hp_cost as usize {
+                                if !r_encored && ax2.move_slot < 4 && k2 + 1 < k2_len && h_r > ax2.hp_cost as usize {
                                     r_acts[m] = ACT_R_BOOST2;
                                     m += 1;
                                 }
-                                if sigma == 1 || k1 > 0 || k2 > 0 {
+                                if (sigma == 1 || k1 > 0 || k2 > 0)
+                                    && (!r_encored || lookup.bp_move_slot == r_enc_slot)
+                                {
                                     r_acts[m] = ACT_R_PASS;
                                     m += 1;
+                                }
+                                if m == 0 {
+                                    r_acts[0] = ACT_R_ATTACK;
+                                    m = 1;
                                 }
 
                                 // Enumerate active D actions and map back to 0..3
@@ -3442,7 +3501,7 @@ fn with_solved_relay<R, F: FnOnce(&SolvedRelaySubgame, &ActiveRelayLookup) -> R>
     side: usize,
     f: F,
 ) -> Option<R> {
-    let (probe, recv_arr, def_arr) = probe_fast_relay(cb, table, side)?;
+    let (probe, recv_arr, def_arr) = probe_fast_relay(cb, table, w, side)?;
     let set_idx = (probe.key.key_lo as usize) & (RELAY_CACHE_SETS - 1);
     let act_idx = side * 3 + (probe.act_slot as usize);
     let act_boosts = &cb.mons[act_idx].boosts;

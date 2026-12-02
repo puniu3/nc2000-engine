@@ -1648,7 +1648,9 @@ pub(crate) fn run_compact_preview_iteration_with_hooks(
                 crate::mcts::set_last_sim_end(info);
                 break v;
             }
-            if cb.turn > turn_cap {
+            if cb.turn > turn_cap
+                || (cb.turn == u16::MAX && *depth_out >= u32::from(cfg.horizon.max(1)) * 4)
+            {
                 if let Some(tr) = trace.as_deref_mut() {
                     cb.sync_to_battle(&match_table, dex, battle_buf);
                     tr(SearchTrace::Leaf {
@@ -1791,7 +1793,9 @@ pub(crate) fn run_compact_iteration(
             crate::mcts::set_last_sim_end(info);
             break v;
         }
-        if cb.turn > turn_cap {
+        if cb.turn > turn_cap
+            || (cb.turn == u16::MAX && *depth_out >= u32::from(cfg.horizon.max(1)) * 4)
+        {
             break compact_cf_or_default_leaf(cfg, cb, match_table, cf_tc, turn_cap, rng, false);
         }
         let omit_qc = !cb.quick_claw_observable(match_table);
@@ -1910,7 +1914,9 @@ pub(crate) fn run_compact_iteration_with_endgame(
             crate::mcts::set_last_sim_end(info);
             break v;
         }
-        if cb.turn > turn_cap {
+        if cb.turn > turn_cap
+            || (cb.turn == u16::MAX && *depth_out >= u32::from(cfg.horizon.max(1)) * 4)
+        {
             break if session.can_probe() && session.eligible_compact(cb, match_table) {
                 crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(cb));
                 materialize(cb, match_table, rng, false, session, clock)
@@ -2110,7 +2116,9 @@ pub(crate) fn run_compact_iteration_with_hooks(
                 }
             }
         }
-        if cb.turn > turn_cap {
+        if cb.turn > turn_cap
+            || (cb.turn == u16::MAX && *depth_out >= u32::from(cfg.horizon.max(1)) * 4)
+        {
             if let Some(tr) = trace.as_deref_mut() {
                 cb.sync_to_battle(match_table, dex, battle_buf);
                 tr(SearchTrace::Leaf {
@@ -2178,6 +2186,44 @@ pub(crate) fn default_leaf_cached(
     rollout: bool,
     cache: Option<&nc2000_engine::battle::BattleSearchCache>,
 ) -> f64 {
+    if cfg.settlement.uses_cf_value_puct()
+        && !matches!(
+            sim.request_state,
+            nc2000_engine::state::RequestState::TeamPreview
+        )
+    {
+        let (table, mut cb) =
+            nc2000_engine::compact::CompactBattle::from_battle_with_roster_cache(
+                sim,
+                dex,
+                cache.map(|c| &c.roster_compact),
+            );
+        if cb.outcome != 0 {
+            crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
+            return match cb.outcome {
+                1 => 1.0,
+                2 => 0.0,
+                _ => 0.5,
+            };
+        }
+        if let Some(v) = crate::eval::compact_turn_limit_outcome(&cb, &table) {
+            let mut info = crate::mcts::SimEndInfo::from_compact(&cb);
+            if info.outcome == 0 {
+                info.outcome = crate::mcts::value_to_outcome_code(v);
+            }
+            crate::mcts::set_last_sim_end(info);
+            return v;
+        }
+        let alive_sum =
+            cb.sides[0].alive_mask.count_ones() + cb.sides[1].alive_mask.count_ones();
+        if alive_sum > 3 {
+            let tc = crate::tempo::TempoMatchCache::build(&cb, &table);
+            let v =
+                crate::compact_az::evaluate_cf_value_resolving_switches(&mut cb, &table, Some(&tc), 1.0);
+            crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
+            return v;
+        }
+    }
     if rollout {
         crate::mcts::playout_value_cached(
             sim,
@@ -2207,6 +2253,7 @@ pub(crate) fn default_leaf_cached(
 /// the gate-measured agents.
 struct CompactSkuct {
     match_table: nc2000_engine::compact::MatchTable,
+    tempo_cache: Option<crate::tempo::TempoMatchCache>,
     root_cb: nc2000_engine::compact::CompactBattle,
     nodes: Vec<CompactNode>,
     table: FxHashMap<u64, usize>,
@@ -2292,8 +2339,13 @@ impl SkuctSearch {
                     root_cb.search_key(&match_table, cfg.hp_buckets, omit_qc),
                     0usize,
                 );
+                let tempo_cache = cfg
+                    .settlement
+                    .uses_cf_value_puct()
+                    .then(|| crate::tempo::TempoMatchCache::build(&root_cb, &match_table));
                 Some(Box::new(SkuctCompact::Battle(CompactSkuct {
                     match_table,
+                    tempo_cache,
                     root_cb,
                     nodes: vec![root_node],
                     table: c_table,
@@ -2440,7 +2492,7 @@ impl SkuctSearch {
                         &mut c.table,
                         &mut cb,
                         &c.match_table,
-                        None,
+                        c.tempo_cache.as_ref(),
                         self.turn_cap,
                         0,
                         [None, None],
@@ -2536,7 +2588,7 @@ impl SkuctSearch {
                                 &mut c.table,
                                 &mut cb,
                                 &c.match_table,
-                                None,
+                                c.tempo_cache.as_ref(),
                                 dex,
                                 &mut sim,
                                 self.turn_cap,

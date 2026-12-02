@@ -238,10 +238,40 @@ pub fn compact_interior_noop_mask(
             || me.partially_trapped());
     let foe_foresight = foe_alive && (foe.vol_flags & vol_bit::FORESIGHT) != 0;
 
+    let mut foe_has_pain_split = false;
+    let mut foe_may_break_sub_first = false;
+    if foe_alive {
+        let f_nm = table.mons[d_idx].num_moves as usize;
+        for m in 0..f_nm {
+            if foe.pp[m] > 0 && !foe.is_slot_disabled(m) {
+                let fms = &table.move_specs[d_idx][m];
+                if fms.special_kind == SpecialMoveKind::PainSplit {
+                    foe_has_pain_split = true;
+                }
+                if !fms.is_status && fms.base_power > 0 {
+                    foe_may_break_sub_first = true;
+                }
+            }
+        }
+        let my_spd = effective_speed(cb, table, side, a_slot);
+        let foe_spd = effective_speed(cb, table, opp, d_slot);
+        let foe_has_qc = table.item_spec(foe.item).is_quick_claw;
+        let foe_has_prio_dmg = (0..f_nm).any(|m| {
+            foe.pp[m] > 0
+                && !foe.is_slot_disabled(m)
+                && !table.move_specs[d_idx][m].is_status
+                && table.move_specs[d_idx][m].priority > 0
+        });
+        if my_spd > foe_spd && !foe_has_qc && !foe_has_prio_dmg {
+            foe_may_break_sub_first = false;
+        }
+    }
+    let forced_struggle = cb.is_forced_struggle(table, side);
+
     let mut mask = 0u8;
     for i in 0..n_acts.min(7) {
         let act = acts[i];
-        if act >= 4 {
+        if act >= 4 || forced_struggle {
             continue;
         }
         let m_slot = act as usize;
@@ -319,7 +349,9 @@ pub fn compact_interior_noop_mask(
             }
             SpecialMoveKind::BellyDrum
                 if (me.boosts[0] >= 6 && !foe_can_uncap_boost)
-                    || (!me_has_heal_berry && (me.hp() as i32) * 16 <= (maxhp as i32) * 7) =>
+                    || (!me_has_heal_berry
+                        && !foe_has_pain_split
+                        && (me.hp() as i32) * 16 <= (maxhp as i32) * 7) =>
             {
                 mask |= 1u8 << i;
                 continue;
@@ -337,11 +369,13 @@ pub fn compact_interior_noop_mask(
             _ => {}
         }
 
-        // 5. Substitute already up or safely below HP-bucket-4 boundary (sound under 16-bucket TT).
+        // 5. Substitute already up (only when foe cannot break it first) or safely below HP-bucket-4 boundary.
         if ms.is_substitute
-            && (me_has_sub
+            && ((me_has_sub && !foe_may_break_sub_first)
                 || maxhp <= 1
-                || (!me_has_heal_berry && (me.hp() as i32) * 16 <= (maxhp as i32) * 3))
+                || (!me_has_heal_berry
+                    && !foe_has_pain_split
+                    && (me.hp() as i32) * 16 <= (maxhp as i32) * 3))
         {
             mask |= 1u8 << i;
             continue;
@@ -449,6 +483,8 @@ fn move_dmg_stats(
         let cache_ok = !ce.any_dynamic_bp
             && !(ce.has_weather_acc && weather_active)
             && !(ce.has_drain && def_has_sub)
+            && cv.mon(att_side, att_slot).item_matches_init(&table.item_spec(att_mon.item))
+            && cv.mon(def_side, def_slot).item_matches_init(&table.item_spec(def_mon.item))
             && (def_mon.vol_flags & vol_bit::FORESIGHT) == 0
             && (att_mon.ext_flags
                 & (ext_vol_bit::FOCUS_ENERGY
@@ -501,9 +537,12 @@ fn move_dmg_stats(
     }
     let (frac, acc) =
         cb.expected_hit_fraction_with_acc(table, att_side, att_slot, def_side, def_slot, m_slot);
-    let hp_frac = (def_hp / def_maxhp).max(0.01);
-    let p_ko = ((frac as f32) / hp_frac).clamp(0.0, 1.0);
-    ((frac as f32).clamp(0.0, 2.0), p_ko, (acc as f32).clamp(0.0, 1.0))
+    // `expected_hit_fraction_with_acc` already returns expected damage divided by current `def_hp`.
+    let hp_frac = (def_hp / def_maxhp).clamp(0.0, 1.0);
+    let d_cur = frac as f32;
+    let d_max = (d_cur * hp_frac).clamp(0.0, 2.0);
+    let p_ko = d_cur.clamp(0.0, 1.0);
+    (d_max, p_ko, (acc as f32).clamp(0.0, 1.0))
 }
 
 /// Return `(best_non_boom_dmg_vs_maxhp, best_ohko_prob)` for `(att_side, att_slot) -> (def_side, def_slot)`.
@@ -670,7 +709,9 @@ fn extract_policy_features_inner(
     ctx[1] = foe_hp_f;
     ctx[2] = (expected_sleep_turns(cb, side, a_slot) as f32 / 4.0).clamp(0.0, 1.0);
     ctx[3] = if my_st == Status::Par as u8 { 1.0 } else { 0.0 };
-    ctx[4] = if matches!(my_st, 2 | 3 | 4 | 5) { 1.0 } else { 0.0 }; // brn/frz/psn/tox
+    // NOTE: Frozen Gen-1 `P_net` weights (`compact_az_weights`) were trained with `matches!(my_st, 2 | 3 | 4 | 5)`
+    // (`Status::{Brn=1, Par=2, Slp=3, Frz=4, Psn=5, Tox=6}` — intentionally kept bit-exact for weight compatibility).
+    ctx[4] = if matches!(my_st, 2 | 3 | 4 | 5) { 1.0 } else { 0.0 };
     ctx[5] = (expected_sleep_turns(cb, opp, d_slot) as f32 / 4.0).clamp(0.0, 1.0);
     ctx[6] = if foe_st != 0 && foe_st != Status::Slp as u8 { 1.0 } else { 0.0 };
     ctx[7] = ((me.sub_hp() as f32 / my_maxhp) * 4.0).clamp(0.0, 1.0);
@@ -1302,6 +1343,8 @@ fn fast_raw_pair_stats(
         let cache_ok = !ce.any_dynamic_bp
             && !(ce.has_weather_acc && weather_active)
             && !(ce.has_drain && def_has_sub)
+            && cv.mon(att_side, att_slot).item_matches_init(&table.item_spec(att_mon.item))
+            && cv.mon(def_side, def_slot).item_matches_init(&table.item_spec(def_mon.item))
             && (def_mon.vol_flags & vol_bit::FORESIGHT) == 0
             && (att_mon.ext_flags
                 & (ext_vol_bit::FOCUS_ENERGY
@@ -1346,16 +1389,30 @@ fn fast_raw_pair_stats(
             {
                 let md = ce.moves[bns];
                 if md.mean_dmg > 0.0 {
-                    let eff = if table.move_specs[att_idx][bns].is_recharge {
-                        let ko = fast_ko_prob(&md, def_hp) as f32;
-                        best_ko = ko;
-                        if ko < 0.85 { md.mean_dmg * 0.55 } else { md.mean_dmg }
-                    } else {
-                        best_ko = fast_ko_prob(&md, def_hp) as f32;
-                        md.mean_dmg
-                    };
-                    best_d_max = (eff * inv_def_max).clamp(0.0, 1.5);
-                    best_d_cur = (eff * inv_def_hp).clamp(0.0, 1.5);
+                    best_ko = fast_ko_prob(&md, def_hp) as f32;
+                    best_d_max = (md.mean_dmg * inv_def_max).clamp(0.0, 1.5);
+                    best_d_cur = (md.mean_dmg * inv_def_hp).clamp(0.0, 1.5);
+                    // A higher-accuracy lower-BP move can still have strictly higher OHKO probability
+                    // when `best_norm_slot` is inaccurate (e.g. Thunder vs Thunderbolt at low foe HP).
+                    if best_ko < 0.999 && md.p_hit < 0.999 {
+                        let nm = table.mons[att_idx].num_moves as usize;
+                        for m in 0..nm {
+                            if m == bns || att_mon.pp[m] == 0 || att_mon.is_slot_disabled(m) {
+                                continue;
+                            }
+                            let ms = &table.move_specs[att_idx][m];
+                            if ms.is_status || ms.is_selfdestruct {
+                                continue;
+                            }
+                            let md_alt = ce.moves[m];
+                            if md_alt.max_norm > 0.0 || md_alt.mean_dmg > 0.0 {
+                                let ko_alt = fast_ko_prob(&md_alt, def_hp) as f32;
+                                if ko_alt > best_ko {
+                                    best_ko = ko_alt;
+                                }
+                            }
+                        }
+                    }
                 }
                 let bs = ce.boom_slot as usize;
                 if bs < 4 && att_mon.pp[bs] > 0 && !att_mon.is_slot_disabled(bs) {
@@ -1425,7 +1482,7 @@ fn fast_raw_pair_stats(
     let mut best_d_cur = 0.0f32;
     let mut best_ko = 0.0f32;
     let mut boom_d = 0.0f32;
-    let hp_frac = (def_hp * inv_def_max).max(0.01);
+    let hp_frac = (def_hp * inv_def_max).clamp(0.0, 1.0);
     for m in 0..nm {
         if att_mon.pp[m] == 0 || att_mon.is_slot_disabled(m) {
             continue;
@@ -1436,16 +1493,19 @@ fn fast_raw_pair_stats(
         }
         let (frac, _) =
             cb.expected_hit_fraction_with_acc(table, att_side, att_slot, def_side, def_slot, m);
-        let dm = (frac as f32).clamp(0.0, 1.5);
+        // `expected_hit_fraction_with_acc` already returns expected damage / current `def_hp`.
+        let dc_raw = frac as f32;
+        let dm = (dc_raw * hp_frac).clamp(0.0, 1.5);
         if ms.is_selfdestruct {
             if dm > boom_d {
                 boom_d = dm;
             }
             continue;
         }
-        let ko = (dm / hp_frac).clamp(0.0, 1.0);
-        let eff_dm = if ms.is_recharge && ko < 0.85 { dm * 0.55 } else { dm };
-        let dc = (eff_dm / hp_frac).clamp(0.0, 1.5);
+        let ko = dc_raw.clamp(0.0, 1.0);
+        let eff_scale = if ms.is_recharge && ko < 0.85 { 0.55 } else { 1.0 };
+        let eff_dm = (dm * eff_scale).clamp(0.0, 1.5);
+        let dc = (dc_raw * eff_scale).clamp(0.0, 1.5);
         if eff_dm > best_d_max {
             best_d_max = eff_dm;
         }
@@ -1600,7 +1660,10 @@ fn extract_mon_roles(
             } else if ms.special_kind == SpecialMoveKind::Haze {
                 r.has_phaze = 1.0;
             }
-            if matches!(ms.primary_status, 1 | 4 | 6)
+            if matches!(
+                ms.primary_status,
+                s if s == Status::Par as u8 || s == Status::Slp as u8 || s == Status::Tox as u8
+            )
                 || matches!(
                     ms.special_kind,
                     SpecialMoveKind::Encore | SpecialMoveKind::MeanLook | SpecialMoveKind::PerishSong

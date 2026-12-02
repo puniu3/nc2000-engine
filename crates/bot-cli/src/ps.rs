@@ -38,7 +38,13 @@ use crate::teams::{
 
 const DYNAMIC_OPEN_FORMAT_ID: &str = "gen2nintendocup2000noohkostadium2strict";
 const DEBOUNCE_MS: u64 = 100;
+const MAX_DEBOUNCE_CAP_MS: u64 = 500;
 const RECONNECT_MS: u64 = 500;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_PING_IDLE: Duration = Duration::from_secs(30);
+const WS_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOGIN_OVERALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct PsArgs {
@@ -183,27 +189,52 @@ fn is_noise_cmd(cmd: &str) -> bool {
 }
 
 fn normalize_ws_url(raw: &str) -> String {
-    let mut u = if raw.starts_with("ws://") || raw.starts_with("wss://") {
-        raw.to_string()
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let mut u = if lower.starts_with("ws://") {
+        format!("ws://{}", &trimmed[5..])
+    } else if lower.starts_with("wss://") {
+        format!("wss://{}", &trimmed[6..])
     } else {
-        format!("ws://{raw}")
+        format!("ws://{trimmed}")
     };
     if !u.ends_with("/showdown/websocket") {
-        u = format!("{}/showdown/websocket", u.trim_end_matches('/'));
+        u = format!("{u}/showdown/websocket");
     }
     u
 }
 
-fn set_ws_read_timeout(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, timeout: Duration) {
+fn set_ws_timeouts(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) {
     match ws.get_mut() {
         MaybeTlsStream::Plain(stream) => {
-            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_read_timeout(Some(read_timeout));
+            let _ = stream.set_write_timeout(Some(write_timeout));
         }
         MaybeTlsStream::Rustls(stream) => {
-            let _ = stream.get_mut().set_read_timeout(Some(timeout));
+            let _ = stream.get_mut().set_read_timeout(Some(read_timeout));
+            let _ = stream.get_mut().set_write_timeout(Some(write_timeout));
         }
         _ => {}
     }
+}
+
+fn send_ws_text(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, msg: &str) -> Result<(), String> {
+    ws.send(Message::Text(msg.to_string()))
+        .map_err(|e| format!("websocket send error: {e}"))
+}
+
+enum BattleErr {
+    WsSend(String),
+    Room(String),
+}
+
+enum LoginErr {
+    Transient(String),
+    Fatal(String),
 }
 
 fn urlencode(s: &str) -> String {
@@ -422,6 +453,7 @@ struct BattleDriver {
     side: Option<usize>,
     foe_name: Option<String>,
     dynamic_opp_sets: Option<Vec<PokemonSet>>,
+    opp_pinned: bool,
     line_buffer: Vec<String>,
     visible_lines: Vec<String>,
     logged_line_count: usize,
@@ -429,6 +461,7 @@ struct BattleDriver {
     protocol_reset: bool,
     logged_rqids: HashSet<String>,
     pending_req: Option<String>,
+    req_received_at: Option<Instant>,
     last_req: Option<String>,
     err_recoveries: u32,
     sentchoice: Option<String>,
@@ -470,6 +503,7 @@ impl BattleDriver {
             side: None,
             foe_name: None,
             dynamic_opp_sets: None,
+            opp_pinned: false,
             line_buffer: Vec::new(),
             visible_lines: Vec::new(),
             logged_line_count: 0,
@@ -477,6 +511,7 @@ impl BattleDriver {
             protocol_reset: false,
             logged_rqids: HashSet::new(),
             pending_req: None,
+            req_received_at: None,
             last_req: None,
             err_recoveries: 0,
             sentchoice: None,
@@ -501,11 +536,13 @@ impl BattleDriver {
 
     fn reset_for_rejoin(&mut self) {
         self.agent = None;
+        self.opp_pinned = false;
         self.line_buffer.clear();
         self.visible_lines.clear();
         self.logged_line_count = 0;
         self.protocol_reset = true;
         self.pending_req = None;
+        self.req_received_at = None;
         self.last_req = None;
         self.err_recoveries = 0;
         self.sentchoice = None;
@@ -715,6 +752,7 @@ pub fn run_service(acct: PsAccountConfig, log_dir: PathBuf, control: ServiceCont
                     "[ps:{}] service panicked (isolated); restarting in {backoff_secs}s",
                     acct.name
                 ));
+                control.mark_unhealthy();
                 if !control.sleep_interruptible(Duration::from_secs(backoff_secs)) {
                     break;
                 }
@@ -862,6 +900,7 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
     let ws_url = normalize_ws_url(&ctx.args.server);
     let mut drivers: HashMap<String, BattleDriver> = HashMap::new();
     let mut battle_guards: HashMap<String, MatchGuard> = HashMap::new();
+    let mut pending_accept_guard: Option<(MatchGuard, Instant, String)> = None;
     let mut battle_idx: u64 = 0;
     let mut current_team: Option<ChosenTeam> = Some(initial_team);
     let mut reconnect_delay_ms: u64 = RECONNECT_MS;
@@ -888,7 +927,6 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
         }
         let (mut ws, _) = match connect(&ws_url) {
             Ok(pair) => {
-                reconnect_delay_ms = RECONNECT_MS;
                 last_connect_err_log = None;
                 pair
             }
@@ -909,7 +947,7 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                 continue;
             }
         };
-        set_ws_read_timeout(&mut ws, Duration::from_millis(50));
+        set_ws_timeouts(&mut ws, Duration::from_millis(50), WS_WRITE_TIMEOUT);
         ctx.log("socket open");
 
         let mut challstr = String::new();
@@ -919,14 +957,12 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
         let mut dynamic_open_authed = !ctx.dynamic_open;
         let mut dynamic_open_auth_deadline: Option<Instant> = None;
         let mut pending_challenges: HashMap<String, String> = HashMap::new();
-        let mut pending_accept_guard: Option<(MatchGuard, Instant)> = None;
         let mut outgoing_to = String::new();
         let mut last_challenge_at = Instant::now() - Duration::from_secs(60);
         let mut last_tick = Instant::now();
-
-        let send_ws = |ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, msg: &str| {
-            let _ = ws.send(Message::Text(msg.to_string()));
-        };
+        let mut last_rx = Instant::now();
+        let mut last_ping_sent: Option<Instant> = None;
+        let mut awaiting_pong = false;
 
         'conn: loop {
             if is_shutdown() || (ctx.args.games > 0 && ctx.games_done >= ctx.args.games) {
@@ -936,16 +972,23 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
 
             if let Some(dl) = dynamic_open_auth_deadline {
                 if !dynamic_open_authed && Instant::now() >= dl {
-                    return Err(
-                        "dynamic-open authentication timed out; verify server plugin and NC2000_DYNAMIC_OPEN_TOKEN"
-                            .to_string(),
-                    );
+                    let msg = "dynamic-open authentication timed out; verify server plugin and NC2000_DYNAMIC_OPEN_TOKEN";
+                    if drivers.values().any(|d| !d.ended) {
+                        ctx.log(&format!("{msg}; reconnecting to preserve active battles"));
+                        let _ = ws.close(None);
+                        break 'conn;
+                    }
+                    return Err(msg.to_string());
                 }
             }
 
             // 1. Read incoming WebSocket frames (non-blocking with 50ms timeout)
             match ws.read() {
                 Ok(Message::Text(text)) => {
+                    last_rx = Instant::now();
+                    awaiting_pong = false;
+                    last_ping_sent = None;
+
                     let mut room = "";
                     let mut lines_iter = text.split('\n');
                     let mut lines: Vec<&str> = Vec::new();
@@ -964,8 +1007,11 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                         if need_create {
                             let team = current_team
                                 .clone()
-                                .or_else(|| ctx.pick_next_team().ok())
-                                .ok_or("no own team available for battle")?;
+                                .or_else(|| ctx.pick_next_team().ok());
+                            let Some(team) = team else {
+                                ctx.log(&format!("[{room}] no own team available for battle"));
+                                continue;
+                            };
                             drivers.insert(
                                 room.to_string(),
                                 BattleDriver::new(
@@ -982,9 +1028,23 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                             battle_idx += 1;
                         }
                         if let Some(driver) = drivers.get_mut(room) {
-                            handle_battle_frame(&mut ctx, driver, &lines, &mut ws)?;
-                            if driver.ended {
-                                battle_guards.remove(room);
+                            match handle_battle_frame(&mut ctx, driver, &lines, &mut ws) {
+                                Ok(()) => {
+                                    if driver.ended {
+                                        battle_guards.remove(room);
+                                    }
+                                }
+                                Err(BattleErr::WsSend(e)) => {
+                                    ctx.log(&format!("[{room}] {e}; reconnecting"));
+                                    let _ = ws.close(None);
+                                    break 'conn;
+                                }
+                                Err(BattleErr::Room(e)) => {
+                                    ctx.desyncs += 1;
+                                    ctx.log(&format!("[{room}] room error: {e}"));
+                                    driver.pending_req = None;
+                                    driver.req_received_at = None;
+                                }
                             }
                         }
                     } else {
@@ -1000,8 +1060,30 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                             match cmd {
                                 "challstr" => {
                                     challstr = rest.to_string();
-                                    let trn = perform_login(&ctx, &challstr)?;
-                                    send_ws(&mut ws, &trn);
+                                    match perform_login(&ctx, &challstr) {
+                                        Ok(trn) => {
+                                            if let Err(e) = send_ws_text(&mut ws, &trn) {
+                                                ctx.log(&format!("{e}; reconnecting"));
+                                                let _ = ws.close(None);
+                                                break 'conn;
+                                            }
+                                        }
+                                        Err(LoginErr::Transient(e)) => {
+                                            ctx.log(&format!("transient login error ({e}); reconnecting"));
+                                            let _ = ws.close(None);
+                                            break 'conn;
+                                        }
+                                        Err(LoginErr::Fatal(e)) => {
+                                            if drivers.values().any(|d| !d.ended) {
+                                                ctx.log(&format!(
+                                                    "login error during reconnect ({e}); retrying"
+                                                ));
+                                                let _ = ws.close(None);
+                                                break 'conn;
+                                            }
+                                            return Err(e);
+                                        }
+                                    }
                                 }
                                 "updateuser" => {
                                     let mut parts = rest.split('|');
@@ -1012,6 +1094,7 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                                         && !logged_in
                                     {
                                         logged_in = true;
+                                        reconnect_delay_ms = RECONNECT_MS;
                                         if let Some(ctrl) = control.as_ref() {
                                             _connected_guard = Some(ctrl.enter_ps_connected());
                                         }
@@ -1019,23 +1102,44 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                                         if ctx.dynamic_open {
                                             dynamic_open_authed = false;
                                             let tok = ctx.args.dynamic_open_token.trim();
-                                            send_ws(&mut ws, &format!("|/nc2000botauth {tok}"));
+                                            if let Err(e) =
+                                                send_ws_text(&mut ws, &format!("|/nc2000botauth {tok}"))
+                                            {
+                                                ctx.log(&format!("{e}; reconnecting"));
+                                                let _ = ws.close(None);
+                                                break 'conn;
+                                            }
                                             ctx.log("authenticating dynamic-open connection");
                                             dynamic_open_auth_deadline =
                                                 Some(Instant::now() + Duration::from_secs(5));
                                         }
                                         if !ctx.args.no_lobby && !ctx.args.lobby.is_empty() {
-                                            send_ws(
+                                            if let Err(e) = send_ws_text(
                                                 &mut ws,
                                                 &format!("|/join {}", ctx.args.lobby),
-                                            );
+                                            ) {
+                                                ctx.log(&format!("{e}; reconnecting"));
+                                                let _ = ws.close(None);
+                                                break 'conn;
+                                            }
                                         }
+                                        let mut rejoin_send_err = None;
                                         for (r, d) in drivers.iter_mut() {
                                             if !d.ended {
                                                 d.awaiting_replay = true;
-                                                send_ws(&mut ws, &format!("|/join {r}"));
+                                                if let Err(e) =
+                                                    send_ws_text(&mut ws, &format!("|/join {r}"))
+                                                {
+                                                    rejoin_send_err = Some(e);
+                                                    break;
+                                                }
                                                 ctx.log(&format!("rejoining {r}"));
                                             }
+                                        }
+                                        if let Some(e) = rejoin_send_err {
+                                            ctx.log(&format!("{e}; reconnecting"));
+                                            let _ = ws.close(None);
+                                            break 'conn;
                                         }
                                     }
                                 }
@@ -1049,9 +1153,14 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                                             dynamic_open_auth_deadline = None;
                                             ctx.log("dynamic-open connection authenticated");
                                         } else {
-                                            return Err(format!(
-                                                "dynamic-open authentication failed: {detail}"
-                                            ));
+                                            let msg =
+                                                format!("dynamic-open authentication failed: {detail}");
+                                            if drivers.values().any(|d| !d.ended) {
+                                                ctx.log(&format!("{msg}; reconnecting"));
+                                                let _ = ws.close(None);
+                                                break 'conn;
+                                            }
+                                            return Err(msg);
                                         }
                                     }
                                 }
@@ -1062,10 +1171,42 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                                         ctx.log(&format!(
                                             "bare guest login refused ({msg}); trying login server"
                                         ));
-                                        let trn = guest_assertion_login(&ctx, &challstr)?;
-                                        send_ws(&mut ws, &trn);
+                                        match guest_assertion_login(&ctx, &challstr) {
+                                            Ok(trn) => {
+                                                if let Err(e) = send_ws_text(&mut ws, &trn) {
+                                                    ctx.log(&format!("{e}; reconnecting"));
+                                                    let _ = ws.close(None);
+                                                    break 'conn;
+                                                }
+                                            }
+                                            Err(LoginErr::Transient(e)) => {
+                                                ctx.log(&format!(
+                                                    "transient guest assertion error ({e}); reconnecting"
+                                                ));
+                                                let _ = ws.close(None);
+                                                break 'conn;
+                                            }
+                                            Err(LoginErr::Fatal(e)) => {
+                                                if drivers.values().any(|d| !d.ended) {
+                                                    ctx.log(&format!(
+                                                        "guest assertion error during reconnect ({e}); retrying"
+                                                    ));
+                                                    let _ = ws.close(None);
+                                                    break 'conn;
+                                                }
+                                                return Err(e);
+                                            }
+                                        }
                                     } else {
-                                        return Err(format!("login failed: {msg}"));
+                                        let err_msg = format!("login failed: {msg}");
+                                        if drivers.values().any(|d| !d.ended) {
+                                            ctx.log(&format!(
+                                                "{err_msg} during reconnect; retrying"
+                                            ));
+                                            let _ = ws.close(None);
+                                            break 'conn;
+                                        }
+                                        return Err(err_msg);
                                     }
                                 }
                                 "updatechallenges" => {
@@ -1107,6 +1248,14 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                                                 if outgoing_to == u1 || outgoing_to == u2 {
                                                     outgoing_to.clear();
                                                 }
+                                                if let Some((_, _, ref accepted_from)) =
+                                                    pending_accept_guard
+                                                {
+                                                    if *accepted_from == u1 || *accepted_from == u2
+                                                    {
+                                                        pending_accept_guard = None;
+                                                    }
+                                                }
                                             } else if u1 == me {
                                                 outgoing_to = u2;
                                             } else if u2 == me {
@@ -1124,13 +1273,27 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                     }
                 }
                 Ok(Message::Ping(payload)) => {
-                    let _ = ws.send(Message::Pong(payload));
+                    last_rx = Instant::now();
+                    awaiting_pong = false;
+                    last_ping_sent = None;
+                    if let Err(e) = ws.send(Message::Pong(payload)) {
+                        ctx.log(&format!("websocket pong send error ({e}); reconnecting"));
+                        let _ = ws.close(None);
+                        break 'conn;
+                    }
+                }
+                Ok(Message::Pong(_)) => {
+                    last_rx = Instant::now();
+                    awaiting_pong = false;
+                    last_ping_sent = None;
                 }
                 Ok(Message::Close(_)) => {
                     ctx.log("socket closed by server");
                     break 'conn;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    last_rx = Instant::now();
+                }
                 Err(tungstenite::Error::Io(ref e))
                     if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(e) => {
@@ -1150,16 +1313,53 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                 })
                 .map(|(r, _)| r.clone())
                 .collect();
+            let mut ws_broken = false;
             for room in ready_rooms {
                 if let Some(driver) = drivers.get_mut(&room) {
                     driver.act_deadline = None;
-                    act_battle(&mut ctx, driver, &mut ws)?;
+                    match act_battle(&mut ctx, driver, &mut ws) {
+                        Ok(()) => {}
+                        Err(BattleErr::WsSend(e)) => {
+                            ctx.log(&format!("[{room}] {e}; reconnecting"));
+                            ws_broken = true;
+                            break;
+                        }
+                        Err(BattleErr::Room(e)) => {
+                            ctx.desyncs += 1;
+                            ctx.log(&format!("[{room}] battle error: {e}"));
+                            driver.pending_req = None;
+                            driver.req_received_at = None;
+                        }
+                    }
                 }
             }
+            if ws_broken {
+                let _ = ws.close(None);
+                break 'conn;
+            }
 
-            // 3. Periodic tick: cleanup finished rooms, accept/issue challenges
+            // 3. Periodic tick: keepalive ping, cleanup finished rooms, accept/issue challenges
             if now.duration_since(last_tick) >= Duration::from_secs(1) {
                 last_tick = now;
+                if awaiting_pong {
+                    if last_ping_sent
+                        .map(|t| now.duration_since(t) >= WS_PONG_TIMEOUT)
+                        .unwrap_or(false)
+                    {
+                        ctx.log("websocket pong timed out; reconnecting");
+                        let _ = ws.close(None);
+                        break 'conn;
+                    }
+                } else if now.duration_since(last_rx) >= WS_PING_IDLE {
+                    if let Err(e) = ws.send(Message::Ping(Vec::new())) {
+                        ctx.log(&format!("websocket ping send error ({e}); reconnecting"));
+                        let _ = ws.close(None);
+                        break 'conn;
+                    }
+                    awaiting_pong = true;
+                    last_ping_sent = Some(now);
+                }
+
                 drivers.retain(|r, d| {
                     let drop_it = d.ended
                         && d.ended_at
@@ -1170,7 +1370,7 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                     }
                     !drop_it
                 });
-                if let Some((_, since)) = &pending_accept_guard {
+                if let Some((_, since, _)) = &pending_accept_guard {
                     if now.duration_since(*since) >= Duration::from_secs(15) {
                         pending_accept_guard = None;
                     }
@@ -1186,18 +1386,41 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                     if !ctx.args.challenge.is_empty() {
                         if !outgoing_to.is_empty() {
                             if now.duration_since(last_challenge_at) >= Duration::from_secs(30) {
-                                send_ws(&mut ws, &format!("|/cancelchallenge {outgoing_to}"));
+                                if let Err(e) = send_ws_text(
+                                    &mut ws,
+                                    &format!("|/cancelchallenge {outgoing_to}"),
+                                ) {
+                                    ctx.log(&format!("{e}; reconnecting"));
+                                    let _ = ws.close(None);
+                                    break 'conn;
+                                }
                                 outgoing_to.clear();
                             }
                         } else if now.duration_since(last_challenge_at) >= Duration::from_secs(8) {
                             last_challenge_at = now;
-                            let team = ctx.pick_next_team()?;
+                            let team = match ctx.pick_next_team() {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    ctx.log(&format!("warning: failed to load own team: {e}"));
+                                    continue;
+                                }
+                            };
                             let packed = pack_team(&team.sets);
-                            send_ws(&mut ws, &format!("|/utm {packed}"));
-                            send_ws(
-                                &mut ws,
-                                &format!("|/challenge {}, {}", ctx.args.challenge, ctx.args.format),
-                            );
+                            if let Err(e) = send_ws_text(&mut ws, &format!("|/utm {packed}"))
+                                .and_then(|()| {
+                                    send_ws_text(
+                                        &mut ws,
+                                        &format!(
+                                            "|/challenge {}, {}",
+                                            ctx.args.challenge, ctx.args.format
+                                        ),
+                                    )
+                                })
+                            {
+                                ctx.log(&format!("{e}; reconnecting"));
+                                let _ = ws.close(None);
+                                break 'conn;
+                            }
                             ctx.log(&format!(
                                 "challenging {} ({}, team {})",
                                 ctx.args.challenge, ctx.args.format, team.label
@@ -1225,15 +1448,30 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
                             if is_draining() {
                                 drop(guard);
                             } else {
-                                let team = ctx.pick_next_team()?;
+                                let team = match ctx.pick_next_team() {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        drop(guard);
+                                        ctx.log(&format!("warning: failed to load own team: {e}"));
+                                        continue;
+                                    }
+                                };
                                 let packed = pack_team(&team.sets);
-                                send_ws(&mut ws, &format!("|/utm {packed}"));
-                                send_ws(&mut ws, &format!("|/accept {from}"));
+                                if let Err(e) = send_ws_text(&mut ws, &format!("|/utm {packed}"))
+                                    .and_then(|()| {
+                                        send_ws_text(&mut ws, &format!("|/accept {from}"))
+                                    })
+                                {
+                                    drop(guard);
+                                    ctx.log(&format!("{e}; reconnecting"));
+                                    let _ = ws.close(None);
+                                    break 'conn;
+                                }
                                 ctx.log(&format!("accepting {from} (team {})", team.label));
                                 current_team = Some(team);
                                 pending_challenges.remove(&from);
                                 if let Some(g) = guard {
-                                    pending_accept_guard = Some((g, Instant::now()));
+                                    pending_accept_guard = Some((g, Instant::now(), from));
                                 }
                             }
                         }
@@ -1242,7 +1480,6 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
             }
         }
 
-        drop(pending_accept_guard);
         drop(_connected_guard);
         if is_shutdown() || (ctx.args.games > 0 && ctx.games_done >= ctx.args.games) {
             break;
@@ -1252,6 +1489,7 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
         }
         reconnect_delay_ms = (reconnect_delay_ms * 2).min(30_000);
     }
+    drop(pending_accept_guard);
     drop(battle_guards);
 
     let summary = json!({
@@ -1276,7 +1514,14 @@ pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result
     Ok(())
 }
 
-fn perform_login(ctx: &RuntimeCtx, challstr: &str) -> Result<String, String> {
+fn login_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(LOGIN_CONNECT_TIMEOUT)
+        .timeout(LOGIN_OVERALL_TIMEOUT)
+        .build()
+}
+
+fn perform_login(ctx: &RuntimeCtx, challstr: &str) -> Result<String, LoginErr> {
     if ctx.args.password.is_empty() {
         return Ok(format!("|/trn {}", ctx.args.name));
     }
@@ -1287,43 +1532,54 @@ fn perform_login(ctx: &RuntimeCtx, challstr: &str) -> Result<String, String> {
         urlencode(&ctx.args.password),
         urlencode(challstr)
     );
-    let resp = ureq::post(&url)
+    let agent = login_http_agent();
+    let resp = agent
+        .post(&url)
         .set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
         .send_string(&body)
-        .map_err(|e| format!("login server request failed: {e}"))?;
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) if code < 500 && code != 429 => {
+                LoginErr::Fatal(format!("login server HTTP {code}"))
+            }
+            other => LoginErr::Transient(format!("login server request failed: {other}")),
+        })?;
     let text = resp
         .into_string()
-        .map_err(|e| format!("login server body read failed: {e}"))?;
+        .map_err(|e| LoginErr::Transient(format!("login server body read failed: {e}")))?;
     let json_text = text.strip_prefix(']').unwrap_or(&text);
-    let v: Value =
-        serde_json::from_str(json_text).map_err(|e| format!("parse login response: {e}"))?;
+    let v: Value = serde_json::from_str(json_text)
+        .map_err(|e| LoginErr::Transient(format!("parse login response: {e}")))?;
     let assertion = v
         .get("assertion")
         .and_then(Value::as_str)
         .unwrap_or("");
     if assertion.is_empty() || assertion.starts_with(';') {
-        return Err(format!("login failed: {assertion}"));
+        return Err(LoginErr::Fatal(format!("login failed: {assertion}")));
     }
     Ok(format!("|/trn {},0,{assertion}", ctx.args.name))
 }
 
-fn guest_assertion_login(ctx: &RuntimeCtx, challstr: &str) -> Result<String, String> {
+fn guest_assertion_login(ctx: &RuntimeCtx, challstr: &str) -> Result<String, LoginErr> {
     let url = format!(
         "{}/api/getassertion?userid={}&challstr={}",
         ctx.args.loginserver.trim_end_matches('/'),
         toid(&ctx.args.name),
         urlencode(challstr)
     );
-    let resp = ureq::get(&url)
-        .call()
-        .map_err(|e| format!("guest assertion request failed: {e}"))?;
+    let agent = login_http_agent();
+    let resp = agent.get(&url).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) if code < 500 && code != 429 => {
+            LoginErr::Fatal(format!("guest assertion HTTP {code}"))
+        }
+        other => LoginErr::Transient(format!("guest assertion request failed: {other}")),
+    })?;
     let assertion = resp
         .into_string()
-        .map_err(|e| format!("guest assertion read failed: {e}"))?;
+        .map_err(|e| LoginErr::Transient(format!("guest assertion read failed: {e}")))?;
     if assertion.starts_with(';') {
-        return Err(format!(
+        return Err(LoginErr::Fatal(format!(
             "guest assertion refused ({assertion}); use --password for registered accounts"
-        ));
+        )));
     }
     Ok(format!("|/trn {},0,{assertion}", ctx.args.name))
 }
@@ -1333,7 +1589,7 @@ fn handle_battle_frame(
     driver: &mut BattleDriver,
     lines: &[&str],
     ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-) -> Result<(), String> {
+) -> Result<(), BattleErr> {
     if driver.ended {
         return Ok(());
     }
@@ -1342,27 +1598,38 @@ fn handle_battle_frame(
         ctx.log(&format!("[{}] rejoined; rebuilding from room replay", driver.room));
     }
     driver.initialized = true;
+    let mut saw_battle_event = false;
     for &line in lines {
-        handle_battle_line(ctx, driver, line, ws)?;
+        if handle_battle_line(ctx, driver, line, ws)? {
+            saw_battle_event = true;
+        }
     }
     if ctx.args.timer && !driver.timer_sent && !ctx.args.random {
         driver.timer_sent = true;
-        let _ = ws.send(Message::Text(format!("{}|/timer on", driver.room)));
+        send_ws_text(ws, &format!("{}|/timer on", driver.room)).map_err(BattleErr::WsSend)?;
     }
-    if !driver.ended && driver.pending_req.is_some() {
-        driver.act_deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
+    if !driver.ended
+        && driver.pending_req.is_some()
+        && (saw_battle_event || driver.act_deadline.is_none())
+    {
+        let now = Instant::now();
+        let base = *driver.req_received_at.get_or_insert(now);
+        let capped = (now + Duration::from_millis(DEBOUNCE_MS))
+            .min(base + Duration::from_millis(MAX_DEBOUNCE_CAP_MS));
+        driver.act_deadline = Some(capped);
     }
     Ok(())
 }
 
+/// Returns `Ok(true)` when `line` is a battle-relevant protocol event (not chat/join noise).
 fn handle_battle_line(
     ctx: &mut RuntimeCtx,
     driver: &mut BattleDriver,
     line: &str,
     ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-) -> Result<(), String> {
+) -> Result<bool, BattleErr> {
     if !line.starts_with('|') {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(packed) = line.strip_prefix("|nc2000openteam|") {
         if ctx.dynamic_open {
@@ -1371,20 +1638,27 @@ fn handle_battle_line(
             {
                 Ok(sets) => {
                     if let Some(agent) = driver.agent.as_mut() {
-                        let _ = agent.pin_opponent(&ctx.dex, sets.clone());
+                        if let Err(e) = agent.pin_opponent(&ctx.dex, sets.clone()) {
+                            driver.opp_pinned = false;
+                            return Err(BattleErr::Room(format!(
+                                "open-mode pin_opponent failed: {e}"
+                            )));
+                        }
+                        driver.opp_pinned = true;
                     }
                     driver.dynamic_opp_sets = Some(sets);
                     ctx.log(&format!("[{}] received dynamic-open opponent team", driver.room));
                 }
                 Err(e) => {
-                    ctx.log(&format!(
-                        "[{}] warning: failed to decode |nc2000openteam|: {e}",
-                        driver.room
-                    ));
+                    driver.opp_pinned = false;
+                    return Err(BattleErr::Room(format!(
+                        "failed to decode |nc2000openteam|: {e}"
+                    )));
                 }
             }
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     let parts: Vec<&str> = line.split('|').collect();
     let cmd = *parts.get(1).unwrap_or(&"");
@@ -1393,17 +1667,23 @@ fn handle_battle_line(
             if let Some(j) = line.strip_prefix("|request|") {
                 if !j.is_empty() && j != "null" {
                     driver.pending_req = Some(j.to_string());
+                    driver.req_received_at = Some(Instant::now());
                     driver.last_req = Some(j.to_string());
                     driver.err_recoveries = 0;
                     driver.sentchoice = None;
                     driver.retries = 0;
+                    return Ok(true);
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         "sentchoice" => {
-            driver.sentchoice = line.strip_prefix("|sentchoice|").map(str::to_string);
-            return Ok(());
+            driver.sentchoice = line
+                .strip_prefix("|sentchoice|")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return Ok(true);
         }
         "error" => {
             ctx.rejections += 1;
@@ -1415,7 +1695,7 @@ fn handle_battle_line(
                 || low.contains("not your turn")
                 || low.contains("already ended")
             {
-                return Ok(());
+                return Ok(false);
             }
             if driver.pending_req.is_none() {
                 if let Some(last) = driver.last_req.clone() {
@@ -1427,17 +1707,20 @@ fn handle_battle_line(
                         let suffix = rqid
                             .map(|r| format!("|{r}"))
                             .unwrap_or_default();
-                        let _ = ws.send(Message::Text(format!(
-                            "{}|/choose default{suffix}",
-                            driver.room
-                        )));
-                        return Ok(());
+                        send_ws_text(
+                            ws,
+                            &format!("{}|/choose default{suffix}", driver.room),
+                        )
+                        .map_err(BattleErr::WsSend)?;
+                        return Ok(true);
                     }
                     driver.pending_req = Some(last);
+                    driver.req_received_at = Some(Instant::now());
                     driver.act_deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
+                    return Ok(true);
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         "player" => {
             // |player|p1|NAME|AVATAR|RATING
@@ -1540,27 +1823,27 @@ fn handle_battle_line(
                 driver.agent = None;
                 ctx.log(&format!("[{}] room ended ({cmd})", driver.room));
             }
-            return Ok(());
+            return Ok(false);
         }
         _ => {}
     }
 
     if is_noise_cmd(cmd) {
-        return Ok(());
+        return Ok(false);
     }
     driver.line_buffer.push(line.to_string());
     driver.visible_lines.push(line.to_string());
     if cmd == "win" || cmd == "tie" {
-        finalize_battle(ctx, driver, ws);
+        finalize_battle(ctx, driver, ws)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn act_battle(
     ctx: &mut RuntimeCtx,
     driver: &mut BattleDriver,
     ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-) -> Result<(), String> {
+) -> Result<(), BattleErr> {
     if driver.ended {
         return Ok(());
     }
@@ -1571,6 +1854,7 @@ fn act_battle(
         Ok(v) => v,
         Err(_) => {
             driver.pending_req = None;
+            driver.req_received_at = None;
             return Ok(());
         }
     };
@@ -1581,11 +1865,24 @@ fn act_battle(
             ctx.desyncs += 1;
             ctx.log(&format!("[{}] DESYNC: gave up waiting ({why})", driver.room));
             driver.pending_req = None;
+            driver.req_received_at = None;
             return Ok(());
         }
         driver.act_deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
         return Ok(());
     }
+
+    let side = if req
+        .get("side")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        == Some("p2")
+    {
+        1
+    } else {
+        0
+    };
+    driver.side = Some(side);
 
     let rqid = req.get("rqid").cloned();
     let is_preview = req
@@ -1596,6 +1893,7 @@ fn act_battle(
 
     if ctx.args.random {
         driver.pending_req = None;
+        driver.req_received_at = None;
         driver.retries = 0;
         if req.get("wait").and_then(Value::as_bool).unwrap_or(false) {
             return Ok(());
@@ -1611,27 +1909,30 @@ fn act_battle(
             driver.allow_same_turn_move = false;
         }
         let suffix = rqid.as_ref().map(|r| format!("|{r}")).unwrap_or_default();
-        let _ = ws.send(Message::Text(format!(
-            "{}|/choose {choice}{suffix}",
-            driver.room
-        )));
+        send_ws_text(ws, &format!("{}|/choose {choice}{suffix}", driver.room))
+            .map_err(BattleErr::WsSend)?;
         record_ps_decision(ctx, driver, &req, &choice, None, None, None, "random", 0, 0);
         return Ok(());
     }
 
+    // Dynamic-open: wait briefly if team preview arrives before |nc2000openteam|,
+    // and never silently fall back to playing blind in open mode.
+    if ctx.dynamic_open && driver.dynamic_opp_sets.is_none() {
+        if driver.retries < 50 {
+            driver.retries += 1;
+            driver.act_deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
+            return Ok(());
+        }
+        driver.pending_req = None;
+        driver.req_received_at = None;
+        return Err(BattleErr::Room(
+            "dynamic-open opponent team |nc2000openteam| not received; refusing to play blind"
+                .to_string(),
+        ));
+    }
+
     // Ensure searcher exists
     if driver.agent.is_none() {
-        let side = if req
-            .get("side")
-            .and_then(|s| s.get("id"))
-            .and_then(Value::as_str)
-            == Some("p2")
-        {
-            1
-        } else {
-            0
-        };
-        driver.side = Some(side);
         let cfg = RmConfig {
             c: ctx.search_c,
             ..RmConfig::default()
@@ -1654,7 +1955,10 @@ fn act_battle(
             .as_ref()
             .or(ctx.static_opp_sets.as_ref())
         {
-            let _ = agent.pin_opponent(&ctx.dex, opp.clone());
+            agent.pin_opponent(&ctx.dex, opp.clone()).map_err(|e| {
+                BattleErr::Room(format!("open-mode pin_opponent failed: {e}"))
+            })?;
+            driver.opp_pinned = true;
         }
         if let Some(p) = &ctx.belief_prior {
             agent.set_belief_prior(Arc::clone(p));
@@ -1665,11 +1969,12 @@ fn act_battle(
         driver.agent = Some(agent);
     }
 
-    // Dynamic-open: wait briefly if team preview arrives before |nc2000openteam|
-    if ctx.dynamic_open && driver.dynamic_opp_sets.is_none() && driver.retries < 20 {
-        driver.retries += 1;
-        driver.act_deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
-        return Ok(());
+    if (ctx.dynamic_open || ctx.static_opp_sets.is_some()) && !driver.opp_pinned {
+        driver.pending_req = None;
+        driver.req_received_at = None;
+        return Err(BattleErr::Room(
+            "open-mode opponent team is not pinned; refusing to play blind".to_string(),
+        ));
     }
 
     let agent = driver.agent.as_mut().unwrap();
@@ -1680,12 +1985,14 @@ fn act_battle(
         Ok(o) => o,
         Err(e) => {
             driver.agent = None;
+            driver.opp_pinned = false;
             driver.line_buffer = driver.visible_lines.clone();
             driver.retries += 1;
             if driver.retries > 100 {
                 ctx.desyncs += 1;
                 ctx.log(&format!("[{}] DESYNC onRequest: {e}", driver.room));
                 driver.pending_req = None;
+                driver.req_received_at = None;
                 return Ok(());
             }
             driver.act_deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
@@ -1693,6 +2000,7 @@ fn act_battle(
         }
     };
     driver.pending_req = None;
+    driver.req_received_at = None;
     driver.retries = 0;
 
     if !owes {
@@ -1711,15 +2019,17 @@ fn act_battle(
 
     let t0 = Instant::now();
     let done_iters = if is_preview {
-        agent.step(&ctx.dex, ctx.preview_iters)?
+        agent.step(&ctx.dex, ctx.preview_iters).map_err(BattleErr::Room)?
     } else if ctx.adaptive_battle {
-        agent.step_adaptive_battle(&ctx.dex, ctx.battle_iters)?
+        agent
+            .step_adaptive_battle(&ctx.dex, ctx.battle_iters)
+            .map_err(BattleErr::Room)?
     } else {
-        agent.step(&ctx.dex, ctx.battle_iters)?
+        agent.step(&ctx.dex, ctx.battle_iters).map_err(BattleErr::Room)?
     };
     let choice = agent
         .best(&ctx.dex)
-        .ok_or_else(|| "searcher returned no choice".to_string())?;
+        .ok_or_else(|| BattleErr::Room("searcher returned no choice".to_string()))?;
     let think_ms = t0.elapsed().as_millis() as u64;
 
     if !is_preview && !is_force_switch {
@@ -1727,10 +2037,8 @@ fn act_battle(
         driver.allow_same_turn_move = false;
     }
     let suffix = rqid.as_ref().map(|r| format!("|{r}")).unwrap_or_default();
-    let _ = ws.send(Message::Text(format!(
-        "{}|/choose {choice}{suffix}",
-        driver.room
-    )));
+    send_ws_text(ws, &format!("{}|/choose {choice}{suffix}", driver.room))
+        .map_err(BattleErr::WsSend)?;
 
     let root_policy: Option<Value> = serde_json::from_str(&agent.root_policy(&ctx.dex)).ok();
     let belief_info: Option<Value> = serde_json::from_str(&agent.belief_info()).ok();
@@ -1774,11 +2082,11 @@ fn record_ps_decision(
         .get("rqid")
         .map(|v| v.to_string())
         .unwrap_or_else(|| format!("decision-{}", driver.decisions));
-    if !driver.logged_rqids.insert(rqid_key) {
+    if driver.logged_rqids.contains(&rqid_key) {
         return;
     }
     let delta = driver.visible_lines[driver.logged_line_count..].to_vec();
-    driver.logged_line_count = driver.visible_lines.len();
+    let next_logged_line_count = driver.visible_lines.len();
     let opp_team = driver
         .dynamic_opp_sets
         .as_ref()
@@ -1813,9 +2121,15 @@ fn record_ps_decision(
         "state_view": state_view,
         "provenance": provenance("nc2000-bot-ps", &ctx.args.mode, "gen2stadium2"),
     });
-    driver.protocol_reset = false;
-    if let Err(e) = append_jsonl(&path, &row) {
-        ctx.log(&format!("warning: failed to append decision log: {e}"));
+    match append_jsonl(&path, &row) {
+        Ok(()) => {
+            driver.logged_rqids.insert(rqid_key);
+            driver.logged_line_count = next_logged_line_count;
+            driver.protocol_reset = false;
+        }
+        Err(e) => {
+            ctx.log(&format!("warning: failed to append decision log: {e}"));
+        }
     }
 }
 
@@ -1823,9 +2137,9 @@ fn finalize_battle(
     ctx: &mut RuntimeCtx,
     driver: &mut BattleDriver,
     ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-) {
+) -> Result<(), BattleErr> {
     if driver.ended {
-        return;
+        return Ok(());
     }
     let result = driver.result.clone().unwrap_or_else(|| "T".to_string());
     driver.ended = true;
@@ -1872,5 +2186,6 @@ fn finalize_battle(
         ctx.games_done, driver.turn, driver.decisions, driver.room
     ));
     driver.agent = None;
-    let _ = ws.send(Message::Text(format!("{}|/leave", driver.room)));
+    send_ws_text(ws, &format!("{}|/leave", driver.room)).map_err(BattleErr::WsSend)?;
+    Ok(())
 }

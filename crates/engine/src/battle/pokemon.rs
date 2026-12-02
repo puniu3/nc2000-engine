@@ -191,7 +191,7 @@ impl Battle {
                 has_foresight,
                 has_brightpowder,
             );
-            if acc >= 255 {
+            if acc == 255 {
                 1.0
             } else {
                 acc as f64 / 256.0
@@ -635,9 +635,15 @@ impl Battle {
         let state = self.init_effect_state(state, target_active);
         self.poke_mut(id).volatiles.push((cond, state));
         self.refresh_poke_mask(dex, id);
-        if let Some(d) = super::conditions::eval_duration_cb(&mut self.prng, dex.cond(cond).duration_cb) {
-            if let Some(vs) = self.poke_mut(id).volatile_mut(cond) {
-                vs.duration = Some(d);
+        let skip_castle_dur_cb = self.is_castle()
+            && matches!(dex.conds.key(cond), "disable" | "bide");
+        if !skip_castle_dur_cb {
+            if let Some(d) =
+                super::conditions::eval_duration_cb(&mut self.prng, dex.cond(cond).duration_cb)
+            {
+                if let Some(vs) = self.poke_mut(id).volatile_mut(cond) {
+                    vs.duration = Some(d);
+                }
             }
         }
         let started = self.single_event(
@@ -1432,7 +1438,7 @@ impl Battle {
 
     /// pokemon.transformInto(target) — gen2 slice.
     pub fn transform_into(&mut self, dex: &Dex, id: PokeId, target: PokeId) -> bool {
-        if self.poke(target).fainted || self.poke(target).transformed {
+        if self.poke(id).transformed || self.poke(target).fainted || self.poke(target).transformed {
             return false;
         }
         let (t_species, t_types, t_stats, t_boosts, t_hp_type, t_hp_power, t_times_attacked) = {

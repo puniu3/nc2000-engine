@@ -211,6 +211,10 @@ fn audit_root(b: &Battle, dex: &Dex) -> Result<RootAudit, ClassifyError> {
             // slot; the edge checker can then require immutable slot ids.
             return Err(ClassifyError::ChangedMoveSlots { side });
         }
+        let has_usable_sleep_talk = p
+            .move_slots
+            .iter()
+            .any(|slot| slot.pp > 0 && Some(slot.id) == dex.known_moves.sleeptalk);
         for (slot_index, slot) in p.move_slots.iter().enumerate() {
             let key = dex.moves.key(slot.id);
             if unsafe_move(key) {
@@ -219,7 +223,7 @@ fn audit_root(b: &Battle, dex: &Dex) -> Result<RootAudit, ClassifyError> {
                     move_key: key.to_string(),
                 });
             }
-            if slot.pp > 0 && move_can_heal(dex, slot.id) {
+            if (slot.pp > 0 || has_usable_sleep_talk) && move_can_heal(dex, slot.id) {
                 repeatable_heal[side] = true;
                 healing_slots[side].push(slot_index);
             }

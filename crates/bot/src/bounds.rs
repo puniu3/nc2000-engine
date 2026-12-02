@@ -952,12 +952,24 @@ impl<'d> BoundSolver<'d> {
         }
         let lookup = self.node_key(b);
         if let Some(&bounds) = self.closed.get(&lookup) {
-            return SolveReport {
-                bounds,
-                stop: Stop::WidthMet,
-                runs: 0,
-                strategies: self.closed_strategies.get(&lookup).cloned(),
-            };
+            let cached_strategies = self.closed_strategies.get(&lookup).cloned();
+            let strategy_already_met = strategy_target.is_none_or(|(side, loss)| {
+                cached_strategies
+                    .as_ref()
+                    .is_some_and(|s| s[side].max_loss <= loss)
+            });
+            if strategy_already_met {
+                return SolveReport {
+                    bounds,
+                    stop: if strategy_target.is_some() {
+                        Stop::StrategyMet
+                    } else {
+                        Stop::WidthMet
+                    },
+                    runs: 0,
+                    strategies: cached_strategies,
+                };
+            }
         }
         let root = self.intern_ref_with_key(lookup, b);
         self.roots.insert(root);
@@ -975,7 +987,7 @@ impl<'d> BoundSolver<'d> {
             });
             let stop = if strategy_met {
                 Some(Stop::StrategyMet)
-            } else if bounds.width() <= self.cfg.eps {
+            } else if strategy_target.is_none() && bounds.width() <= self.cfg.eps {
                 Some(Stop::WidthMet)
             } else if let Some((tlo, thi)) = tau {
                 if bounds.lo > thi {
@@ -1010,6 +1022,13 @@ impl<'d> BoundSolver<'d> {
             let (cell, direction) = if self.cfg.strategy_refinement {
                 strategy_target.map_or((None,None), |(side,loss)|self.select_strategy_refinement(root,side,loss))
             } else { (None,None) };
+            if cell.is_some() {
+                if let Some(rn) = self.nodes.get_mut(&root) {
+                    if rn.battle.is_none() {
+                        rn.battle = Some(b.clone());
+                    }
+                }
+            }
             if self.trial_from_cell(root, work_limit, cell, direction) {
                 idle = 0;
                 if self.cfg.fold_closed_nodes

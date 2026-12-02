@@ -469,6 +469,7 @@ impl Battle {
 
     /// battle.endTurn.
     pub fn end_turn(&mut self, dex: &Dex) {
+        let completed_turn = self.turn;
         self.turn = self.turn.saturating_add(1);
         self.last_successful_move_this_turn = None;
         self.triple_kick_mult = 0;
@@ -544,7 +545,7 @@ impl Battle {
         // #8 Castle PBS turn limit (`L_TURN`): judge by alive count -> sum of alive hp/maxhp ratios -> tie.
         if self.is_castle() {
             if let Some(limit) = self.ruleset.turn_limit() {
-                if self.turn > limit {
+                if completed_turn >= limit {
                     self.judge_castle_turn_limit();
                     return;
                 }

@@ -476,7 +476,7 @@ where
 
     let mut http = PbsHttpClient::new();
     http.set_cookie_for_url(ctx.room_url, "PD0", pd0_cookie)?;
-    http.set_cookie_for_url(ctx.room_url, "PASS", &ctx.args.pass)?;
+    http.set_cookie_for_url(ctx.room_url, "PASS", &encode_euc_jp_percent(&ctx.args.pass))?;
     http.set_cookie_for_url(ctx.room_url, "NAME", &encode_euc_jp_percent(&ctx.args.name))?;
 
     let mut entered = false;
@@ -489,6 +489,9 @@ where
     let mut pending_retry: Option<PendingPost> = None;
     let mut preview_sent = false;
     let mut select_attempts = 0u32;
+    let mut check_attempts = 0u32;
+    let mut redirect_streak = 0u32;
+    let mut pdinput_attempts = 0u32;
     let mut stale_title_resets = 0u32;
     let mut decisions = 0u32;
     let mut last_turn = 0u16;
@@ -671,6 +674,27 @@ where
                 ));
             }
             PageKind::RedirectOther { location } => {
+                redirect_streak += 1;
+                if redirect_streak > 10 {
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "REDIRECT_LOOP",
+                        &format!("redirect_streak={redirect_streak} location={location}"),
+                        Some(&page.html),
+                    );
+                    if !entered {
+                        emit_entry("failed", Some("redirect_loop"));
+                    }
+                    return Ok(finish_game(
+                        "ERROR",
+                        false,
+                        decisions,
+                        last_turn,
+                        &session,
+                        last_llog_html.as_deref(),
+                    ));
+                }
                 if !same_origin(ctx.room_url, &location) {
                     log_anomaly(
                         ctx,
@@ -683,6 +707,9 @@ where
                         "refused cross-origin or non-HTTP redirect from `{}` to `{location}`",
                         ctx.room_url
                     ));
+                }
+                if redirect_streak > 2 && !sleep_ctrl(ctx.control, Duration::from_millis(500)) {
+                    continue;
                 }
                 res = http.get(&location)?;
                 continue;
@@ -784,6 +811,28 @@ where
                 continue;
             }
             PageKind::RedirectPdinput { location, sim } => {
+                redirect_streak = 0;
+                pdinput_attempts += 1;
+                if pdinput_attempts > 6 {
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "PDINPUT_RETRY_MAX",
+                        &format!("attempts={pdinput_attempts} location={location}"),
+                        Some(&page.html),
+                    );
+                    if !entered {
+                        emit_entry("failed", Some("pdinput_loop"));
+                    }
+                    return Ok(finish_game(
+                        "ERROR",
+                        false,
+                        decisions,
+                        last_turn,
+                        &session,
+                        last_llog_html.as_deref(),
+                    ));
+                }
                 if !same_origin(ctx.room_url, &location) {
                     log_anomaly(
                         ctx,
@@ -843,6 +892,7 @@ where
             PageKind::WaitingEntry => {
                 error_streak = 0;
                 unknown_streak = 0;
+                redirect_streak = 0;
                 if !entered {
                     entered = true;
                     waiting_since = Some(Instant::now());
@@ -875,9 +925,31 @@ where
             PageKind::TeamPreviewCheck => {
                 error_streak = 0;
                 unknown_streak = 0;
+                redirect_streak = 0;
+                check_attempts += 1;
+                if check_attempts > MAX_SELECT_RETRIES {
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "CHECK_REJECTED_MAX",
+                        &format!("attempts={check_attempts}"),
+                        Some(&page.html),
+                    );
+                    return Ok(finish_game(
+                        "ERROR",
+                        false,
+                        decisions,
+                        last_turn,
+                        &session,
+                        last_llog_html.as_deref(),
+                    ));
+                }
                 if !entered {
                     entered = true;
                     emit_entry("success", None);
+                }
+                if check_attempts > 1 && !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
                 }
                 adopt_host_lturn(&page.html, joined_as_p2, &mut session);
 
@@ -961,10 +1033,12 @@ where
             PageKind::TeamPreviewSelect => {
                 error_streak = 0;
                 unknown_streak = 0;
+                redirect_streak = 0;
                 if !entered {
                     entered = true;
                     emit_entry("success", None);
                 }
+                match_started = true;
                 let picked = match session.picked {
                     Some(p) => p,
                     None => session::first_legal_pick(&session.own_sets)?,
@@ -1062,6 +1136,8 @@ where
             PageKind::WaitingSelect | PageKind::SelectDone | PageKind::WaitingTurn => {
                 error_streak = 0;
                 unknown_streak = 0;
+                redirect_streak = 0;
+                match_started = true;
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
@@ -1071,10 +1147,12 @@ where
             PageKind::BattleInput | PageKind::BattleChange | PageKind::BattleBatonn => {
                 error_streak = 0;
                 unknown_streak = 0;
+                redirect_streak = 0;
                 if !entered {
                     entered = true;
                     emit_entry("success", None);
                 }
+                match_started = true;
 
                 let (phase, action_type) = match page.kind {
                     PageKind::BattleBatonn => (TurnPhase::Batonn, "BATONN"),
@@ -1366,7 +1444,7 @@ fn post_was_accepted(resp: &HttpResponse, room_url: &str, submit_key: &str) -> b
     }
     let post_page = classify_page(resp, room_url);
     match post_page.kind {
-        PageKind::Error { .. } => false,
+        PageKind::WaitingTurn | PageKind::Finished { .. } => true,
         PageKind::BattleInput | PageKind::BattleChange | PageKind::BattleBatonn => {
             let act = match post_page.kind {
                 PageKind::BattleBatonn => "BATONN",
@@ -1377,7 +1455,7 @@ fn post_was_accepted(resp: &HttpResponse, room_url: &str, submit_key: &str) -> b
             let next_key = format!("{act}:{}:{}", bt.now_val, options_signature(&bt.options));
             next_key != submit_key
         }
-        _ => true,
+        _ => false,
     }
 }
 

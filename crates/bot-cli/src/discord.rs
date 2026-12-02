@@ -27,6 +27,9 @@ const DISCORD_REST_MAX_ATTEMPTS: usize = 3;
 const RECONNECT_BASE_MS: u64 = 5_000;
 const RECONNECT_MAX_MS: u64 = 60_000;
 const MAX_INFLIGHT_REPLIES: usize = 4;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Discord Gateway close codes that indicate unrecoverable auth/config errors.
 pub fn is_fatal_close_code(code: u16) -> bool {
@@ -104,13 +107,19 @@ fn log_line(msg: &str) {
     safe_eprintln(&format!("[discord {}] {msg}", utc_now_iso()));
 }
 
-fn set_ws_read_timeout(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, timeout: Duration) {
+fn set_ws_timeouts(
+    ws: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) {
     match ws.get_mut() {
         MaybeTlsStream::Plain(stream) => {
-            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_read_timeout(Some(read_timeout));
+            let _ = stream.set_write_timeout(Some(write_timeout));
         }
         MaybeTlsStream::Rustls(stream) => {
-            let _ = stream.get_mut().set_read_timeout(Some(timeout));
+            let _ = stream.get_mut().set_read_timeout(Some(read_timeout));
+            let _ = stream.get_mut().set_write_timeout(Some(write_timeout));
         }
         _ => {}
     }
@@ -260,6 +269,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
     let mut session_id: Option<String> = None;
     let mut resume_gateway_url: Option<String> = None;
     let mut last_seq: Option<u64> = None;
+    let mut consecutive_resume_failures: u32 = 0;
     let mut reconnect_delay_ms = RECONNECT_BASE_MS;
 
     let match_busy = Arc::new(AtomicBool::new(false));
@@ -278,10 +288,21 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
         let (mut ws, _) = match connect(&ws_url) {
             Ok(pair) => pair,
             Err(e) => {
-                log_line(&format!(
-                    "gateway connect failed ({e}); retrying in {}ms",
-                    reconnect_delay_ms
-                ));
+                if can_resume {
+                    log_line(&format!(
+                        "resume gateway connect failed ({e}); clearing resume session and retrying fresh in {}ms",
+                        reconnect_delay_ms
+                    ));
+                    session_id = None;
+                    resume_gateway_url = None;
+                    last_seq = None;
+                    consecutive_resume_failures = 0;
+                } else {
+                    log_line(&format!(
+                        "gateway connect failed ({e}); retrying in {}ms",
+                        reconnect_delay_ms
+                    ));
+                }
                 if !control.sleep_interruptible(Duration::from_millis(reconnect_delay_ms)) {
                     break;
                 }
@@ -289,8 +310,12 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                 continue;
             }
         };
-        set_ws_read_timeout(&mut ws, Duration::from_millis(200));
+        set_ws_timeouts(&mut ws, Duration::from_millis(200), WS_WRITE_TIMEOUT);
 
+        let conn_started = Instant::now();
+        let mut hello_received = false;
+        let mut handshake_sent_at: Option<Instant> = None;
+        let mut session_ready = false;
         let mut heartbeat_interval: Option<Duration> = None;
         let mut next_heartbeat_at: Option<Instant> = None;
         let mut heartbeat_acked = true;
@@ -312,6 +337,21 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                     reason: "shutdown".into(),
                 }));
                 break 'conn;
+            }
+
+            if !hello_received && conn_started.elapsed() >= HELLO_TIMEOUT {
+                log_line("gateway HELLO timed out; reconnecting");
+                let _ = ws.close(None);
+                break 'conn;
+            }
+            if hello_received && !session_ready {
+                if let Some(sent_at) = handshake_sent_at {
+                    if sent_at.elapsed() >= READY_TIMEOUT {
+                        log_line("gateway READY/RESUMED timed out; reconnecting");
+                        let _ = ws.close(None);
+                        break 'conn;
+                    }
+                }
             }
 
             // Heartbeat timer check
@@ -342,6 +382,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                     let op = pkt.get("op").and_then(Value::as_u64).unwrap_or(u64::MAX);
                     match op {
                         10 => {
+                            hello_received = true;
                             let ms = pkt
                                 .get("d")
                                 .and_then(|d| d.get("heartbeat_interval"))
@@ -368,6 +409,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 if !send_ws_json(&mut ws, &resume_pkt) {
                                     break 'conn;
                                 }
+                                handshake_sent_at = Some(Instant::now());
                             } else {
                                 // GUILD_MESSAGES (1 << 9) delivers `msg.mentions` for direct @mentions
                                 // without requiring privileged MESSAGE_CONTENT intent.
@@ -395,6 +437,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 if !send_ws_json(&mut ws, &identify_pkt) {
                                     break 'conn;
                                 }
+                                handshake_sent_at = Some(Instant::now());
                             }
                         }
                         11 => {
@@ -421,6 +464,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 session_id = None;
                                 resume_gateway_url = None;
                                 last_seq = None;
+                                consecutive_resume_failures = 0;
                             }
                             let _ = ws.close(None);
                             break 'conn;
@@ -428,6 +472,8 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                         0 => {
                             let ev = pkt.get("t").and_then(Value::as_str).unwrap_or("");
                             if ev == "READY" {
+                                session_ready = true;
+                                consecutive_resume_failures = 0;
                                 reconnect_delay_ms = RECONNECT_BASE_MS;
                                 control.set_discord_connected(true);
                                 bot_user_id = pkt
@@ -460,6 +506,8 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                     presence_label()
                                 ));
                             } else if ev == "RESUMED" {
+                                session_ready = true;
+                                consecutive_resume_failures = 0;
                                 reconnect_delay_ms = RECONNECT_BASE_MS;
                                 control.set_discord_connected(true);
                                 log_line("gateway session RESUMED");
@@ -484,7 +532,10 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                     }
                 }
                 Ok(Message::Ping(payload)) => {
-                    let _ = ws.send(Message::Pong(payload));
+                    if let Err(e) = ws.send(Message::Pong(payload)) {
+                        log_line(&format!("gateway pong send error ({e}); reconnecting"));
+                        break 'conn;
+                    }
                 }
                 Ok(Message::Close(frame)) => {
                     let (code, reason) = frame
@@ -503,11 +554,15 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                             "FATAL Discord close code {code} (Discord Token または Intent 設定を確認してください)。Discord サービスを停止します。"
                         ));
                         control.set_discord_fatal();
+                        if matches!(code, 4010..=4014) {
+                            control.mark_unhealthy();
+                        }
                         fatal_close = true;
                     } else if is_non_resumable_close_code(code) {
                         session_id = None;
                         resume_gateway_url = None;
                         last_seq = None;
+                        consecutive_resume_failures = 0;
                     }
                     break 'conn;
                 }
@@ -524,6 +579,18 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
         control.set_discord_connected(false);
         if fatal_close || control.is_shutdown() {
             break;
+        }
+        if can_resume && !session_ready && session_id.is_some() {
+            consecutive_resume_failures += 1;
+            if consecutive_resume_failures >= 2 {
+                log_line(
+                    "gateway RESUME failed repeatedly before RESUMED; dropping session for fresh IDENTIFY",
+                );
+                session_id = None;
+                resume_gateway_url = None;
+                last_seq = None;
+                consecutive_resume_failures = 0;
+            }
         }
         if !control.sleep_interruptible(Duration::from_millis(reconnect_delay_ms)) {
             break;

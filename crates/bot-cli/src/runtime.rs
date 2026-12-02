@@ -15,14 +15,18 @@ extern "C" fn handle_unix_signal(_sig: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::SeqCst);
 }
 
-/// Install async-signal-safe handlers for SIGINT, SIGTERM, and SIGHUP.
+/// Install async-signal-safe handlers for SIGINT, SIGTERM, and SIGHUP
+/// (preserving an inherited SIG_IGN disposition on SIGHUP, e.g. under `nohup`).
 pub fn install_signal_handlers() {
     #[cfg(unix)]
     unsafe {
         let handler = handle_unix_signal as *const () as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
-        libc::signal(libc::SIGHUP, handler);
+        let prev_hup = libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        if prev_hup != libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, handler);
+        }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 }
@@ -40,6 +44,7 @@ pub struct ServiceControl {
     active_matches: Arc<AtomicUsize>,
     discord_connected: Arc<AtomicBool>,
     discord_fatal: Arc<AtomicBool>,
+    unhealthy: Arc<AtomicBool>,
     ps_connected_count: Arc<AtomicUsize>,
 }
 
@@ -88,6 +93,14 @@ impl ServiceControl {
 
     pub fn is_discord_fatal(&self) -> bool {
         self.discord_fatal.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_unhealthy(&self) {
+        self.unhealthy.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::SeqCst)
     }
 
     pub fn enter_ps_connected(&self) -> ConnectedGuard {
@@ -172,6 +185,17 @@ impl InstanceLock {
                 .map_err(|e| format!("open lockfile {}: {e}", path.display()))?;
 
             if try_flock_exclusive(&file)? {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let fd = file.as_raw_fd();
+                    unsafe {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 {
+                            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                        }
+                    }
+                }
                 let _ = file.set_len(0);
                 let _ = file.seek(SeekFrom::Start(0));
                 let _ = writeln!(file, "{}", std::process::id());

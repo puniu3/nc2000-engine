@@ -207,6 +207,10 @@ pub struct DmgKernel1D {
     pub max_dmg: i16,
     pub mean_dmg: f32,
     pub recoil_quarter: bool,
+    pub min_norm: i16,
+    pub max_norm: i16,
+    pub p_hit: f32,
+    pub p_crit: f32,
 }
 
 impl DmgKernel1D {
@@ -218,6 +222,10 @@ impl DmgKernel1D {
             max_dmg: 0,
             mean_dmg: 0.0,
             recoil_quarter: false,
+            min_norm: 0,
+            max_norm: 0,
+            p_hit: 0.0,
+            p_crit: 0.0,
         }
     }
 
@@ -420,6 +428,10 @@ impl DmgKernel1D {
             max_dmg: 0,
             mean_dmg: 0.0,
             recoil_quarter: false,
+            min_norm: 0,
+            max_norm: 0,
+            p_hit: 0.0,
+            p_crit: 0.0,
         };
         for m_i in 0..num_moves {
             if m_i == st_i {
@@ -553,6 +565,10 @@ impl DmgKernel1D {
                 max_dmg: 0,
                 mean_dmg: 0.0,
                 recoil_quarter: mspec.recoil_quarter,
+                min_norm: fdmg,
+                max_norm: fdmg,
+                p_hit,
+                p_crit: 0.0,
             };
             if p_hit < 1.0 {
                 k.push_mass(0, 1.0 - p_hit);
@@ -674,17 +690,27 @@ impl DmgKernel1D {
             base_norm
         };
         const ROLL_NUMS: [i32; 4] = [221, 231, 242, 253];
+        let min_roll_dmg = if is_castle { 0 } else { 1 };
+        let min_norm =
+            (((base_norm * ROLL_NUMS[0] / 255).max(min_roll_dmg) as f32) * hits_mult).round()
+                as i16;
+        let max_norm =
+            (((base_norm * ROLL_NUMS[3] / 255).max(min_roll_dmg) as f32) * hits_mult).round()
+                as i16;
         let mut k = Self {
             pts: [(0, 0.0); 16],
             len: 0,
             max_dmg: 0,
             mean_dmg: 0.0,
             recoil_quarter: mspec.recoil_quarter,
+            min_norm,
+            max_norm,
+            p_hit,
+            p_crit,
         };
         if p_hit < 1.0 {
             k.push_mass(0, 1.0 - p_hit);
         }
-        let min_roll_dmg = if is_castle { 0 } else { 1 };
         let p_norm_roll = p_hit * (1.0 - p_crit) * 0.25;
         for &r in &ROLL_NUMS {
             let dmg = (((base_norm * r / 255).max(min_roll_dmg) as f32) * hits_mult).round() as i16;
@@ -2383,9 +2409,18 @@ fn l1_state_key(
         | vol_bit::CURSE
         | vol_bit::FORESIGHT
         | vol_bit::PERISH_SONG
-        | vol_bit::BRN_ATK_DROP;
+        | vol_bit::BRN_ATK_DROP
+        | vol_bit::NIGHTMARE;
     let vol0 = m0.vol_flags & VOL_MASK;
     let vol1 = m1.vol_flags & VOL_MASK;
+    let castle_slip_ext = |m: &nc2000_engine::compact::CompactMon| -> u64 {
+        let mn = ((m.ext_flags & nc2000_engine::compact::ext_vol_bit::MIRACLE_NIGHTMARE) != 0) as u64;
+        let pt = (m.ext_timers[nc2000_engine::compact::ext_timer_idx::PARTIAL_TRAP_TURNS] > 1) as u64;
+        mn | (pt << 1)
+    };
+    if table.ruleset.is_castle() {
+        h.write_u64(castle_slip_ext(m0) | (castle_slip_ext(m1) << 2));
+    }
 
     let canon_st = |m: &nc2000_engine::compact::CompactMon| -> u8 {
         let raw = m.status_raw();

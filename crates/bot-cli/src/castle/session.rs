@@ -415,7 +415,10 @@ impl CastleSession {
                     };
 
                     let form_now = bt.now_val.trim().parse::<u16>().ok();
-                    let stale_for_form = form_now.is_some_and(|n| tr.turns_seen < n);
+                    // PS.cgi leaves NOW="" on Turn 1 and NOW="k" on Turn k+1 during
+                    // mid-turn CHANGE/BATONN while LLOG already holds k+1 turns.
+                    let min_turns = form_now.unwrap_or(0) + u16::from(phase.is_force_switch());
+                    let stale_for_form = tr.turns_seen < min_turns;
 
                     if !identity_ok {
                         sync_err = Some("llog-identity-mismatch".to_string());

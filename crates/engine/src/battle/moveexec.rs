@@ -215,7 +215,7 @@ fn damage_callback(b: &mut Battle, dex: &Dex, m: MoveId, source: PokeId, target:
         }
         DamageCbKind::Psywave => {
             let level = b.poke(source).level as u32;
-            let hi = level + level / 2;
+            let hi = (level + level / 2).max(2);
             DamageResult::Damage(b.prng.random_range(1, hi) as f64)
         }
         DamageCbKind::SuperFang => {

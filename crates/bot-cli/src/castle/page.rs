@@ -809,6 +809,7 @@ pub struct ActiveSideSummary {
     pub hp: Option<i32>,
     pub max_hp: Option<i32>,
     pub status: String,
+    pub status_parsed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -875,7 +876,7 @@ pub fn parse_battle_turn_html(html: &str) -> ParsedBattleTurn {
                     let pp = re_pp
                         .captures(&label_folded)
                         .and_then(|c| c[1].parse::<i32>().ok());
-                    let before_bracket = label.split('[').next().unwrap_or(&label);
+                    let before_bracket = label_folded.split('[').next().unwrap_or(&label_folded);
                     let move_id = dict.lookup_move(before_bracket).map(str::to_string);
                     options.push(PbsOption {
                         value: val,
@@ -898,9 +899,9 @@ pub fn parse_battle_turn_html(html: &str) -> ParsedBattleTurn {
                         .captures(&label_folded)
                         .map(|c| (c[1].parse::<i32>().ok(), c[2].parse::<i32>().ok()))
                         .unwrap_or((None, None));
-                    let before_bracket = label.split('[').next().unwrap_or(&label);
+                    let before_bracket = label_folded.split('[').next().unwrap_or(&label_folded);
                     let species_id = dict.lookup_species(before_bracket).map(str::to_string);
-                    let after_hp = label.split(']').nth(1).unwrap_or("");
+                    let after_hp = label_folded.split(']').nth(1).unwrap_or("");
                     let status = if hp == Some(0) {
                         "fnt".to_string()
                     } else {
@@ -1001,13 +1002,22 @@ pub fn parse_battle_turn_html(html: &str) -> ParsedBattleTurn {
                 .to_string();
         }
         if re_lv.is_match(&cells[0]) && re_lv.is_match(&cells[1]) {
-            for s in 0..2 {
+            let sp0 = dict
+                .lookup_species(re_lv.split(&cells[0]).next().unwrap_or(&cells[0]))
+                .map(str::to_string);
+            let sp1 = dict
+                .lookup_species(re_lv.split(&cells[1]).next().unwrap_or(&cells[1]))
+                .map(str::to_string);
+            if sp0.is_none() || sp1.is_none() {
+                continue;
+            }
+            let sps = [sp0, sp1];
+            for (s, sp_id) in sps.into_iter().enumerate() {
                 let cell = &cells[s];
                 if let Some(lv) = re_lv.captures(cell).and_then(|c| c[1].parse::<u8>().ok()) {
                     sides[s].level = lv;
                 }
                 let before_l = re_lv.split(cell).next().unwrap_or(cell);
-                let sp_id = dict.lookup_species(before_l).map(str::to_string);
                 sides[s].gender = match sp_id.as_deref() {
                     Some("nidoranm") => "M",
                     Some("nidoranf") => "F",
@@ -1030,6 +1040,8 @@ pub fn parse_battle_turn_html(html: &str) -> ParsedBattleTurn {
         if let Some(sr) = re_st_row.captures(after) {
             sides[0].status = parse_status_text(&sr[1]);
             sides[1].status = parse_status_text(&sr[2]);
+            sides[0].status_parsed = true;
+            sides[1].status_parsed = true;
         }
     }
 
@@ -1138,7 +1150,7 @@ pub fn parse_pdat_html(html: &str) -> ParsedPdat {
 
 /// Detect an explicit room turn limit (`L_TURN`) advertised in `PS.cgi` HTML when joining as P2.
 pub fn parse_room_turn_limit(html: &str) -> Option<u16> {
-    let active_html = strip_html_comments(html);
+    let active_html = fold_fullwidth_ascii(&strip_html_comments(html));
     static RE_JP: OnceLock<Regex> = OnceLock::new();
     let re_jp = RE_JP.get_or_init(|| {
         Regex::new(r"(?:ターン制限|最大ターン)[：:\s]*(\d+)|(\d+)\s*ターン制限").unwrap()

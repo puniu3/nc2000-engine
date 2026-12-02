@@ -216,10 +216,25 @@ impl PickDistribution {
         if p.len() != actions.len() || appeared.count_ones() > 3 {
             return None;
         }
-        let s = smoothing.clamp(0.0, 1.0);
+        let s = if smoothing.is_finite() {
+            smoothing.clamp(0.0, 1.0)
+        } else {
+            return None;
+        };
+        if p.iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return None;
+        }
         let mut weights = [0.0f64; 64];
         let mut preview = Vec::new();
         let total: f64 = p.iter().copied().filter(|&x| x > 0.0).sum();
+        if total <= 0.0 && s < 1.0 {
+            // No positive policy mass: if smoothing > 0, degrade cleanly to fully uniform (smoothing = 1.0),
+            // otherwise reject zero-mass policy.
+            if s <= 0.0 {
+                return None;
+            }
+        }
+        let eff_s = if total > 0.0 { s } else { 1.0 };
         if total > 0.0 {
             for (&triple, &prob) in actions.iter().zip(p.iter()) {
                 if prob <= 0.0 {
@@ -229,7 +244,7 @@ impl PickDistribution {
                 let mask = (1u8 << (triple[0] - 1))
                     | (1u8 << (triple[1] - 1))
                     | (1u8 << (triple[2] - 1));
-                weights[mask as usize] += (1.0 - s) * norm_p;
+                weights[mask as usize] += (1.0 - eff_s) * norm_p;
                 preview.push((SearchChoice::Team(triple), norm_p));
             }
         }
@@ -237,7 +252,7 @@ impl PickDistribution {
         let mut sum = 0.0;
         for mask in 0u8..64 {
             if mask.count_ones() == 3 && (mask & appeared) == appeared {
-                let w = weights[mask as usize] + s / 20.0;
+                let w = weights[mask as usize] + eff_s / 20.0;
                 if w > 0.0 {
                     sum += w;
                     cumulative.push((mask, sum));
@@ -248,7 +263,7 @@ impl PickDistribution {
             cumulative,
             total: sum,
             preview,
-            smoothing: s,
+            smoothing: eff_s,
         })
     }
 
@@ -284,6 +299,7 @@ impl PickDistribution {
         rng: &mut SplitMix64,
     ) -> Option<usize> {
         if actions.is_empty()
+            || (self.preview.is_empty() && self.smoothing < 1.0)
             || self
                 .preview
                 .iter()
@@ -292,7 +308,7 @@ impl PickDistribution {
             return None;
         }
         let draw = rng.next_f64();
-        if draw < self.smoothing {
+        if draw < self.smoothing || self.preview.is_empty() {
             return Some(rng.below(actions.len()));
         }
         let target = (draw - self.smoothing) / (1.0 - self.smoothing);

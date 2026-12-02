@@ -23,7 +23,8 @@
 //!      (12B × 2 = 24B), and field/turn/damage/Future Sight/Castle/RNG state (40B)
 //!      fits in exactly 256 bytes (4 cache lines, 64-byte aligned, zero padding bytes).
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use crate::dex::{Accuracy, Category, Dex, ItemId, MoveId, SpeciesId};
 use crate::prng::Prng;
@@ -2067,6 +2068,7 @@ pub struct CompactDexTables {
     pub res_cond: Option<crate::dex::CondId>,
     pub recharge_cond: Option<crate::dex::CondId>,
     pub trapped_cond: Option<crate::dex::CondId>,
+    pub trapper_cond: Option<crate::dex::CondId>,
     pub partiallytrapped_cond: Option<crate::dex::CondId>,
     pub attract_cond: Option<crate::dex::CondId>,
     pub mist_cond: Option<crate::dex::CondId>,
@@ -2093,12 +2095,27 @@ pub struct CompactDexTables {
     pub freeze_clause_cond: Option<crate::dex::CondId>,
 }
 
-static COMPACT_DEX_TABLES: OnceLock<CompactDexTables> = OnceLock::new();
+static COMPACT_DEX_PRIMARY: OnceLock<([u8; 16], CompactDexTables)> = OnceLock::new();
+static COMPACT_DEX_EXTRA: OnceLock<Mutex<HashMap<[u8; 16], &'static CompactDexTables>>> =
+    OnceLock::new();
 
-/// Access the process-wide precompiled `CompactDexTables`.
+/// Access precompiled `CompactDexTables` keyed by `Dex::replay_fingerprint` (full 128-bit
+/// content digest of the loaded Dex JSON, including typechart, species, moves, and items).
 #[inline]
 pub fn dex_tables(dex: &Dex) -> &'static CompactDexTables {
-    COMPACT_DEX_TABLES.get_or_init(|| build_compact_dex_tables(dex))
+    let fp = dex.replay_fingerprint;
+    let primary = COMPACT_DEX_PRIMARY.get_or_init(|| (fp, build_compact_dex_tables(dex)));
+    if primary.0 == fp {
+        return &primary.1;
+    }
+    let map = COMPACT_DEX_EXTRA.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&tbl) = guard.get(&fp) {
+        return tbl;
+    }
+    let leaked: &'static CompactDexTables = Box::leak(Box::new(build_compact_dex_tables(dex)));
+    guard.insert(fp, leaked);
+    leaked
 }
 
 fn build_compact_dex_tables(dex: &Dex) -> CompactDexTables {
@@ -2507,6 +2524,7 @@ fn build_compact_dex_tables(dex: &Dex) -> CompactDexTables {
         res_cond: dex.conds_id("residualdmg"),
         recharge_cond: dex.conds_id("mustrecharge"),
         trapped_cond: dex.conds_id("trapped"),
+        trapper_cond: dex.conds_id("trapper"),
         partiallytrapped_cond: dex.conds_id("partiallytrapped"),
         attract_cond: dex.conds_id("attract"),
         mist_cond: dex.conds_id("mist"),
@@ -2777,10 +2795,7 @@ fn build_static_mon_spec(
     let item_spec = p
         .item
         .and_then(|i| dt.item_specs.get(i.0 as usize).copied())
-        .unwrap_or(CompactItemSpec {
-            boost_type: NO_TYPE_ID,
-            ..CompactItemSpec::default()
-        });
+        .unwrap_or(DEFAULT_ITEM_SPEC);
 
     let is_castle = ruleset.is_castle();
     let return_bp = if is_castle {
@@ -2878,16 +2893,12 @@ fn build_static_mon_spec(
     let mut static_fp = 0xcbf29ce484222325u64;
     let w0 = (p.species.0 as u64)
         | ((p.level as u64) << 16)
-        | ((maxhp as u16 as u64) << 24)
-        | ((type_mask as u64) << 40)
-        | ((item_stat_kind as u64) << 60)
-        | ((item_spec.boost_type as u64) << 52);
+        | ((maxhp as u16 as u64) << 24);
     let w1 = (stored_stats[0] as u16 as u64)
         | ((stored_stats[1] as u16 as u64) << 12)
         | ((stored_stats[2] as u16 as u64) << 24)
         | ((stored_stats[3] as u16 as u64) << 36)
-        | ((stored_stats[4] as u16 as u64) << 48)
-        | ((p.hp_type.0 as u64) << 60);
+        | ((stored_stats[4] as u16 as u64) << 48);
     let w2 = (moves[0].0 as u64)
         | ((moves[1].0 as u64) << 16)
         | ((moves[2].0 as u64) << 32)
@@ -2896,7 +2907,12 @@ fn build_static_mon_spec(
         | ((move_specs[1].base_power as u16 as u64) << 16)
         | ((move_specs[2].base_power as u16 as u64) << 32)
         | ((move_specs[3].base_power as u16 as u64) << 48);
-    for w in [w0, w1, w2, w3] {
+    let w4 = (p.hp_type.0 as u64)
+        | ((item_spec.boost_type as u64) << 8)
+        | ((item_spec.castle_boost_type as u64) << 16)
+        | ((item_stat_kind as u64) << 24)
+        | ((type_mask as u64) << 32);
+    for w in [w0, w1, w2, w3, w4] {
         static_fp = static_fp.wrapping_add(w).wrapping_mul(0xf1357aea2e62a9c5);
     }
 
@@ -3005,6 +3021,7 @@ impl CompactBattle {
         let mut locked_hit1_receivers: [Option<(u8, u8)>; 2] = [None; 2];
         let mut bp_switch_flags = 0u8;
         let mut turn_extra_flags = 0u8;
+        let mut extra_mon_flags = 0u8;
 
         for side_n in 0..2usize {
             let side = &battle.sides[side_n];
@@ -3098,6 +3115,9 @@ impl CompactBattle {
                 if let Some(last_m) = p.last_move_encore.or(p.last_move) {
                     if let Some(m_i) = (0..num_moves as usize).find(|&i| moves[i] == last_m) {
                         c_mon.set_last_move_slot(m_i as u8);
+                        if side.active == Some(roster_slot) && p.last_move.is_none() {
+                            extra_mon_flags |= 1u8 << side_n;
+                        }
                     }
                 }
 
@@ -3272,6 +3292,9 @@ impl CompactBattle {
                             let mult = vst.get_int(DK::Multiplier).max(1) as u32;
                             c_mon.ext_timers[ext_timer_idx::FURY_CUTTER] =
                                 (mult.trailing_zeros().min(12) + 1) as u8;
+                            if side.active == Some(roster_slot) && vst.duration == Some(2) {
+                                extra_mon_flags |= 1u8 << (2 + side_n);
+                            }
                         } else if scid == dt.rage_cond {
                             c_mon.ext_flags |= ext_vol_bit::RAGE;
                             c_mon.ext_timers[ext_timer_idx::RAGE_COUNTER] =
@@ -3586,7 +3609,7 @@ impl CompactBattle {
             bp_switch_flags,
             triple_kick_mult: battle.triple_kick_mult,
             turn_extra_flags,
-            reserved_castle: [0; 5],
+            reserved_castle: [0, 0, extra_mon_flags, 0, 0],
             prng_seed: battle.prng.lcg.seed(),
         };
         if cfg!(debug_assertions) && roster_cache.is_some() {
@@ -4136,9 +4159,11 @@ impl CompactBattle {
                     let si = s as usize;
                     (si < num_m).then(|| spec.moves[si])
                 });
-                p.last_move = lm;
+                let lm_cleared_by_switch =
+                    is_active_slot && (self.reserved_castle[2] & (1u8 << side_n)) != 0;
+                p.last_move = if lm_cleared_by_switch { None } else { lm };
                 p.last_move_encore = lm;
-                p.last_move_used = lm;
+                p.last_move_used = p.last_move;
                 p.trapped = cm.is_trapped();
                 p.maybe_trapped = false;
 
@@ -4254,6 +4279,12 @@ impl CompactBattle {
                     if (cm.vol_flags & vol_bit::TRAPPED_OR_LOCKED) != 0 {
                         let mut st = EffectState::default();
                         st.source = foe_active;
+                        if let (Some(trapper_pid), Some(trapper_cid)) = (foe_active, dt.trapper_cond)
+                        {
+                            st.linked_pokemon = crate::state::LinkedPokes::one(trapper_pid);
+                            st.linked_status = Some(trapper_cid);
+                            st.set(DK::LinkedStatus, Scalar::CondK(trapper_cid));
+                        }
                         push_vol(&mut p.volatiles, dt.trapped_cond, st);
                     }
                     if cm.partially_trapped() {
@@ -4336,6 +4367,35 @@ impl CompactBattle {
                             st.duration = Some(two_turn_dur);
                             st.set(DK::Move, Scalar::MoveK(spec.moves[ls]));
                             push_vol(&mut p.volatiles, dt.twoturnmove_cond, st);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attach paired `trapper` volatile on the trapping active Pokemon so removing/switching it
+        // releases `trapped` on the victim (matching `Battle::add_linked_volatile`).
+        if let (Some(trapped_cid), Some(trapper_cid)) = (dt.trapped_cond, dt.trapper_cond) {
+            for side_n in 0..2usize {
+                let c_side = &self.sides[side_n];
+                let act_idx = c_side.active_idx as usize;
+                if act_idx < 3 {
+                    let c_idx = side_n * 3 + act_idx;
+                    let cm = &self.mons[c_idx];
+                    if cm.hp() > 0 && (cm.vol_flags & vol_bit::TRAPPED_OR_LOCKED) != 0 {
+                        if let (Some(victim_pid), Some(trapper_pid)) =
+                            (active_pids[side_n], active_pids[side_n ^ 1])
+                        {
+                            let tp = dst.poke_mut(trapper_pid);
+                            if !tp.fainted && !tp.has_volatile(trapper_cid) {
+                                let mut st = EffectState::default();
+                                st.id = EffId::Cond(trapper_cid);
+                                st.has_name = true;
+                                st.linked_pokemon = crate::state::LinkedPokes::one(victim_pid);
+                                st.linked_status = Some(trapped_cid);
+                                st.set(DK::LinkedStatus, Scalar::CondK(trapped_cid));
+                                tp.volatiles.push((trapper_cid, st));
+                            }
                         }
                     }
                 }
@@ -4573,10 +4633,14 @@ impl CompactBattle {
         let att_idx = att_side * 3 + att_slot;
         let def_idx = def_side * 3 + def_slot;
         let mspec = &table.move_specs[att_idx][m_slot];
-        if mspec.always_hit || (self.mons[att_idx].ext_flags & ext_vol_bit::LOCK_ON) != 0 {
+        let is_castle = table.ruleset.is_castle();
+        let has_lock_on = (self.mons[att_idx].ext_flags & ext_vol_bit::LOCK_ON) != 0;
+        let lock_on_auto = has_lock_on && !(is_castle && mspec.special_kind == SpecialMoveKind::Ohko);
+        if mspec.always_hit || lock_on_auto {
             return 1.0;
         }
-        if table.ruleset.is_castle() {
+        let def_bp = table.item_spec(self.mons[def_idx].item).is_brightpowder;
+        if is_castle {
             let acc = lookup_accuracy_threshold_castle(
                 mspec.base_acc_pct,
                 self.mons[att_idx].boosts[stat_idx::ACC],
@@ -4584,19 +4648,20 @@ impl CompactBattle {
                 mspec.ignore_accuracy,
                 mspec.ignore_evasion,
                 (self.mons[def_idx].vol_flags & vol_bit::FORESIGHT) != 0,
-                false,
+                def_bp,
             );
             return if acc == 255 { 1.0 } else { acc as f64 / 256.0 };
         }
-        hit_probability_branchless(
+        let acc = lookup_accuracy_threshold(
             mspec.base_acc_pct,
-            mspec.always_hit,
             self.mons[att_idx].boosts[stat_idx::ACC],
             self.mons[def_idx].boosts[stat_idx::EVA],
             mspec.ignore_accuracy,
             mspec.ignore_evasion,
-            mspec.ignore_positive_evasion,
-        )
+            mspec.ignore_positive_evasion | ((self.mons[def_idx].vol_flags & vol_bit::FORESIGHT) != 0),
+            def_bp,
+        );
+        if acc == 255 { 1.0 } else { acc as f64 / 256.0 }
     }
 
     /// Expected fraction of `(def_side, def_slot)`'s current HP removed by move slot `m_slot`
@@ -4965,8 +5030,7 @@ impl CompactBattle {
         } else {
             table.move_specs[p_idx][move_slot.min(3)].priority
         };
-        let qc_active = (!is_switch)
-            & table.item_spec(mon.item).is_quick_claw
+        let qc_active = table.item_spec(mon.item).is_quick_claw
             & self.quick_claw_for(side);
         ActionSortKey::new(phase, prio, qc_active, speed, tie_bit)
     }
@@ -5004,8 +5068,7 @@ impl CompactBattle {
         } else {
             table.move_specs[p_idx][move_slot.min(3)].priority
         };
-        let qc_active = (!is_switch)
-            & table.item_spec(mon.item).is_quick_claw
+        let qc_active = table.item_spec(mon.item).is_quick_claw
             & self.quick_claw_for(side);
         let speed_bits = if qc_active {
             CASTLE_QC_SATURATED_SPEED as u64
@@ -5057,6 +5120,7 @@ impl CompactBattle {
         self.hurt_cat_this_turn = [0, 0];
         self.bp_switch_flags = 0;
         self.triple_kick_mult = 0;
+        self.reserved_castle[2] &= !0x0C;
         // Preserve Perish Song user bits (bits 2..3) only while Perish Song is active.
         let any_perish = self.mons.iter().any(|m| (m.vol_flags & vol_bit::PERISH_SONG) != 0);
         self.turn_extra_flags = if any_perish {
@@ -5151,17 +5215,19 @@ impl CompactBattle {
                     consumed[foe] = true;
                     let p_slot = self.resolve_move_slot(table, foe, foe_act);
                     // In Gen 2, slower Pursuit clears switching target's Destiny Bond before striking.
-                    let foe_slower = if is_castle {
-                        let s_foe = self.castle_speed_x3360(table, foe, self.sides[foe].active_idx as usize);
-                        let s_act = self.castle_speed_x3360(table, actor, self.sides[actor].active_idx as usize);
-                        s_foe < s_act || (s_foe == s_act && rng.random_chance(1, 2))
-                    } else {
-                        let s_foe = self.active_stat(table, foe, stat_idx::SPE, false, false);
-                        let s_act = self.active_stat(table, actor, stat_idx::SPE, false, false);
-                        s_foe < s_act || (s_foe == s_act && rng.random_chance(1, 2))
-                    };
-                    if foe_slower {
-                        self.mons[act_idx].vol_flags &= !vol_bit::DESTINY_BOND;
+                    if (self.mons[act_idx].vol_flags & vol_bit::DESTINY_BOND) != 0 {
+                        let foe_slower = if is_castle {
+                            let s_foe = self.castle_speed_x3360(table, foe, self.sides[foe].active_idx as usize);
+                            let s_act = self.castle_speed_x3360(table, actor, self.sides[actor].active_idx as usize);
+                            s_foe < s_act || (s_foe == s_act && rng.random_chance(1, 2))
+                        } else {
+                            let s_foe = self.active_stat(table, foe, stat_idx::SPE, false, false);
+                            let s_act = self.active_stat(table, actor, stat_idx::SPE, false, false);
+                            s_foe < s_act || (s_foe == s_act && rng.random_chance(1, 2))
+                        };
+                        if foe_slower {
+                            self.mons[act_idx].vol_flags &= !vol_bit::DESTINY_BOND;
+                        }
                     }
                     self.exec_move_inner(table, foe, p_slot, false, false, true, &mut rng);
                     if self.mons[act_idx].hp() <= 0 {
@@ -5340,10 +5406,11 @@ impl CompactBattle {
 
     #[inline]
     fn finish_turn_advance(&mut self, table: &MatchTable, rng: &mut Prng) {
+        let completed_turn = self.turn;
         if let Some(cfg) = table.ruleset.castle_overlay() {
             self.turn = self.turn.saturating_add(1);
             if let Some(limit) = cfg.turn_limit {
-                if self.turn > limit {
+                if limit > 0 && completed_turn >= limit {
                     let out = self.judge_castle_turn_limit(table);
                     self.finish_outcome(out);
                     return;
@@ -5360,25 +5427,36 @@ impl CompactBattle {
         }
     }
 
-    /// Apply a stat stage delta (`-6..=6`) matching `Battle::boost`: under PS (`!is_castle`),
-    /// any actual non-zero Attack stage change removes `BRN_ATK_DROP` (if Burned) and any actual
-    /// non-zero Speed stage change removes `PAR_SPEED_DROP` (if Paralyzed). Castle PBS #20
-    /// preserves Burn/Paralysis drops across boosts.
+    /// Apply a stat stage delta (`-6..=6`) matching `Battle::boost`:
+    /// - Refuses positive boosts on `stat < 5` when the unmodified boosted stat is already `999`.
+    /// - Under PS (`!is_castle`), any actual non-zero Attack stage change removes `BRN_ATK_DROP`
+    ///   (if Burned) and any actual non-zero Speed stage change removes `PAR_SPEED_DROP` (if Paralyzed).
+    /// - Castle PBS #20 preserves Burn/Paralysis drops across boosts.
     #[inline(always)]
-    fn apply_boost_stage(&mut self, idx: usize, stat: usize, delta: i8, is_castle: bool) {
+    fn apply_boost_stage(&mut self, table: &MatchTable, idx: usize, stat: usize, delta: i8) -> i8 {
+        let is_castle = table.ruleset.is_castle();
+        if delta > 0 && stat < 5 {
+            let side = idx / 3;
+            let slot = idx % 3;
+            if self.mon_stat(table, side, slot, stat, false, true) == 999 {
+                return 0;
+            }
+        }
         let before = self.mons[idx].boosts[stat];
         let after = (before + delta).clamp(-6, 6);
         self.mons[idx].boosts[stat] = after;
-        if !is_castle && after != before {
+        let applied = after - before;
+        if !is_castle && applied != 0 {
             if stat == stat_idx::ATK && self.mons[idx].status_raw() == Status::Brn as u8 {
                 self.mons[idx].vol_flags &= !vol_bit::BRN_ATK_DROP;
             } else if stat == stat_idx::SPE && self.mons[idx].status_raw() == Status::Par as u8 {
                 self.mons[idx].vol_flags &= !vol_bit::PAR_SPEED_DROP;
             }
         }
+        applied
     }
 
-    /// Trigger Berserk Gene on `side`'s active mon (+2 Atk, Confusion if not Safeguarded, consume item).
+    /// Trigger Berserk Gene on `side`'s active mon (+2 Atk, Confusion regardless of Safeguard, consume item).
     #[inline]
     fn trigger_berserk_gene(&mut self, table: &MatchTable, side: usize, rng: &mut Prng) {
         let idx = side * 3 + (self.sides[side].active_idx.min(2) as usize);
@@ -5389,10 +5467,8 @@ impl CompactBattle {
             return;
         }
         self.mons[idx].item = 0;
-        self.apply_boost_stage(idx, stat_idx::ATK, 2, table.ruleset.is_castle());
-        if self.sides[side].safeguard_turns == 0
-            && (self.mons[idx].vol_flags & vol_bit::CONFUSION) == 0
-        {
+        self.apply_boost_stage(table, idx, stat_idx::ATK, 2);
+        if (self.mons[idx].vol_flags & vol_bit::CONFUSION) == 0 {
             self.mons[idx].vol_flags |= vol_bit::CONFUSION;
             self.mons[idx].timers[timer_idx::CONFUSION] = (2 + rng.random(4)) as u8;
         }
@@ -5487,7 +5563,15 @@ impl CompactBattle {
                 self.mons[foe_idx].ext_flags &= !ext_vol_bit::LOCK_ON;
                 self.mons[foe_idx].set_lock_on_turns(0);
             }
+        } else if !is_castle {
+            // PS does NOT re-point opponent's Lock-On onto a Baton Pass receiver (`pokemon.rs:964`).
+            self.mons[foe_idx].ext_flags &= !ext_vol_bit::LOCK_ON;
+            self.mons[foe_idx].set_lock_on_turns(0);
         }
+        // Gen 2 `run_switch`: any switch clears `last_move` (Disable/Spite) on BOTH actives while
+        // preserving `last_move_encore` (Encore) on the non-switching mon.
+        self.reserved_castle[2] |= 1u8 << foe_side;
+        self.reserved_castle[2] &= !(1u8 << side);
 
         self.sides[side].active_idx = target_party_idx;
         let cur_perm = self.reserved_castle[side] as usize;
@@ -5705,6 +5789,7 @@ impl CompactBattle {
     #[inline]
     fn abort_move_cleanup(&mut self, table: &MatchTable, side: usize, att_idx: usize) {
         self.mons[att_idx].vol_flags &= !vol_bit::DESTINY_BOND;
+        self.mons[att_idx].ext_timers[ext_timer_idx::FURY_CUTTER] = 0;
         // Outrage/Rollout locks always end on abort (without confusion).
         // Castle #49②: Dig/Fly semi-invulnerability persists if unable to act on turn 2,
         // WITHOUT keeping `two_turn_locked` (the user is free to switch or pick another move)!
@@ -5719,6 +5804,67 @@ impl CompactBattle {
             self.mons[att_idx].clear_multi_turn_locks();
         }
         self.exec_after_move_self(table, side);
+    }
+
+    #[inline]
+    fn trigger_rage_on_hit(&mut self, table: &MatchTable, def_idx: usize) {
+        if self.mons[def_idx].hp() > 0 && (self.mons[def_idx].ext_flags & ext_vol_bit::RAGE) != 0 {
+            if table.ruleset.is_castle() {
+                if (self.mons[def_idx].ext_flags & ext_vol_bit::RAGE_ARMED) != 0 {
+                    self.mons[def_idx].ext_timers[ext_timer_idx::RAGE_COUNTER] = self.mons[def_idx]
+                        .ext_timers[ext_timer_idx::RAGE_COUNTER]
+                        .saturating_add(1);
+                }
+            } else {
+                self.apply_boost_stage(table, def_idx, stat_idx::ATK, 1);
+            }
+        }
+    }
+
+    #[inline]
+    fn handle_outrage_lock_step(
+        &mut self,
+        table: &MatchTable,
+        side: usize,
+        att_idx: usize,
+        def_idx: usize,
+        move_slot: usize,
+        is_locked_cont: bool,
+        hit_main_hp: bool,
+        rng: &mut Prng,
+    ) {
+        let is_castle = table.ruleset.is_castle();
+        if !is_locked_cont {
+            if self.mons[att_idx].hp() > 0 {
+                self.mons[att_idx].ext_flags |= ext_vol_bit::LOCKED_OUTRAGE;
+                self.mons[att_idx].set_locked_move_slot(move_slot as u8);
+                // PS: `duration = 2..=3`, decremented in EOT `exec_residuals` (matching `Battle`).
+                // Castle #44: `castle_residual` skips `lockedmove`; `1..=2` remaining turns decremented on act.
+                self.mons[att_idx].ext_timers[ext_timer_idx::LOCKED_TURNS] = if is_castle {
+                    (1 + rng.random(2)) as u8
+                } else {
+                    (2 + rng.random(2)) as u8
+                };
+                if hit_main_hp && self.mons[def_idx].hp() > 0 {
+                    self.mons[def_idx].ext_flags |= ext_vol_bit::LOCKED_FIRST_HIT_RECV;
+                }
+            }
+        } else if is_castle {
+            let rem = self.mons[att_idx].ext_timers[ext_timer_idx::LOCKED_TURNS].saturating_sub(1);
+            self.mons[att_idx].ext_timers[ext_timer_idx::LOCKED_TURNS] = rem;
+            if rem == 0 && self.mons[att_idx].hp() > 0 {
+                // Castle #44 (`Probe 8A`): confuse IMMEDIATELY after final locked action!
+                // Matches `Battle::run_move` (`moveexec.rs:1934`): immediate status berry runs on foe only.
+                self.mons[att_idx].ext_flags &= !ext_vol_bit::LOCKED_OUTRAGE;
+                if !self.mons[att_idx].is_multi_turn_locked() {
+                    self.mons[att_idx].set_locked_move_slot(0);
+                }
+                if self.sides[side].safeguard_turns == 0 {
+                    self.mons[att_idx].vol_flags |= vol_bit::CONFUSION;
+                    self.mons[att_idx].timers[timer_idx::CONFUSION] = (2 + rng.random(4)) as u8;
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5965,6 +6111,7 @@ impl CompactBattle {
         }
 
         // Deduct PP and record last executed move slot (Struggle and multi-turn continuations spend 0 PP).
+        self.reserved_castle[2] &= !(1u8 << side);
         if is_struggle {
             self.mons[att_idx].clear_last_move_slot();
         } else if !is_locked_cont {
@@ -5986,6 +6133,13 @@ impl CompactBattle {
 
         // Sleep-usable moves (Sleep Talk, Snore) fail when the user is awake.
         if mspec.is_sleep_usable && !sleeping {
+            if is_locked_cont {
+                self.mons[att_idx].ext_flags &= !ext_vol_bit::LOCKED_ROLLOUT;
+                self.mons[att_idx].set_rollout_count(0);
+                if !self.mons[att_idx].is_multi_turn_locked() {
+                    self.mons[att_idx].set_locked_move_slot(0);
+                }
+            }
             self.exec_after_move_self(table, side);
             return;
         }
@@ -6145,6 +6299,20 @@ impl CompactBattle {
 
         // Target Protect check (only for moves flagged `protect` in Gen 2).
         if mspec.blocked_by_protect && (self.mons[def_idx].vol_flags & vol_bit::PROTECT) != 0 {
+            // Castle #43: Rapid Spin clears Spikes, Leech Seed, and partial traps even when blocked by Protect.
+            if is_castle
+                && mspec.special_kind == SpecialMoveKind::RapidSpin
+                && self.mons[att_idx].hp() > 0
+            {
+                self.sides[side].side_flags &= !0x03;
+                self.mons[att_idx].vol_flags &= !vol_bit::LEECH_SEED;
+                self.mons[att_idx].set_partially_trapped(false);
+            }
+            if mspec.special_kind == SpecialMoveKind::OutrageLock && !called_by_sleeptalk {
+                self.handle_outrage_lock_step(
+                    table, side, att_idx, def_idx, move_slot, is_locked_cont, false, rng,
+                );
+            }
             if mspec.special_kind == SpecialMoveKind::Rollout {
                 self.mons[att_idx].ext_flags &= !ext_vol_bit::LOCKED_ROLLOUT;
                 self.mons[att_idx].set_rollout_count(0);
@@ -6257,6 +6425,11 @@ impl CompactBattle {
                     self.mons[att_idx].ext_flags &= !ext_vol_bit::LOCK_ON;
                     self.mons[att_idx].set_lock_on_turns(0);
                 }
+                if mspec.special_kind == SpecialMoveKind::OutrageLock && !called_by_sleeptalk {
+                    self.handle_outrage_lock_step(
+                        table, side, att_idx, def_idx, move_slot, is_locked_cont, false, rng,
+                    );
+                }
                 if mspec.special_kind == SpecialMoveKind::Rollout {
                     self.mons[att_idx].ext_flags &= !ext_vol_bit::LOCKED_ROLLOUT;
                     self.mons[att_idx].set_rollout_count(0);
@@ -6362,7 +6535,7 @@ impl CompactBattle {
                 if table.item_spec(self.mons[def_idx].item).is_brightpowder {
                     thresh = thresh.saturating_sub(20);
                 }
-                thresh >= 255 || rng.random_chance(thresh as u32, 256)
+                thresh == 255 || rng.random_chance(thresh as u32, 256)
             };
             if !ohko_hit {
                 // Castle #18 (`Probe 8D1`): ovfl=1 missed Fissure / Horn Drill arms instant-KO Counter!
@@ -6373,41 +6546,89 @@ impl CompactBattle {
                 return;
             }
         } else if !mspec.always_hit && mspec.special_kind != SpecialMoveKind::FutureSight {
-            let thunder_rain = mspec.special_kind == SpecialMoveKind::Thunder
-                && self.weather_turns > 0
-                && self.weather_kind == CompactWeather::Rain;
-            let eff_base_acc = if mspec.special_kind == SpecialMoveKind::Thunder
-                && self.weather_turns > 0
-                && self.weather_kind == CompactWeather::Sun
-            {
-                50
+            // `Battle::try_move_hit` checks DreamEater & type immunities BEFORE accuracy / Lock-On consume.
+            let pre_dream_eater_immune = mspec.special_kind == SpecialMoveKind::DreamEater
+                && self.mons[def_idx].status_raw() != Status::Slp as u8;
+            let pre_type_immune = !is_struggle
+                && !mspec.ignore_immunity
+                && mspec.move_type != NO_TYPE_ID
+                && mspec.special_kind != SpecialMoveKind::BeatUp
+                && targets_foe
+                && table
+                    .effectiveness_ext(mspec.move_type, &table.mons[def_idx], def_foresight)
+                    .1;
+            let hit = if pre_dream_eater_immune {
+                self.exec_after_move_self(table, side);
+                return;
+            } else if pre_type_immune {
+                if is_castle
+                    && mspec.special_kind == SpecialMoveKind::RapidSpin
+                    && self.mons[att_idx].hp() > 0
+                {
+                    self.sides[side].side_flags &= !0x03;
+                    self.mons[att_idx].vol_flags &= !vol_bit::LEECH_SEED;
+                    self.mons[att_idx].set_partially_trapped(false);
+                }
+                if mspec.special_kind == SpecialMoveKind::OutrageLock && !called_by_sleeptalk {
+                    self.handle_outrage_lock_step(
+                        table, side, att_idx, def_idx, move_slot, is_locked_cont, false, rng,
+                    );
+                }
+                if mspec.special_kind == SpecialMoveKind::Rollout {
+                    self.mons[att_idx].ext_flags &= !ext_vol_bit::LOCKED_ROLLOUT;
+                    self.mons[att_idx].set_rollout_count(0);
+                    if !self.mons[att_idx].is_multi_turn_locked() {
+                        self.mons[att_idx].set_locked_move_slot(0);
+                    }
+                }
+                if mspec.special_kind == SpecialMoveKind::FuryCutter {
+                    self.mons[att_idx].ext_timers[ext_timer_idx::FURY_CUTTER] = 0;
+                }
+                if mspec.special_kind == SpecialMoveKind::CrashKick {
+                    self.apply_crash_kick_recoil(table, side, foe_side, att_idx, def_idx, &mspec);
+                }
+                if mspec.is_selfdestruct {
+                    self.mons[att_idx].mark_fainted();
+                }
+                self.exec_after_move_self(table, side);
+                return;
             } else {
-                mspec.base_acc_pct
-            };
-            let hit = if has_lock_on || thunder_rain {
-                true
-            } else if is_castle {
-                let thresh = lookup_accuracy_threshold_castle(
-                    eff_base_acc,
-                    self.mons[att_idx].boosts[5],
-                    self.mons[def_idx].boosts[6],
-                    mspec.ignore_accuracy,
-                    mspec.ignore_evasion,
-                    def_foresight,
-                    table.item_spec(self.mons[def_idx].item).is_brightpowder,
-                );
-                thresh >= 255 || rng.random_chance(thresh as u32, 256)
-            } else {
-                let thresh = lookup_accuracy_threshold(
-                    eff_base_acc,
-                    self.mons[att_idx].boosts[5],
-                    self.mons[def_idx].boosts[6],
-                    mspec.ignore_accuracy,
-                    mspec.ignore_evasion,
-                    mspec.ignore_positive_evasion | def_foresight,
-                    table.item_spec(self.mons[def_idx].item).is_brightpowder,
-                );
-                thresh >= 255 || rng.random_chance(thresh as u32, 256)
+                let thunder_rain = mspec.special_kind == SpecialMoveKind::Thunder
+                    && self.weather_turns > 0
+                    && self.weather_kind == CompactWeather::Rain;
+                let eff_base_acc = if mspec.special_kind == SpecialMoveKind::Thunder
+                    && self.weather_turns > 0
+                    && self.weather_kind == CompactWeather::Sun
+                {
+                    50
+                } else {
+                    mspec.base_acc_pct
+                };
+                if has_lock_on || thunder_rain {
+                    true
+                } else if is_castle {
+                    let thresh = lookup_accuracy_threshold_castle(
+                        eff_base_acc,
+                        self.mons[att_idx].boosts[5],
+                        self.mons[def_idx].boosts[6],
+                        mspec.ignore_accuracy,
+                        mspec.ignore_evasion,
+                        def_foresight,
+                        table.item_spec(self.mons[def_idx].item).is_brightpowder,
+                    );
+                    thresh == 255 || rng.random_chance(thresh as u32, 256)
+                } else {
+                    let thresh = lookup_accuracy_threshold(
+                        eff_base_acc,
+                        self.mons[att_idx].boosts[5],
+                        self.mons[def_idx].boosts[6],
+                        mspec.ignore_accuracy,
+                        mspec.ignore_evasion,
+                        mspec.ignore_positive_evasion | def_foresight,
+                        table.item_spec(self.mons[def_idx].item).is_brightpowder,
+                    );
+                    thresh == 255 || rng.random_chance(thresh as u32, 256)
+                }
             };
             // Castle #45② (`Probe 12E1`): Lock-On is consumed by an accuracy-checked move (not Splash/status).
             if is_castle && has_lock_on {
@@ -6437,17 +6658,10 @@ impl CompactBattle {
                 if mspec.special_kind == SpecialMoveKind::CrashKick {
                     self.apply_crash_kick_recoil(table, side, foe_side, att_idx, def_idx, &mspec);
                 }
-                if mspec.special_kind == SpecialMoveKind::OutrageLock
-                    && !called_by_sleeptalk
-                    && (self.mons[att_idx].ext_flags & ext_vol_bit::LOCKED_OUTRAGE) == 0
-                {
-                    self.mons[att_idx].ext_flags |= ext_vol_bit::LOCKED_OUTRAGE;
-                    self.mons[att_idx].set_locked_move_slot(move_slot as u8);
-                    self.mons[att_idx].ext_timers[ext_timer_idx::LOCKED_TURNS] = if is_castle {
-                        (1 + rng.random(2)) as u8
-                    } else {
-                        (2 + rng.random(2)) as u8
-                    };
+                if mspec.special_kind == SpecialMoveKind::OutrageLock && !called_by_sleeptalk {
+                    self.handle_outrage_lock_step(
+                        table, side, att_idx, def_idx, move_slot, is_locked_cont, false, rng,
+                    );
                 }
                 if mspec.is_selfdestruct {
                     self.mons[att_idx].mark_fainted();
@@ -6512,7 +6726,7 @@ impl CompactBattle {
                             && self.hurt_damage_this_turn[side] > 0))
                 {
                     let mut dmg = if ovfl_ohko_counter {
-                        self.mons[def_idx].hp()
+                        table.mons[def_idx].maxhp
                     } else {
                         (self.hurt_damage_this_turn[side] as i32 * 2).min(9999) as i16
                     };
@@ -6682,14 +6896,23 @@ impl CompactBattle {
                     }
                 };
                 if p_bp == 0 {
-                    // Heal target (works even on Ghost; Castle = fixed 80 HP, PS = round(maxhp/4)).
-                    let def_max = table.mons[def_idx].maxhp;
-                    let heal = if is_castle {
-                        80i16
+                    // Present is Normal-type (`ignoreImmunity: false`): Ghost targets are immune even to heal.
+                    let (_, is_immune) = table.effectiveness_ext(
+                        table.normal_type,
+                        &table.mons[def_idx],
+                        def_foresight,
+                    );
+                    if !is_immune {
+                        let def_max = table.mons[def_idx].maxhp;
+                        let heal = if is_castle {
+                            80i16
+                        } else {
+                            ((def_max + 2) / 4).max(1)
+                        };
+                        self.mons[def_idx].hp_pool[0] = (self.mons[def_idx].hp() + heal).min(def_max);
                     } else {
-                        ((def_max + 2) / 4).max(1)
-                    };
-                    self.mons[def_idx].hp_pool[0] = (self.mons[def_idx].hp() + heal).min(def_max);
+                        immune_hit = true;
+                    }
                 } else {
                     let (type_mod, is_immune) = table.effectiveness_ext(
                         table.normal_type,
@@ -6785,6 +7008,9 @@ impl CompactBattle {
                             if type_mod < 0 {
                                 d >>= if type_mod <= -2 { 2 } else { 1 };
                             }
+                            if self.triple_kick_mult >= 2 {
+                                d *= self.triple_kick_mult as i32;
+                            }
                             d
                         } else {
                             get_damage_base_branchless(
@@ -6863,7 +7089,7 @@ impl CompactBattle {
                     let is_crit = self.roll_crit_hit(table, att_idx, &mspec, rng);
                     let ally_lvl = table.mons[ally_idx].level as i32;
                     let ally_atk = table.mons[ally_idx].base_atk.max(1) as i32;
-                    let base = if is_castle {
+                    let mut base = if is_castle {
                         get_damage_base_castle(
                             ally_lvl,
                             10,
@@ -6904,6 +7130,9 @@ impl CompactBattle {
                             false,
                         )
                     };
+                    if is_castle && self.triple_kick_mult >= 2 {
+                        base *= self.triple_kick_mult as i32;
+                    }
                     let roll = 217 + rng.random(39);
                     let raw = if is_castle {
                         apply_roll_castle(base, roll, false)
@@ -6928,6 +7157,7 @@ impl CompactBattle {
                     if !hitting_sub {
                         hit_main_hp = true;
                         main_dealt = h;
+                        self.trigger_rage_on_hit(table, def_idx);
                     }
                 }
             } else if mspec.special_kind == SpecialMoveKind::TripleKick {
@@ -7032,6 +7262,7 @@ impl CompactBattle {
                         if !hitting_sub {
                             hit_main_hp = true;
                             main_dealt = h;
+                            self.trigger_rage_on_hit(table, def_idx);
                         }
                     }
                     if is_castle && !moved_second && hits_done >= 2 {
@@ -7311,29 +7542,19 @@ impl CompactBattle {
                             hit_main_hp = true;
                             main_dealt = h;
                             // Rage trigger on hit against surviving main HP.
-                            if self.mons[def_idx].hp() > 0
-                                && (self.mons[def_idx].ext_flags & ext_vol_bit::RAGE) != 0
-                            {
-                                if is_castle {
-                                    if (self.mons[def_idx].ext_flags & ext_vol_bit::RAGE_ARMED) != 0
-                                    {
-                                        self.mons[def_idx].ext_timers[ext_timer_idx::RAGE_COUNTER] =
-                                            self.mons[def_idx].ext_timers
-                                                [ext_timer_idx::RAGE_COUNTER]
-                                                .saturating_add(1);
-                                    }
-                                } else {
-                                    self.apply_boost_stage(def_idx, stat_idx::ATK, 1, is_castle);
-                                }
-                            }
+                            self.trigger_rage_on_hit(table, def_idx);
                             // Twineedle poison (Spec #51②):
-                            // Castle: 1st hit only AND Steel immune! PS: each main hit & CAN poison Steel!
+                            // Castle: 1st hit only AND Steel immune! PS: final hit only & CAN poison Steel!
                             if mspec.special_kind == SpecialMoveKind::Twineedle
                                 && self.mons[def_idx].hp() > 0
                                 && self.mons[def_idx].status_raw() == 0
                                 && self.sides[foe_side].safeguard_turns == 0
                             {
-                                let can_try = !is_castle || hit_i == 0;
+                                let can_try = if is_castle {
+                                    hit_i == 0
+                                } else {
+                                    hit_i + 1 == hits
+                                };
                                 if can_try && rng.random_chance(mspec.sec_chance_256 as u32, 256) {
                                     if is_castle {
                                         self.try_inflict_status(
@@ -7374,6 +7595,23 @@ impl CompactBattle {
                 }
             }
 
+            // Trigger Rage on single-hit special damaging moves (multi-hit/standard moves already trigger per hit).
+            if hit_main_hp
+                && (mspec.fixed_damage != 0
+                    || matches!(
+                        mspec.special_kind,
+                        SpecialMoveKind::Counter
+                            | SpecialMoveKind::MirrorCoat
+                            | SpecialMoveKind::LevelDamage
+                            | SpecialMoveKind::SuperFang
+                            | SpecialMoveKind::Present
+                            | SpecialMoveKind::Psywave
+                            | SpecialMoveKind::Ohko
+                    ))
+            {
+                self.trigger_rage_on_hit(table, def_idx);
+            }
+
             // Castle #53: Counter/Mirror Coat against Outrage/Thrash/Petal Dance/Rollout 2nd+ hits
             // ONLY works if the current defender received the 1st hit!
             let is_locked_multi_turn_atk = matches!(
@@ -7387,7 +7625,7 @@ impl CompactBattle {
                 true
             };
 
-            // Record Counter / Mirror Coat turn damage only when hitting main HP (never Substitute).
+            // Record Counter / Mirror Coat turn damage only when hitting main HP (never Substitute or Sleep Talk calls).
             let counter_dmg = if false_swipe_counter_override > 0 {
                 false_swipe_counter_override
             } else if main_dealt > 0 {
@@ -7395,7 +7633,7 @@ impl CompactBattle {
             } else {
                 0
             };
-            if counter_dmg > 0 && hit_main_hp && counter_allowed_locked {
+            if counter_dmg > 0 && hit_main_hp && counter_allowed_locked && !called_by_sleeptalk {
                 self.hurt_damage_this_turn[foe_side] = counter_dmg;
                 // Gen 2 Counter/Mirror Coat checks static move category (Hidden Power is always Physical!).
                 let counter_is_physical =
@@ -7405,41 +7643,18 @@ impl CompactBattle {
 
             // Locked-move bookkeeping (Outrage/Thrash/Petal Dance, Rollout, Fury Cutter, Rage).
             if mspec.special_kind == SpecialMoveKind::OutrageLock && !called_by_sleeptalk {
-                if !is_locked_cont {
-                    if self.mons[att_idx].hp() > 0 {
-                        self.mons[att_idx].ext_flags |= ext_vol_bit::LOCKED_OUTRAGE;
-                        self.mons[att_idx].set_locked_move_slot(move_slot as u8);
-                        // PS: `duration = 2..=3`, decremented in EOT `exec_residuals` (matching `Battle`).
-                        // Castle #44: `castle_residual` skips `lockedmove`; `1..=2` remaining turns decremented on act.
-                        self.mons[att_idx].ext_timers[ext_timer_idx::LOCKED_TURNS] = if is_castle {
-                            (1 + rng.random(2)) as u8
-                        } else {
-                            (2 + rng.random(2)) as u8
-                        };
-                        if hit_main_hp && self.mons[def_idx].hp() > 0 {
-                            self.mons[def_idx].ext_flags |= ext_vol_bit::LOCKED_FIRST_HIT_RECV;
-                        }
-                    }
-                } else if is_castle {
-                    let rem = self.mons[att_idx].ext_timers[ext_timer_idx::LOCKED_TURNS]
-                        .saturating_sub(1);
-                    self.mons[att_idx].ext_timers[ext_timer_idx::LOCKED_TURNS] = rem;
-                    if rem == 0 && self.mons[att_idx].hp() > 0 {
-                        // Castle #44 (`Probe 8A`): confuse IMMEDIATELY after final locked action!
-                        self.mons[att_idx].ext_flags &= !ext_vol_bit::LOCKED_OUTRAGE;
-                        if !self.mons[att_idx].is_multi_turn_locked() {
-                            self.mons[att_idx].set_locked_move_slot(0);
-                        }
-                        if self.sides[side].safeguard_turns == 0 {
-                            self.mons[att_idx].vol_flags |= vol_bit::CONFUSION;
-                            self.mons[att_idx].timers[timer_idx::CONFUSION] =
-                                (2 + rng.random(4)) as u8;
-                            self.check_status_berry_castle(table, side);
-                        }
-                    }
-                }
+                self.handle_outrage_lock_step(
+                    table,
+                    side,
+                    att_idx,
+                    def_idx,
+                    move_slot,
+                    is_locked_cont,
+                    hit_main_hp,
+                    rng,
+                );
             }
-            if mspec.special_kind == SpecialMoveKind::Rollout {
+            if mspec.special_kind == SpecialMoveKind::Rollout && !called_by_sleeptalk {
                 if hit_landed && !immune_hit && self.mons[att_idx].hp() > 0 {
                     let prev_cnt = self.mons[att_idx].rollout_count();
                     if prev_cnt == 0 && hit_main_hp && self.mons[def_idx].hp() > 0 {
@@ -7466,14 +7681,15 @@ impl CompactBattle {
                 }
             }
             if mspec.special_kind == SpecialMoveKind::FuryCutter {
-                if hit_landed && !immune_hit && self.mons[att_idx].hp() > 0 {
+                if hit_landed && hit_main_hp && !immune_hit && self.mons[att_idx].hp() > 0 {
                     let cur = self.mons[att_idx].ext_timers[ext_timer_idx::FURY_CUTTER];
                     self.mons[att_idx].ext_timers[ext_timer_idx::FURY_CUTTER] = if is_castle {
                         cur.saturating_add(1)
                     } else {
                         (cur + 1).min(4)
                     };
-                } else {
+                    self.reserved_castle[2] |= 1u8 << (2 + side);
+                } else if !hit_landed || immune_hit {
                     self.mons[att_idx].ext_timers[ext_timer_idx::FURY_CUTTER] = 0;
                 }
             }
@@ -7528,6 +7744,7 @@ impl CompactBattle {
             }
 
             // Partial trapping moves (Wrap / Bind / Fire Spin / Clamp / Whirlpool) — NEVER through Sub (`Probe 12D1`)!
+            // `Battle` rolls `Rand3To6` = `{3, 4, 5}` (2..=4 damage ticks).
             if mspec.special_kind == SpecialMoveKind::PartialTrap
                 && hit_landed
                 && hit_main_hp
@@ -7536,10 +7753,10 @@ impl CompactBattle {
             {
                 self.mons[def_idx].set_partially_trapped(true);
                 self.mons[def_idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] =
-                    (2 + rng.random(4)) as u8;
+                    (3 + rng.random(3)) as u8;
             }
 
-            // Defrost user (Flame Wheel / Sacred Fire) or frozen target hit by burn-secondary move.
+            // Defrost user (Flame Wheel / Sacred Fire). Target defrost runs AFTER secondaries (`FrzAfterMoveSecondary`).
             if hit_landed
                 && self.mons[att_idx].hp() > 0
                 && mspec.is_defrost
@@ -7552,20 +7769,6 @@ impl CompactBattle {
                 };
                 self.mons[att_idx].set_status(Status::None as u8, prev_res);
             }
-            if hit_landed
-                && hit_main_hp
-                && self.mons[def_idx].hp() > 0
-                && self.mons[def_idx].status_raw() == Status::Frz as u8
-                && (mspec.sec_status == Status::Brn as u8
-                    || (mspec.special_kind == SpecialMoveKind::TriAttack && rng.random_chance(1, 3)))
-            {
-                let prev_res = if (self.mons[def_idx].status_counter() & 0x10) != 0 {
-                    self.mons[def_idx].status_counter()
-                } else {
-                    0
-                };
-                self.mons[def_idx].set_status(Status::None as u8, prev_res);
-            }
 
             // Destiny Bond: if direct attack fainted a target with Destiny Bond active, attacker faints too.
             if def_had_dbond && self.mons[def_idx].hp() <= 0 && self.mons[att_idx].hp() > 0 {
@@ -7574,97 +7777,112 @@ impl CompactBattle {
             }
 
             // Secondary effects on target (when target survived and hit main HP — including Endure 0 dmg at 1 HP).
-            if hit_landed
-                && hit_main_hp
-                && self.mons[def_idx].hp() > 0
-                && mspec.special_kind != SpecialMoveKind::Twineedle
-            {
-                // Castle #22: 100% secondaries (`sec_chance_256 == 255`) are strictly 100.0% (no 1/256 fail).
-                let sec_ok = mspec.sec_chance_256 > 0
-                    && ((is_castle && mspec.sec_chance_256 == 255)
-                        || rng.random_chance(mspec.sec_chance_256 as u32, 256));
-                if sec_ok {
+            let mut tri_attack_roll: Option<u32> = None;
+            if hit_landed && hit_main_hp && self.mons[def_idx].hp() > 0 {
+                if mspec.special_kind != SpecialMoveKind::Twineedle {
                     if mspec.special_kind == SpecialMoveKind::TriAttack {
-                        // Tri Attack: 20% secondary -> equal 1/3 Par / Brn / Frz.
-                        // Castle #11: Tri Attack freeze bypasses Freeze Clause!
-                        if self.mons[def_idx].status_raw() == 0
+                        tri_attack_roll = Some(rng.random(3));
+                    }
+                    // Castle #22: 100% secondaries (`sec_chance_256 == 255`) are strictly 100.0% (no 1/256 fail).
+                    let sec_ok = mspec.sec_chance_256 > 0
+                        && ((is_castle && mspec.sec_chance_256 == 255)
+                            || rng.random_chance(mspec.sec_chance_256 as u32, 256));
+                    if sec_ok {
+                        if mspec.special_kind == SpecialMoveKind::TriAttack {
+                            // Tri Attack: 20% secondary -> equal 1/3 Par / Brn / Frz (same roll used for thaw).
+                            // Castle #11: Tri Attack freeze bypasses Freeze Clause!
+                            if self.mons[def_idx].status_raw() == 0
+                                && self.sides[foe_side].safeguard_turns == 0
+                            {
+                                let pick = tri_attack_roll.unwrap_or(0);
+                                let st = match pick {
+                                    0 => Status::Par as u8,
+                                    1 => Status::Brn as u8,
+                                    _ => Status::Frz as u8,
+                                };
+                                self.try_inflict_status(table, foe_side, st, true, rng);
+                            }
+                        } else if mspec.sec_status != 0
+                            && self.mons[def_idx].status_raw() == 0
                             && self.sides[foe_side].safeguard_turns == 0
                         {
-                            let pick = rng.random(3);
-                            let st = match pick {
-                                0 => Status::Par as u8,
-                                1 => Status::Brn as u8,
-                                _ => Status::Frz as u8,
-                            };
-                            self.try_inflict_status(table, foe_side, st, true, rng);
+                            self.try_inflict_status(table, foe_side, mspec.sec_status, false, rng);
                         }
-                    } else if mspec.sec_status != 0
-                        && self.mons[def_idx].status_raw() == 0
-                        && self.sides[foe_side].safeguard_turns == 0
-                    {
-                        self.try_inflict_status(table, foe_side, mspec.sec_status, false, rng);
-                    }
-                    if mspec.sec_vol != 0 {
-                        let mut add_vol = mspec.sec_vol;
-                        let def_st = self.mons[def_idx].status_raw();
-                        // PS: non-King's-Rock flinch cannot flinch sleeping/frozen targets.
-                        // Castle #12 (`Probe 8E`): flinch CAN be applied to sleeping/frozen targets!
-                        if !is_castle
-                            && (add_vol & vol_bit::FLINCH) != 0
-                            && (def_st == Status::Slp as u8 || def_st == Status::Frz as u8)
-                        {
-                            add_vol &= !vol_bit::FLINCH;
-                        }
-                        if (add_vol & vol_bit::CONFUSION) != 0 {
-                            if self.sides[foe_side].safeguard_turns != 0
-                                || (self.mons[def_idx].vol_flags & vol_bit::CONFUSION) != 0
+                        if mspec.sec_vol != 0 {
+                            let mut add_vol = mspec.sec_vol;
+                            let def_st = self.mons[def_idx].status_raw();
+                            // PS: non-King's-Rock flinch cannot flinch sleeping/frozen targets.
+                            // Castle #12 (`Probe 8E`): flinch CAN be applied to sleeping/frozen targets!
+                            if !is_castle
+                                && (add_vol & vol_bit::FLINCH) != 0
+                                && (def_st == Status::Slp as u8 || def_st == Status::Frz as u8)
                             {
-                                add_vol &= !vol_bit::CONFUSION;
-                            } else {
-                                self.mons[def_idx].timers[timer_idx::CONFUSION] =
-                                    (2 + rng.random(4)) as u8;
+                                add_vol &= !vol_bit::FLINCH;
                             }
-                        }
-                        self.mons[def_idx].vol_flags |= add_vol;
-                    }
-                    if mspec.sec_boost.0 != NO_STAT_IDX {
-                        let is_self_boost = (mspec.sec_boost.0 & SELF_BOOST_FLAG) != 0;
-                        let b_idx = if is_self_boost { att_idx } else { def_idx };
-                        let st_i = mspec.sec_boost.0 & !SELF_BOOST_FLAG;
-                        let mist_blocks = !is_self_boost
-                            && mspec.sec_boost.1 < 0
-                            && (self.mons[def_idx].ext_flags & ext_vol_bit::MIST) != 0;
-                        if !mist_blocks {
-                            if is_self_boost && st_i == ANCIENTPOWER_ALL_STATS {
-                                for stat_i in 0..5usize {
-                                    self.apply_boost_stage(b_idx, stat_i, mspec.sec_boost.1, is_castle);
+                            if (add_vol & vol_bit::CONFUSION) != 0 {
+                                if self.sides[foe_side].safeguard_turns != 0
+                                    || (self.mons[def_idx].vol_flags & vol_bit::CONFUSION) != 0
+                                {
+                                    add_vol &= !vol_bit::CONFUSION;
+                                } else {
+                                    self.mons[def_idx].timers[timer_idx::CONFUSION] =
+                                        (2 + rng.random(4)) as u8;
                                 }
-                            } else if (st_i as usize) < 7 {
-                                let st = st_i as usize;
-                                self.apply_boost_stage(b_idx, st, mspec.sec_boost.1, is_castle);
+                            }
+                            self.mons[def_idx].vol_flags |= add_vol;
+                        }
+                        if mspec.sec_boost.0 != NO_STAT_IDX {
+                            let is_self_boost = (mspec.sec_boost.0 & SELF_BOOST_FLAG) != 0;
+                            let b_idx = if is_self_boost { att_idx } else { def_idx };
+                            let st_i = mspec.sec_boost.0 & !SELF_BOOST_FLAG;
+                            let mist_blocks = !is_self_boost
+                                && mspec.sec_boost.1 < 0
+                                && (self.mons[def_idx].ext_flags & ext_vol_bit::MIST) != 0;
+                            if !mist_blocks {
+                                if is_self_boost && st_i == ANCIENTPOWER_ALL_STATS {
+                                    for stat_i in 0..5usize {
+                                        self.apply_boost_stage(table, b_idx, stat_i, mspec.sec_boost.1);
+                                    }
+                                } else if (st_i as usize) < 7 {
+                                    let st = st_i as usize;
+                                    self.apply_boost_stage(table, b_idx, st, mspec.sec_boost.1);
+                                }
                             }
                         }
+                        // Thief steals via 100% secondary when hitting surviving, un-Substituted target.
+                        if mspec.special_kind == SpecialMoveKind::Thief
+                            && self.mons[att_idx].hp() > 0
+                            && self.mons[att_idx].item == 0
+                            && self.mons[def_idx].item != 0
+                        {
+                            self.mons[att_idx].item = self.mons[def_idx].item;
+                            self.mons[def_idx].item = 0;
+                            self.trigger_berserk_gene(table, side, rng);
+                        }
                     }
-                    // Thief steals via 100% secondary when hitting surviving, un-Substituted target.
-                    if mspec.special_kind == SpecialMoveKind::Thief
-                        && self.mons[att_idx].hp() > 0
-                        && self.mons[att_idx].item == 0
-                        && self.mons[def_idx].item != 0
+                    // King's Rock 30/256 silent flinch (once on final hit, hits sleeping/frozen targets too).
+                    if att_item.is_kings_rock
+                        && mspec.kingsrock
+                        && (self.mons[def_idx].vol_flags & vol_bit::FLINCH) == 0
+                        && rng.random_chance(30, 256)
                     {
-                        self.mons[att_idx].item = self.mons[def_idx].item;
-                        self.mons[def_idx].item = 0;
-                        self.trigger_berserk_gene(table, side, rng);
+                        self.mons[def_idx].vol_flags |= vol_bit::FLINCH;
                     }
                 }
-                // King's Rock 30/256 silent flinch (once on final hit, hits sleeping/frozen targets too).
-                if att_item.is_kings_rock
-                    && mspec.kingsrock
-                    && (self.mons[def_idx].vol_flags & vol_bit::FLINCH) == 0
-                    && rng.random_chance(30, 256)
+                // Defrost frozen target AFTER secondaries (`FrzAfterMoveSecondary`), preventing same-hit thaw + status.
+                if self.mons[def_idx].status_raw() == Status::Frz as u8
+                    && (mspec.sec_status == Status::Brn as u8
+                        || (mspec.special_kind == SpecialMoveKind::TriAttack
+                            && tri_attack_roll == Some(1)))
                 {
-                    self.mons[def_idx].vol_flags |= vol_bit::FLINCH;
+                    let prev_res = if (self.mons[def_idx].status_counter() & 0x10) != 0 {
+                        self.mons[def_idx].status_counter()
+                    } else {
+                        0
+                    };
+                    self.mons[def_idx].set_status(Status::None as u8, prev_res);
                 }
-                // Castle #32①: opponent-inflicted status/confusion triggers target's status berry IMMEDIATELY!
+                // Castle #32① & PS immediate status berries (runs for Twineedle too!).
                 if is_castle {
                     self.check_status_berry_castle(table, foe_side);
                 } else {
@@ -8026,9 +8244,9 @@ impl CompactBattle {
                 let is_ghost =
                     (table.mons[att_idx].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
                 if !is_ghost {
-                    self.apply_boost_stage(att_idx, stat_idx::ATK, 1, is_castle);
-                    self.apply_boost_stage(att_idx, stat_idx::DEF, 1, is_castle);
-                    self.apply_boost_stage(att_idx, stat_idx::SPE, -1, is_castle);
+                    self.apply_boost_stage(table, att_idx, stat_idx::ATK, 1);
+                    self.apply_boost_stage(table, att_idx, stat_idx::DEF, 1);
+                    self.apply_boost_stage(table, att_idx, stat_idx::SPE, -1);
                 } else if self.mons[def_idx].sub_hp() == 0
                     && (self.mons[def_idx].vol_flags & vol_bit::CURSE) == 0
                 {
@@ -8038,14 +8256,32 @@ impl CompactBattle {
                 }
             }
             SpecialMoveKind::BellyDrum => {
-                // Belly Drum: costs 50% maxhp and sets Attack stage to +6.
+                // Belly Drum: costs 50% maxhp and steps Attack up by +2 until 999 cap or +6 (`Battle::BellyDrumHit`).
                 // Castle #41 (`Probe 3A`): succeeds at `hp == floor(maxhp / 2)` leaving 1 HP!
                 let cost = table.mons[att_idx].maxhp / 2;
                 let hp = self.mons[att_idx].hp();
                 let enough_hp = if is_castle { hp >= cost } else { hp > cost };
                 if enough_hp && self.mons[att_idx].boosts[stat_idx::ATK] < 6 {
                     self.mons[att_idx].hp_pool[0] = (hp - cost).max(1);
-                    self.apply_boost_stage(att_idx, stat_idx::ATK, 12, is_castle);
+                    let original = self.mons[att_idx].boosts[stat_idx::ATK];
+                    let mut current = original as i32;
+                    while current < 6 {
+                        let loop_stage = current;
+                        current += 1;
+                        if current < 6 {
+                            current += 1;
+                        }
+                        self.mons[att_idx].boosts[stat_idx::ATK] = loop_stage as i8;
+                        if self.active_stat(table, side, stat_idx::ATK, false, true) < 999 {
+                            self.mons[att_idx].boosts[stat_idx::ATK] = current as i8;
+                            continue;
+                        }
+                        self.mons[att_idx].boosts[stat_idx::ATK] = (current - 1) as i8;
+                        break;
+                    }
+                    let delta = self.mons[att_idx].boosts[stat_idx::ATK] - original;
+                    self.mons[att_idx].boosts[stat_idx::ATK] = original;
+                    self.apply_boost_stage(table, att_idx, stat_idx::ATK, delta);
                 }
             }
             SpecialMoveKind::Phaze => {
@@ -8092,7 +8328,9 @@ impl CompactBattle {
             SpecialMoveKind::Disable => {
                 // Disable: disables target's last move (bypasses Substitute in Gen 2).
                 // PS: 2..=5 (+1 if moved_second). Castle #54①: 1..=7 (+1 if moved_second).
-                if (self.mons[def_idx].vol_flags & vol_bit::DISABLE) == 0 {
+                if (self.mons[def_idx].vol_flags & vol_bit::DISABLE) == 0
+                    && (self.reserved_castle[2] & (1u8 << foe_side)) == 0
+                {
                     if let Some(lm) = self.mons[def_idx].last_move_slot().map(|s| s as usize) {
                         if lm < table.mons[def_idx].num_moves as usize
                             && self.mons[def_idx].pp[lm] > 0
@@ -8159,7 +8397,15 @@ impl CompactBattle {
             SpecialMoveKind::PerishSong => {
                 if self.sides[side].alive_mask.count_ones() > 1 {
                     let mut any_new = false;
-                    for &idx in &[att_idx, def_idx] {
+                    let has_lock_on = (self.mons[att_idx].ext_flags & ext_vol_bit::LOCK_ON) != 0;
+                    let def_dig = (self.mons[def_idx].ext_flags & ext_vol_bit::DIGGING) != 0;
+                    let def_fly = (self.mons[def_idx].ext_flags & ext_vol_bit::FLYING) != 0;
+                    let def_invuln =
+                        (def_dig && !(!is_castle && has_lock_on)) || (def_fly && !has_lock_on);
+                    for (pos, &idx) in [att_idx, def_idx].iter().enumerate() {
+                        if pos == 1 && def_invuln {
+                            continue;
+                        }
                         if (self.mons[idx].vol_flags & vol_bit::PERISH_SONG) == 0 {
                             self.mons[idx].vol_flags |= vol_bit::PERISH_SONG;
                             self.mons[idx].set_perish_turns(4);
@@ -8214,8 +8460,10 @@ impl CompactBattle {
                 self.weather_turns = 5;
             }
             SpecialMoveKind::Sandstorm => {
-                self.weather_kind = CompactWeather::Sandstorm;
-                self.weather_turns = 5;
+                if self.weather_kind != CompactWeather::Sandstorm || self.weather_turns == 0 {
+                    self.weather_kind = CompactWeather::Sandstorm;
+                    self.weather_turns = 5;
+                }
             }
             SpecialMoveKind::MeanLook => {
                 // Mean Look / Spider Web bypass Substitute in Gen 2 (and Dig/Fly in Castle).
@@ -8234,10 +8482,9 @@ impl CompactBattle {
             }
             SpecialMoveKind::Swagger => {
                 if self.mons[def_idx].boosts[stat_idx::ATK] < 6
-                    && (is_castle
-                        || self.active_stat(table, foe_side, stat_idx::ATK, false, true) != 999)
+                    && self.active_stat(table, foe_side, stat_idx::ATK, false, true) != 999
                 {
-                    self.apply_boost_stage(def_idx, stat_idx::ATK, 2, is_castle);
+                    self.apply_boost_stage(table, def_idx, stat_idx::ATK, 2);
                     if self.mons[def_idx].sub_hp() == 0
                         && self.sides[foe_side].safeguard_turns == 0
                         && (self.mons[def_idx].vol_flags & vol_bit::CONFUSION) == 0
@@ -8275,10 +8522,12 @@ impl CompactBattle {
                 // Fall through so `mspec.boosts` raises Evasion +1.
             }
             SpecialMoveKind::LockOn => {
-                // Fails behind target Sub, or if already locked on, or if target has Foresight.
+                // Fails behind target Sub, if already locked on, or (on PS only) if target has Foresight.
+                let foresight_blocks =
+                    !is_castle && (self.mons[def_idx].vol_flags & vol_bit::FORESIGHT) != 0;
                 if self.mons[def_idx].sub_hp() == 0
                     && (self.mons[att_idx].ext_flags & ext_vol_bit::LOCK_ON) == 0
-                    && (self.mons[def_idx].vol_flags & vol_bit::FORESIGHT) == 0
+                    && !foresight_blocks
                 {
                     self.mons[att_idx].ext_flags |= ext_vol_bit::LOCK_ON;
                     self.mons[att_idx].set_lock_on_turns(if is_castle { 1 } else { 2 });
@@ -8345,21 +8594,22 @@ impl CompactBattle {
                 return;
             }
             SpecialMoveKind::Spite => {
-                if let Some(lm) = self.mons[def_idx].last_move_slot().map(|s| s as usize) {
-                    if lm < table.mons[def_idx].num_moves as usize
-                        && self.mons[def_idx].pp[lm] > 0
-                        && table.move_specs[def_idx][lm].special_kind != SpecialMoveKind::SleepTalk
-                    {
-                        let cut = (2 + rng.random(4)) as u8;
-                        self.mons[def_idx].pp[lm] = self.mons[def_idx].pp[lm].saturating_sub(cut);
-                        // PS `onUpdate`: Mystery Berry immediately restores +5 PP (clamped to maxpp).
-                        // In Castle, Mystery Berry triggers right before victim's 0-PP move in `exec_move_inner` or at EOT!
-                        if !is_castle
-                            && self.mons[def_idx].pp[lm] == 0
-                            && table.item_spec(self.mons[def_idx].item).is_mystery_berry
+                if (self.reserved_castle[2] & (1u8 << foe_side)) == 0 {
+                    if let Some(lm) = self.mons[def_idx].last_move_slot().map(|s| s as usize) {
+                        if lm < table.mons[def_idx].num_moves as usize
+                            && self.mons[def_idx].pp[lm] > 0
                         {
-                            self.mons[def_idx].pp[lm] = 5u8.min(table.mons[def_idx].max_pp[lm]);
-                            self.mons[def_idx].item = 0;
+                            let cut = (2 + rng.random(4)) as u8;
+                            self.mons[def_idx].pp[lm] = self.mons[def_idx].pp[lm].saturating_sub(cut);
+                            // PS `onUpdate`: Mystery Berry immediately restores +5 PP (clamped to maxpp).
+                            // In Castle, Mystery Berry triggers right before victim's 0-PP move in `exec_move_inner` or at EOT!
+                            if !is_castle
+                                && self.mons[def_idx].pp[lm] == 0
+                                && table.item_spec(self.mons[def_idx].item).is_mystery_berry
+                            {
+                                self.mons[def_idx].pp[lm] = 5u8.min(table.mons[def_idx].max_pp[lm]);
+                                self.mons[def_idx].item = 0;
+                            }
                         }
                     }
                 }
@@ -8416,7 +8666,7 @@ impl CompactBattle {
                 !mspec.boosts_self && (self.mons[def_idx].ext_flags & ext_vol_bit::MIST) != 0;
             for &(st_i, delta) in &mspec.boosts {
                 if (st_i as usize) < 7 && !(mist_active && delta < 0) {
-                    self.apply_boost_stage(b_target, st_i as usize, delta, is_castle);
+                    self.apply_boost_stage(table, b_target, st_i as usize, delta);
                 }
             }
         }
@@ -8505,27 +8755,25 @@ impl CompactBattle {
     /// 6. Disable / Encore countdown & Stall reset (`1P -> 2P`)
     #[inline]
     fn exec_residuals_castle(&mut self, table: &MatchTable, rng: &mut Prng) {
-        // 1. Future Sight (1P -> 2P)
+        // 1. Future Sight (1P -> 2P; check faint after each side matching `Battle::castle_residual`)
         for side in 0..2usize {
             if self.future_sight_turns[side] > 0 {
                 self.future_sight_turns[side] -= 1;
                 if self.future_sight_turns[side] == 0 {
                     self.resolve_future_sight_side(table, side, rng);
+                    let a0 = self.sides[0].alive_mask;
+                    let a1 = self.sides[1].alive_mask;
+                    if a0 == 0 && a1 == 0 {
+                        self.finish_outcome(3);
+                        return;
+                    } else if a0 == 0 {
+                        self.finish_outcome(2);
+                        return;
+                    } else if a1 == 0 {
+                        self.finish_outcome(1);
+                        return;
+                    }
                 }
-            }
-        }
-        {
-            let a0 = self.sides[0].alive_mask;
-            let a1 = self.sides[1].alive_mask;
-            if a0 == 0 && a1 == 0 {
-                self.finish_outcome(3);
-                return;
-            } else if a0 == 0 {
-                self.finish_outcome(2);
-                return;
-            } else if a1 == 0 {
-                self.finish_outcome(1);
-                return;
             }
         }
 
@@ -8711,6 +8959,9 @@ impl CompactBattle {
             if (self.mons[idx].vol_flags & (vol_bit::PROTECT | vol_bit::ENDURE)) == 0 {
                 self.mons[idx].set_stall_counter_ext(0);
             }
+            if (self.reserved_castle[2] & (1u8 << (2 + side))) == 0 {
+                self.mons[idx].ext_timers[ext_timer_idx::FURY_CUTTER] = 0;
+            }
             self.mons[idx].vol_flags &= !(vol_bit::PROTECT | vol_bit::ENDURE | vol_bit::FLINCH);
         }
 
@@ -8733,6 +8984,30 @@ impl CompactBattle {
             (s0 < s1) as usize
         };
         let order = [first, first ^ 1];
+
+        // Order 1: Future Sight strike (if active).
+        for &side in &order {
+            if self.future_sight_turns[side] > 0 {
+                self.future_sight_turns[side] -= 1;
+                if self.future_sight_turns[side] == 0 {
+                    self.resolve_future_sight_side(table, side, rng);
+                }
+            }
+        }
+        {
+            let a0 = self.sides[0].alive_mask;
+            let a1 = self.sides[1].alive_mask;
+            if a0 == 0 && a1 == 0 {
+                self.finish_outcome(if order[0] == 0 { 1 } else { 2 });
+                return;
+            } else if a0 == 0 {
+                self.finish_outcome(2);
+                return;
+            } else if a1 == 0 {
+                self.finish_outcome(1);
+                return;
+            }
+        }
 
         // Order 2: Weather countdown and Sandstorm damage (both sides damaged before faint batch).
         if self.weather_kind != CompactWeather::None {
@@ -8777,12 +9052,35 @@ impl CompactBattle {
             }
         }
 
-        // Order 3: Future Sight strike (if active).
+        // Order 3: PS Partial Trap (Wrap / Bind / Fire Spin / Clamp / Whirlpool) before Perish / Leftovers / Berries.
         for &side in &order {
-            if self.future_sight_turns[side] > 0 {
-                self.future_sight_turns[side] -= 1;
-                if self.future_sight_turns[side] == 0 {
-                    self.resolve_future_sight_side(table, side, rng);
+            let p_idx = self.sides[side].active_idx as usize;
+            let idx = side * 3 + p_idx;
+            if self.mons[idx].hp() <= 0 {
+                continue;
+            }
+            if self.mons[idx].partially_trapped()
+                && self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] > 0
+            {
+                let spec = &table.mons[idx];
+                let foe_side = side ^ 1;
+                let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
+                if self.mons[foe_idx].hp() <= 0 {
+                    self.mons[idx].set_partially_trapped(false);
+                } else {
+                    let rem = self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS];
+                    if rem <= 1 {
+                        self.mons[idx].set_partially_trapped(false);
+                    } else {
+                        self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] = rem - 1;
+                        self.mons[idx].apply_damage_branchless(spec.quantum_1_16, true);
+                        if self.mons[idx].hp() <= 0 {
+                            self.sides[side].alive_mask &= !(1 << p_idx);
+                            self.mons[foe_idx].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
+                            self.mons[foe_idx].set_partially_trapped(false);
+                            self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
+                        }
+                    }
                 }
             }
         }
@@ -8869,7 +9167,15 @@ impl CompactBattle {
             }
         }
 
-        // Order 10: Healing berries (Gold Berry +30, Berry Juice +20, Berry +10), PS Partial Trap, Disable countdown.
+        // Order 8 & 9: Safeguard and Reflect / Light Screen timers (before unordered LockedMoveEnd).
+        for side in 0..2usize {
+            self.sides[side].safeguard_turns = self.sides[side].safeguard_turns.saturating_sub(1);
+            self.sides[side].reflect_turns = self.sides[side].reflect_turns.saturating_sub(1);
+            self.sides[side].lightscreen_turns =
+                self.sides[side].lightscreen_turns.saturating_sub(1);
+        }
+
+        // Order 10: Healing berries (Gold Berry +30, Berry Juice +20, Berry +10), Disable countdown.
         for &side in &order {
             let p_idx = self.sides[side].active_idx as usize;
             let idx = side * 3 + p_idx;
@@ -8893,28 +9199,6 @@ impl CompactBattle {
                     self.mons[idx].item = 0;
                 }
             }
-            if self.mons[idx].partially_trapped()
-                && self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] > 0
-            {
-                let foe_side = side ^ 1;
-                let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
-                if self.mons[foe_idx].hp() <= 0 {
-                    self.mons[idx].set_partially_trapped(false);
-                } else {
-                    let rem = self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS];
-                    if rem <= 1 {
-                        self.mons[idx].set_partially_trapped(false);
-                    } else {
-                        self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] = rem - 1;
-                        self.mons[idx].apply_damage_branchless(spec.quantum_1_16, true);
-                        if self.mons[idx].hp() <= 0 {
-                            self.mons[foe_idx].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
-                            self.mons[foe_idx].set_partially_trapped(false);
-                            self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
-                        }
-                    }
-                }
-            }
             if (self.mons[idx].vol_flags & vol_bit::DISABLE) != 0 {
                 let rem = self.mons[idx].timers[timer_idx::DISABLE].saturating_sub(1);
                 self.mons[idx].timers[timer_idx::DISABLE] = rem;
@@ -8925,7 +9209,7 @@ impl CompactBattle {
             }
         }
 
-        // Order 13: Encore countdown, PS Outrage LockedMoveEnd confusion, PS Lock-On expiry, Stall reset, flag clear.
+        // Order 13+: Encore countdown, PS Outrage LockedMoveEnd confusion, PS Lock-On expiry, Fury Cutter & Stall reset.
         for &side in &order {
             let p_idx = self.sides[side].active_idx as usize;
             let idx = side * 3 + p_idx;
@@ -8981,15 +9265,10 @@ impl CompactBattle {
             if (self.mons[idx].vol_flags & (vol_bit::PROTECT | vol_bit::ENDURE)) == 0 {
                 self.mons[idx].set_stall_counter(0);
             }
+            if (self.reserved_castle[2] & (1u8 << (2 + side))) == 0 {
+                self.mons[idx].ext_timers[ext_timer_idx::FURY_CUTTER] = 0;
+            }
             self.mons[idx].vol_flags &= !(vol_bit::PROTECT | vol_bit::ENDURE | vol_bit::FLINCH);
-        }
-
-        // Decrement Reflect / Light Screen / Safeguard timers.
-        for side in 0..2usize {
-            self.sides[side].reflect_turns = self.sides[side].reflect_turns.saturating_sub(1);
-            self.sides[side].lightscreen_turns =
-                self.sides[side].lightscreen_turns.saturating_sub(1);
-            self.sides[side].safeguard_turns = self.sides[side].safeguard_turns.saturating_sub(1);
         }
 
         self.check_faints(table, rng);

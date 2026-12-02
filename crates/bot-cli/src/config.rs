@@ -3,10 +3,13 @@
 //! Only host-local secrets, identities, and paths live here. All search budgets,
 //! policies, protocol rules, retry schedules, and log formats are owned by the binary.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+
+use crate::logger::create_unique_file;
 
 pub const DEFAULT_CHANNEL_ID: &str = "989231786288611388";
 pub const DEFAULT_ROOM: &str = "K";
@@ -237,12 +240,13 @@ pub fn discover_or_bootstrap(
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".nc2000-write-probe-{}", std::process::id()));
-    if fs::write(&probe, b"").is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        false
+    match create_unique_file(dir, ".nc2000-write-probe", None) {
+        Ok((file, probe)) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -251,8 +255,21 @@ fn write_template_file(path: &Path) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("設定ディレクトリを作成できません ({}): {e}", parent.display()))?;
     }
-    fs::write(path, DEFAULT_CONFIG_TEMPLATE)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
         .map_err(|e| format!("初期設定ファイルを作成できません ({}): {e}", path.display()))?;
+    file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes())
+        .map_err(|e| {
+            let _ = fs::remove_file(path);
+            format!("初期設定ファイルを作成できません ({}): {e}", path.display())
+        })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

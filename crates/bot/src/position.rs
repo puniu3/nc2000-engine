@@ -135,6 +135,21 @@ pub struct SideSpec {
     /// Stadium self-KO clause bookkeeping (`side.lastMove`).
     #[serde(default)]
     pub last_move: Option<String>,
+    /// Pending Future Sight slot condition targeting this side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_sight: Option<FutureSightSpec>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FutureSightSpec {
+    pub start_turn: u16,
+    #[serde(default)]
+    pub upkeeps: u8,
+    #[serde(default)]
+    pub source: Option<[usize; 2]>,
+    #[serde(default)]
+    pub damage: Option<i16>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +169,12 @@ pub struct VolSpec {
     pub key: String,
     #[serde(default)]
     pub start_turn: u16,
+    /// Number of `|upkeep|` boundaries elapsed since start (optional; inferred from `turn` if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upkeeps: Option<u8>,
+    /// Whether the target had already acted this turn when the volatile started (Disable +1).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub acted_on_start: bool,
     /// encore/disable: the locked move; partiallytrapped: the binding move.
     #[serde(default, rename = "move")]
     pub move_key: Option<String>,
@@ -302,6 +323,9 @@ pub struct MonSpec {
     /// Thrash-class lock: (move, continuation turns spent).
     #[serde(default)]
     pub locked: Option<UseSpec>,
+    /// Upkeeps observed while `locked` is active (optional; inferred if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_upkeeps: Option<u8>,
     /// Two-turn move charged and pending release.
     #[serde(default)]
     pub charging: Option<String>,
@@ -316,11 +340,20 @@ pub struct MonSpec {
     /// The move Mimic wrote into its slot.
     #[serde(default)]
     pub mimic_overlay: Option<String>,
+    /// Public PP deductions accrued on the temporary Mimic overlay slot.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub mimic_uses: i32,
     /// Castle PBS: the move Sketch permanently wrote into its slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketch_overlay: Option<String>,
+    /// Active type override from Conversion / Conversion 2 (cleared on switch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_override: Option<Vec<String>>,
     #[serde(default)]
     pub last_move: Option<String>,
+    /// Separate `last_move_encore` when `last_move` was cleared by a switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_move_encore: Option<String>,
     /// Protect/Endure consecutive-use counter.
     #[serde(default)]
     pub stall_streak: i32,
@@ -329,6 +362,9 @@ pub struct MonSpec {
     #[serde(default)]
     pub protected_this_turn: bool,
     // ---- Observer channel (opponent side only; ignored for `side`)
+    /// Exact max HP publicly observed for this mon (persisted even after faint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_maxhp: Option<i32>,
     /// Moves publicly known to be in this mon's set.
     #[serde(default)]
     pub revealed_moves: Vec<String>,
@@ -353,6 +389,7 @@ pub struct MonSpec {
 fn unknown_hp_types() -> u16 { u16::MAX }
 fn all_hp_types(mask: &u16) -> bool { *mask == u16::MAX }
 fn is_zero_u16(mask: &u16) -> bool { *mask == 0 }
+fn is_zero_i32(n: &i32) -> bool { *n == 0 }
 fn is_false(b: &bool) -> bool { !*b }
 
 fn full_hp() -> i32 {
@@ -390,16 +427,21 @@ impl Default for MonSpec {
             pp: Vec::new(),
             item_now: None,
             locked: None,
+            locked_upkeeps: None,
             charging: None,
             must_recharge: false,
             transformed_into: None,
             transformed_uses: Vec::new(),
             mimic_overlay: None,
+            mimic_uses: 0,
             sketch_overlay: None,
+            type_override: None,
             last_move: None,
+            last_move_encore: None,
             stall_streak: 0,
             last_protect_turn: 0,
             protected_this_turn: false,
+            observed_maxhp: None,
             revealed_moves: Vec::new(),
             hp_type_mask: u16::MAX,
             item_original: ItemKnowledge::unknown(),
@@ -505,6 +547,32 @@ impl PositionSpec {
                         "sides[{s}].mons[{i}] is the fainted active outside a switch request"
                     ));
                 }
+                if let Some([ts, tslot]) = m.transformed_into {
+                    if ts >= 2 || tslot >= self.sides[ts].mons.len() {
+                        return Err(format!(
+                            "sides[{s}].mons[{i}].transformed_into [{ts}, {tslot}] out of range"
+                        ));
+                    }
+                }
+                for v in &m.volatiles {
+                    if let Some([ss, sslot]) = v.source {
+                        if ss >= 2 || sslot >= self.sides[ss].mons.len() {
+                            return Err(format!(
+                                "sides[{s}].mons[{i}].volatiles `{}` source [{ss}, {sslot}] out of range",
+                                v.key
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(fs) = &side.future_sight {
+                if let Some([ss, sslot]) = fs.source {
+                    if ss >= 2 || sslot >= self.sides[ss].mons.len() {
+                        return Err(format!(
+                            "sides[{s}].future_sight.source [{ss}, {sslot}] out of range"
+                        ));
+                    }
+                }
             }
         }
         if self.sides[self.side].active.is_none() && !self.force_switch && !self.team_preview {
@@ -607,12 +675,12 @@ impl PositionSpec {
             },
             "rqid": self.turn as u64,
         });
+        if let Some(caps) = self.preview_level_caps {
+            req["side"]["previewLevelCaps"] = serde_json::json!(caps);
+        }
         if self.team_preview {
             req["teamPreview"] = serde_json::json!(true);
             req["maxChosenTeamSize"] = serde_json::json!(PICKS);
-            if let Some(caps) = self.preview_level_caps {
-                req["side"]["previewLevelCaps"] = serde_json::json!(caps);
-            }
         } else if self.force_switch {
             req["forceSwitch"] = serde_json::json!([true]);
         } else {
@@ -680,30 +748,56 @@ impl PositionSpec {
         } else {
             None
         };
+        let mimic_ov = mon.mimic_overlay.as_deref();
         let mut out = Vec::new();
         for name in &set.moves {
             if name.is_empty() {
                 continue;
             }
             let raw_key = toid(name);
+            let is_mimic_slot = raw_key == "mimic" && mimic_ov.is_some();
             let (eff_name, key) = if raw_key == "sketch" {
                 if let Some(ov) = sketch_ov {
                     (ov.to_string(), toid(ov))
                 } else {
                     (name.clone(), raw_key)
                 }
+            } else if is_mimic_slot {
+                let ov = mimic_ov.unwrap();
+                (ov.to_string(), toid(ov))
             } else {
                 (name.clone(), raw_key)
             };
             let id = dex.moves.id(&key).ok_or_else(|| format!("unknown move `{eff_name}`"))?;
             let maxpp = max_pp_for_ruleset(dex, id, ruleset);
-            let disabled = match (&encore, &disable) {
-                (Some(em), _) => plain(&toid(em)) != plain(&key),
-                (None, Some(dm)) => plain(&toid(dm)) == plain(&key),
-                _ => false,
+            let disabled = if ruleset.is_castle() {
+                match (&encore, &disable) {
+                    (Some(em), _) => plain(&toid(em)) != plain(&key),
+                    (None, Some(dm)) => plain(&toid(dm)) == plain(&key),
+                    _ => false,
+                }
+            } else {
+                encore.as_deref().is_some_and(|em| plain(&toid(em)) != plain(&key))
+                    || disable.as_deref().is_some_and(|dm| plain(&toid(dm)) == plain(&key))
+            };
+            let start_pp = if is_mimic_slot {
+                if ruleset.is_castle() {
+                    let ms = dex.move_static(id);
+                    let eff_pp_ups = if ms.no_pp_boosts { 0 } else { 3 };
+                    (5 + eff_pp_ups).min(maxpp)
+                } else {
+                    dex.move_static(id).pp.min(5)
+                }
+            } else {
+                maxpp
+            };
+            let used = if is_mimic_slot {
+                mon.mimic_uses
+            } else {
+                mon.uses_of(dex, &key)
             };
             out.push(PpSpec {
-                pp: Some((maxpp - mon.uses_of(dex, &key)).max(0)),
+                pp: Some((start_pp - used).max(0)),
                 maxpp: Some(maxpp),
                 disabled,
                 move_key: eff_name,

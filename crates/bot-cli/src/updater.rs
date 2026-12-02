@@ -6,12 +6,11 @@
 //! config before touching disk, backs up `.prev`, swaps atomically, and supports
 //! automatic rollback + bad-SHA quarantine.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +19,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::assets::{commit_timestamp, utc_now_iso, BINARY_VERSION, BUILD_TARGET};
-use crate::logger::{safe_eprintln, write_text_atomic};
+use crate::logger::{create_unique_file, safe_eprintln, write_text_atomic};
 
 pub const DEFAULT_UPDATE_BASE_URL: &str =
     "https://github.com/puniu3/nc2000-engine/releases/latest/download";
@@ -33,7 +32,7 @@ const CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Serializes all in-process read-modify-write operations on `.nc2000-bot.state.json`.
 static STATE_MUTEX: Mutex<()> = Mutex::new(());
-static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_GATE_CAPTURE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReleaseManifest {
@@ -120,12 +119,14 @@ pub fn exe_dir(exe_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn load_state_unlocked(exe_path: &Path) -> UpdateState {
+fn load_state_unlocked(exe_path: &Path) -> Result<UpdateState, String> {
     let path = state_file_path(exe_path);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<UpdateState>(&raw).ok())
-        .unwrap_or_default()
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<UpdateState>(&raw)
+            .map_err(|e| format!("parse update state {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UpdateState::default()),
+        Err(e) => Err(format!("read update state {}: {e}", path.display())),
+    }
 }
 
 fn save_state_unlocked(exe_path: &Path, state: &UpdateState) -> Result<(), String> {
@@ -135,9 +136,13 @@ fn save_state_unlocked(exe_path: &Path, state: &UpdateState) -> Result<(), Strin
     write_text_atomic(&path, &format!("{text}\n"))
 }
 
-pub fn load_state(exe_path: &Path) -> UpdateState {
+pub fn try_load_state(exe_path: &Path) -> Result<UpdateState, String> {
     let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     load_state_unlocked(exe_path)
+}
+
+pub fn load_state(exe_path: &Path) -> UpdateState {
+    try_load_state(exe_path).unwrap_or_default()
 }
 
 pub fn save_state(exe_path: &Path, state: &UpdateState) -> Result<(), String> {
@@ -151,7 +156,7 @@ where
     F: FnOnce(&mut UpdateState) -> (bool, R),
 {
     let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let mut st = load_state_unlocked(exe_path);
+    let mut st = load_state_unlocked(exe_path)?;
     let (changed, res) = f(&mut st);
     if changed {
         save_state_unlocked(exe_path, &st)?;
@@ -175,7 +180,7 @@ fn push_bad_sha(state: &mut UpdateState, sha: &str) {
 
 pub fn quarantine_sha(exe_path: &Path, sha: &str) -> Result<(), String> {
     let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let mut st = load_state_unlocked(exe_path);
+    let mut st = load_state_unlocked(exe_path)?;
     push_bad_sha(&mut st, sha);
     save_state_unlocked(exe_path, &st)
 }
@@ -238,13 +243,13 @@ pub fn validate_manifest(m: &ReleaseManifest, expected_target: &str) -> Result<S
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(".nc2000-bot.wprobe.{}.{seq}", std::process::id()));
-    if fs::write(&probe, b"ok").is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        false
+    match create_unique_file(dir, ".nc2000-bot.wprobe", None) {
+        Ok((file, probe)) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -295,7 +300,7 @@ pub fn check_and_stage_update(
         return Err("current binary SHA-256 is unavailable; skipping auto-update".to_string());
     }
 
-    let state = load_state(exe_path);
+    let state = try_load_state(exe_path)?;
     if state.pending_update.is_some() {
         return Ok(None);
     }
@@ -364,18 +369,7 @@ pub fn check_and_stage_update(
     ));
 
     let bin_url = format!("{base}/{}", manifest.binary);
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_path = dir.join(format!(".nc2000-bot.staging.{}.{seq}", std::process::id()));
-    let _ = fs::remove_file(&staging_path);
-
-    let dl_res = download_and_hash(&bin_url, &ua, &staging_path, manifest.size_bytes);
-    let actual_sha = match dl_res {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = fs::remove_file(&staging_path);
-            return Err(e);
-        }
-    };
+    let (staging_path, actual_sha) = download_and_hash(&bin_url, &ua, &dir, manifest.size_bytes)?;
 
     if actual_sha != expected_sha {
         let _ = fs::remove_file(&staging_path);
@@ -388,14 +382,16 @@ pub fn check_and_stage_update(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staging_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod staging binary: {e}"))?;
+        if let Err(e) = fs::set_permissions(&staging_path, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(format!("chmod staging binary: {e}"));
+        }
     }
 
     // Gate 1: candidate binary self-test on this exact host
     if let Err(err) = run_candidate_gate(
         &staging_path,
-        &["--internal-selftest", "64"],
+        &[OsStr::new("--internal-selftest"), OsStr::new("64")],
         SELFTEST_TIMEOUT,
     ) {
         let _ = fs::remove_file(&staging_path);
@@ -411,10 +407,13 @@ pub fn check_and_stage_update(
     }
 
     // Gate 2: candidate binary validates the operator's real live config file (zero network side effects)
-    let cfg_str = config_path.to_string_lossy().into_owned();
     if let Err(err) = run_candidate_gate(
         &staging_path,
-        &["--internal-check-config", "--config", &cfg_str],
+        &[
+            OsStr::new("--internal-check-config"),
+            OsStr::new("--config"),
+            config_path.as_os_str(),
+        ],
         CONFIG_CHECK_TIMEOUT,
     ) {
         let _ = fs::remove_file(&staging_path);
@@ -444,9 +443,9 @@ pub fn check_and_stage_update(
 fn download_and_hash(
     url: &str,
     ua: &str,
-    dest: &Path,
+    dir: &Path,
     expected_size: Option<u64>,
-) -> Result<String, String> {
+) -> Result<(PathBuf, String), String> {
     let agent = http_agent(Duration::from_secs(180));
     let resp = agent
         .get(url)
@@ -455,52 +454,93 @@ fn download_and_hash(
         .map_err(|e| format!("download {url}: {e}"))?;
 
     let mut reader = resp.into_reader();
-    let mut file = File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: u64 = 0;
+    let (mut file, dest) = create_unique_file(dir, ".nc2000-bot.staging", None)
+        .map_err(|e| format!("create staging file in {}: {e}", dir.display()))?;
+    let write_res = (|| -> Result<String, String> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
 
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("read download stream: {e}"))?;
-        if n == 0 {
-            break;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("read download stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_BINARY_BYTES {
+                return Err(format!(
+                    "downloaded binary exceeded max size limit ({MAX_BINARY_BYTES} bytes)"
+                ));
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("write staging file: {e}"))?;
         }
-        total = total.saturating_add(n as u64);
-        if total > MAX_BINARY_BYTES {
-            return Err(format!(
-                "downloaded binary exceeded max size limit ({MAX_BINARY_BYTES} bytes)"
-            ));
-        }
-        hasher.update(&buf[..n]);
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("write staging file: {e}"))?;
-    }
-    file.sync_all()
-        .map_err(|e| format!("fsync staging file: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync staging file: {e}"))?;
 
-    if total == 0 {
-        return Err("downloaded binary was empty".to_string());
-    }
-    if let Some(exp) = expected_size {
-        if total != exp {
-            return Err(format!(
-                "downloaded size mismatch: expected {exp}, got {total}"
-            ));
+        if total == 0 {
+            return Err("downloaded binary was empty".to_string());
+        }
+        if let Some(exp) = expected_size {
+            if total != exp {
+                return Err(format!(
+                    "downloaded size mismatch: expected {exp}, got {total}"
+                ));
+            }
+        }
+
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
+    })();
+    drop(file);
+    match write_res {
+        Ok(hex) => Ok((dest, hex)),
+        Err(e) => {
+            let _ = fs::remove_file(&dest);
+            Err(e)
         }
     }
-
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
 }
 
-fn run_candidate_gate(bin: &Path, args: &[&str], timeout: Duration) -> Result<(), GateError> {
+fn read_bounded_pipe<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < limit {
+                    let take = n.min(limit - captured.len());
+                    captured.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+fn is_transient_gate_io_error(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("log_dir is not writable")
+        || low.contains("log_dir write failed")
+        || low.contains("create log_dir")
+        || low.contains("no space left on device")
+        || low.contains("read-only file system")
+        || low.contains("too many open files")
+        || low.contains("resource temporarily unavailable")
+        || low.contains("input/output error")
+}
+
+fn run_candidate_gate(bin: &Path, args: &[&OsStr], timeout: Duration) -> Result<(), GateError> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -523,19 +563,46 @@ fn run_candidate_gate(bin: &Path, args: &[&str], timeout: Duration) -> Result<()
             }
         })?;
 
+    // Drain stdout/stderr concurrently so verbose gate output can never deadlock a 64 KiB pipe.
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || read_bounded_pipe(out, MAX_GATE_CAPTURE_BYTES))
+    });
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || read_bounded_pipe(err, MAX_GATE_CAPTURE_BYTES))
+    });
+
+    let join_pipes = |out_h: Option<std::thread::JoinHandle<Vec<u8>>>,
+                      err_h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        let stdout_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+        (stdout_bytes, stderr_bytes)
+    };
+
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| GateError::Transient(format!("collect gate output: {e}")))?;
+                let (stdout_bytes, stderr_bytes) = join_pipes(stdout_handle, stderr_handle);
                 if !status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stderr = String::from_utf8_lossy(&stderr_bytes);
                     let snippet: String = stderr.trim().chars().take(240).collect();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        if status.signal() == Some(libc::SIGKILL) {
+                            return Err(GateError::Transient(format!(
+                                "killed by SIGKILL ({status}): {snippet}"
+                            )));
+                        }
+                    }
+                    if is_transient_gate_io_error(&stderr) {
+                        return Err(GateError::Transient(format!(
+                            "host I/O error ({status}): {snippet}"
+                        )));
+                    }
                     return Err(GateError::Deterministic(format!("exit={status}: {snippet}")));
                 }
-                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
                 let ok = stdout
                     .lines()
                     .rev()
@@ -554,6 +621,7 @@ fn run_candidate_gate(bin: &Path, args: &[&str], timeout: Duration) -> Result<()
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = join_pipes(stdout_handle, stderr_handle);
                     return Err(GateError::Transient(format!(
                         "timed out after {}s",
                         timeout.as_secs()
@@ -564,22 +632,21 @@ fn run_candidate_gate(bin: &Path, args: &[&str], timeout: Duration) -> Result<()
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = join_pipes(stdout_handle, stderr_handle);
                 return Err(GateError::Transient(format!("wait error: {e}")));
             }
         }
     }
 }
 
-/// Atomically copy `src` to `dst` via unique temp file + fsync + chmod 0755 + rename.
+/// Atomically copy `src` to `dst` via unique exclusive temp file + fsync + chmod 0755 + rename.
 fn atomic_copy_executable(src: &Path, dst: &Path, tmp_tag: &str) -> Result<(), String> {
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = exe_dir(dst).join(format!(
-        ".nc2000-bot.{tmp_tag}.tmp.{}.{seq}",
-        std::process::id()
-    ));
+    let dir = exe_dir(dst);
+    let prefix = format!(".nc2000-bot.{tmp_tag}.tmp");
+    let (mut out_f, tmp) = create_unique_file(&dir, &prefix, Some(0o755))
+        .map_err(|e| format!("create temp file in {}: {e}", dir.display()))?;
     let copy_res = (|| -> Result<(), String> {
         let mut in_f = File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?;
-        let mut out_f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
         std::io::copy(&mut in_f, &mut out_f)
             .map_err(|e| format!("copy {} -> {}: {e}", src.display(), tmp.display()))?;
         out_f
@@ -587,6 +654,7 @@ fn atomic_copy_executable(src: &Path, dst: &Path, tmp_tag: &str) -> Result<(), S
             .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
         Ok(())
     })();
+    drop(out_f);
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -618,7 +686,7 @@ pub fn apply_staged_update(
 ) -> Result<(), String> {
     let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut state = load_state_unlocked(exe_path);
+    let mut state = load_state_unlocked(exe_path)?;
     if let Some(ref existing) = state.pending_update {
         return Err(format!(
             "cannot apply update while previous release sha={} is still awaiting health confirmation",
@@ -670,16 +738,28 @@ pub fn apply_staged_update(
 }
 
 /// Restore `.prev` over `exe_path`, quarantine `bad_sha`, and clear `pending_update`.
-/// Returns `Err` if either binary restoration OR quarantine persistence fails.
+/// Verifies `.prev` SHA-256 against `pending_update.prev_sha256` before touching `exe_path`.
+/// Returns `Err` if state reading, integrity verification, restoration, or quarantine persistence fails.
 pub fn rollback_to_prev(exe_path: &Path, bad_sha: &str) -> Result<(), String> {
     let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
+    let mut state = load_state_unlocked(exe_path)?;
     let prev_path = prev_binary_path(exe_path);
     if !prev_path.is_file() {
         return Err(format!("rollback binary not found at {}", prev_path.display()));
     }
+    if let Some(ref pending) = state.pending_update {
+        if is_valid_sha256(&pending.prev_sha256) {
+            let prev_actual = sha256_file(&prev_path)?;
+            if !prev_actual.eq_ignore_ascii_case(&pending.prev_sha256) {
+                return Err(format!(
+                    "rollback binary SHA-256 mismatch: expected {}, got {}",
+                    pending.prev_sha256, prev_actual
+                ));
+            }
+        }
+    }
     atomic_copy_executable(&prev_path, exe_path, "rollback")?;
-    let mut state = load_state_unlocked(exe_path);
     state.pending_update = None;
     push_bad_sha(&mut state, bad_sha);
     save_state_unlocked(exe_path, &state)?;

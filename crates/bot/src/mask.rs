@@ -263,7 +263,7 @@ pub(crate) fn dominated_reason(
                     let p = &opp.roster[slot as usize];
                     !p.fainted && p.status == nc2000_engine::state::Status::Slp
                 });
-                if bench_asleep || foe_can_switch(b, side) {
+                if bench_asleep || foe_can_switch(b, dex, side) {
                     return Some("inflicting sleep would forfeit under Sleep Clause");
                 }
             }
@@ -309,19 +309,30 @@ fn foe_has_residual_damage(b: &Battle, dex: &Dex, side: usize) -> bool {
 /// poisoned mon poisons whatever comes in, and Earthquake into a Levitating
 /// foe is aimed at its replacement. Mirrors `search.rs::legal_move_choices`:
 /// a trapped mon cannot switch, and neither can one with no living bench.
-fn foe_can_switch(b: &Battle, side: usize) -> bool {
+fn foe_can_switch(b: &Battle, dex: &Dex, side: usize) -> bool {
     let opp = 1 - side;
     let Some(active) = b.active_id(opp) else {
         return false;
     };
-    if b.poke(active).trapped {
-        return false;
-    }
     let s = &b.sides[opp];
-    s.party
+    let has_bench = s
+        .party
         .iter()
         .skip(1)
-        .any(|&slot| !s.roster[slot as usize].fainted)
+        .any(|&slot| !s.roster[slot as usize].fainted);
+    if !has_bench {
+        return false;
+    }
+    if b.poke(active).trapped {
+        // Baton Pass (and move callers) can still pivot out of Mean Look / Spider Web / Bind.
+        return foe_learnset_any(
+            b,
+            dex,
+            active,
+            &["batonpass", "metronome", "mirrormove", "sketch", "transform"],
+        );
+    }
+    true
 }
 
 /// Whether `side`'s active moves first on speed alone (no tie, no priority
@@ -498,7 +509,7 @@ fn foe_may_change_type(b: &Battle, dex: &Dex, def: PokeId) -> bool {
         b,
         dex,
         def,
-        &["conversion", "conversion2", "transform", "sketch"],
+        &["conversion", "conversion2", "sketch", "transform"],
     )
 }
 
@@ -703,6 +714,9 @@ fn can_safely_mask_public_self_noop(
         {
             return false;
         }
+        if raw_public_field_noop_reason(b, dex, side, att, oid).is_some() {
+            return false;
+        }
         if living_own >= 2 {
             return true;
         }
@@ -859,17 +873,14 @@ fn public_sleep_forfeit_reason(
     Some("inflicting sleep would forfeit under Sleep Clause")
 }
 
-fn raw_public_noop_reason(
+fn raw_public_field_noop_reason(
     b: &Battle,
     dex: &Dex,
     side: usize,
-    c: SearchChoice,
+    att: PokeId,
+    id: nc2000_engine::dex::MoveId,
 ) -> Option<&'static str> {
     use nc2000_engine::dex::Category;
-    let SearchChoice::Move(id) = c else {
-        return None;
-    };
-    let att = b.active_id(side)?;
     let ms = dex.move_static(id);
     let km = &dex.known_moves;
     let sid = Some(id);
@@ -952,9 +963,113 @@ fn raw_public_noop_reason(
     {
         return Some("immune to the move's type, and so is every possible switch-in");
     }
+    None
+}
+
+fn has_live_non_self_loss_alt(
+    b: &Battle,
+    dex: &Dex,
+    side: usize,
+    excluded: SearchChoice,
+) -> bool {
+    use nc2000_engine::dex::Category;
+    use nc2000_engine::state::Status;
+    let choices = b.clone().legal_choices(dex, side);
+    if choices.len() <= 1 {
+        return true;
+    }
+    let Some(att) = b.active_id(side) else {
+        return false;
+    };
+    let me = b.poke(att);
+    let me_has_sub = dex
+        .conds_id("substitute")
+        .is_some_and(|sid| me.has_volatile(sid));
+    let living_own = b.sides[side]
+        .party
+        .iter()
+        .filter(|&&slot| {
+            let p = &b.sides[side].roster[slot as usize];
+            !p.fainted && p.hp > 0
+        })
+        .count();
+    choices.into_iter().any(|other| {
+        if other == excluded {
+            return false;
+        }
+        let SearchChoice::Move(oid) = other else {
+            return living_own >= 2;
+        };
+        if certain_self_loss(b, dex, side, other) {
+            return false;
+        }
+        let oms = dex.move_static(oid);
+        let km = &dex.known_moves;
+        let osid = Some(oid);
+        if oms.selfdestruct {
+            return living_own >= 2;
+        }
+        if oms.sleep_usable && (me.status != Status::Slp || public_rest_timer(b, att) == Some(1)) {
+            return false;
+        }
+        if osid == km.substitute && (me_has_sub || me.hp <= me.maxhp / 4 || me.maxhp == 1) {
+            return false;
+        }
+        if osid == km.bellydrum
+            && (belly_drum_hp_too_low(b, me.hp, me.maxhp) || me.boosts[stat_idx::ATK] >= 6)
+        {
+            return false;
+        }
+        if osid == km.curse
+            && !me.has_type(dex.known_types.ghost)
+            && me.boosts[stat_idx::ATK] >= 6
+            && me.boosts[stat_idx::DEF] >= 6
+            && me.boosts[stat_idx::SPE] <= -6
+        {
+            return false;
+        }
+        if oms.category == Category::Status
+            && oms.target == "self"
+            && oms.has_boosts
+            && !matches!(dex.moves.key(oid), "defensecurl" | "minimize")
+            && oms
+                .boosts
+                .iter()
+                .all(|&(s, amt)| amt > 0 && me.boosts[s] >= 6)
+        {
+            return false;
+        }
+        raw_public_field_noop_reason(b, dex, side, att, oid).is_none()
+    })
+}
+
+fn raw_public_noop_reason(
+    b: &Battle,
+    dex: &Dex,
+    side: usize,
+    c: SearchChoice,
+) -> Option<&'static str> {
+    use nc2000_engine::dex::Category;
+    let SearchChoice::Move(id) = c else {
+        return None;
+    };
+    let att = b.active_id(side)?;
+    let ms = dex.move_static(id);
+    let km = &dex.known_moves;
+    let sid = Some(id);
+
+    if has_live_non_self_loss_alt(b, dex, side, c) {
+        if let Some(why) = raw_public_field_noop_reason(b, dex, side, att, id) {
+            return Some(why);
+        }
+    }
 
     // Turn-order-independent own-state / public-learnset self-fail proofs.
     if can_safely_mask_public_self_noop(b, dex, side, c) {
+        let foe_here = b.active_id(1 - side).filter(|&d| {
+            let p = b.poke(d);
+            !p.fainted && p.hp > 0
+        });
         use nc2000_engine::state::Status;
         let me = b.poke(att);
         if ms.sleep_usable && public_rest_timer(b, att) == Some(1) {
@@ -1227,7 +1342,7 @@ fn noop_reason(
         let p = b.poke(d);
         !p.fainted && p.hp > 0
     });
-    let foe = foe_here.filter(|_| !foe_can_switch(b, side));
+    let foe = foe_here.filter(|_| !foe_can_switch(b, dex, side));
     // In singles every "adjacent" target resolves to the one foe, so
     // Earthquake and Poison Gas are as foe-directed as Body Slam.
     let foe_targeted = matches!(ms.target, "normal" | "allAdjacentFoes" | "allAdjacent");
@@ -1251,9 +1366,9 @@ fn noop_reason(
         && !castle_rapid_spin_has_utility(b, dex, side, att, id)
         && move_type != dex.known_types.unknown
     {
-        // The shipped proof: the foe is stuck with the mon in front, and
-        // that mon is immune. `foe` is already `foe_can_switch`-gated.
-        if foe.is_some_and(|def| type_immune_to(b, dex, move_type, def)) {
+        // The shipped proof: the foe is stuck with the mon in front, cannot change type,
+        // and that mon is immune. `foe` is already `foe_can_switch`-gated.
+        if foe.is_some_and(|def| !foe_may_change_type(b, dex, def) && type_immune_to(b, dex, move_type, def)) {
             yes!("the target is immune to the move's type");
         }
     }
@@ -1305,7 +1420,11 @@ fn noop_reason(
             // One major status at a time (`pokemon.rs::set_status`) — but a
             // foe that moves first can Rest, eat a berry or wake up, and the
             // census caught exactly that. Only a proof when we act first.
-            if d.status != Status::None && faster_than_foe(b, dex, side) {
+            if d.status != Status::None
+                && faster_than_foe(b, dex, side)
+                && (d.status != Status::Slp
+                    || !foe_may_preempt_with_damage(b, dex, side, ms.priority))
+            {
                 yes!("the target already carries a major status");
             }
             // a Substitute blocks every foe-inflicted status
@@ -1319,7 +1438,9 @@ fn noop_reason(
             // as psn, exactly as `set_status` does.
             let st = ms.status.as_deref().unwrap_or("");
             let check = if st == "tox" { "psn" } else { st };
-            if d.types.iter().any(|t| dex.status_key_immune(check, t)) {
+            if !foe_may_change_type(b, dex, def)
+                && d.types.iter().any(|t| dex.status_key_immune(check, t))
+            {
                 yes!("the target's type cannot take that status");
             }
         }
@@ -1376,6 +1497,7 @@ fn noop_reason(
             let boosts = b.poke(att).boosts;
             if boosts[stat_idx::ATK] >= 6
                 && boosts[stat_idx::DEF] >= 6
+                && boosts[stat_idx::SPE] <= -6
                 && faster_than_foe(b, dex, side)
             {
                 yes!("every stat this move moves is already capped");
@@ -1400,9 +1522,13 @@ fn noop_reason(
             // (`conditions.rs:808-818`), so a slower user or switchable foe
             // clears it before our move resolves and re-arms Destiny Bond.
             let stable = if v == "destinybond" {
-                !foe_can_switch(b, side)
+                !foe_can_switch(b, dex, side)
                     && faster_than_foe(b, dex, side)
                     && !foe_may_preempt_with_any_move(b, dex, side, ms.priority)
+            } else if v == "confusion" {
+                tgt == Some(att)
+                    || (faster_than_foe(b, dex, side)
+                        && !foe_may_preempt_with_damage(b, dex, side, ms.priority))
             } else {
                 tgt == Some(att) || faster_than_foe(b, dex, side)
             };
@@ -1426,7 +1552,10 @@ fn noop_reason(
             }
             // Leech Seed does not take on a Grass type
             // (`moveexec.rs` leechseed/onTryImmunity)
-            if sid == km.leechseed && foe.is_some_and(|d| b.poke(d).has_type(dex.known_types.grass))
+            if sid == km.leechseed
+                && foe.is_some_and(|d| {
+                    !foe_may_change_type(b, dex, d) && b.poke(d).has_type(dex.known_types.grass)
+                })
             {
                 yes!("Leech Seed does not take on a Grass type");
             }
@@ -2809,8 +2938,17 @@ mod dominated_action_tests {
         b.poke_mut(snorlax).boosts[0] = 6;
         b.poke_mut(snorlax).boosts[1] = 6;
         assert!(
+            !certain_noop(&b, &dex, 0, mv(&dex, "curse")),
+            "non-Ghost Curse at +6 Atk/+6 Def/+6 Spe still lowers Speed"
+        );
+        b.poke_mut(snorlax).boosts[4] = -6;
+        b.poke_mut(misdreavus).boosts[4] = -6;
+        b.poke_mut(snorlax).stored_stats[4] = 400;
+        b.poke_mut(misdreavus).stored_stats[4] = 50;
+        b.update_all_speeds(&dex);
+        assert!(
             certain_noop(&b, &dex, 0, mv(&dex, "curse")),
-            "non-Ghost Curse at +6 Atk/+6 Def when faster is capped"
+            "non-Ghost Curse at +6 Atk/+6 Def/-6 Spe when faster is capped"
         );
 
         // 2. Slower Destiny Bond re-arm: when slower Misdreavus still carries

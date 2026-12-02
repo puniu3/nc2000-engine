@@ -252,17 +252,34 @@ impl ImperfectInfoCore {
             choices,
             "root action set drifted from caller's choices"
         );
-        let picked = {
+        let (picked, policy_vec) = {
             let g = self.game.as_ref().expect("search after lifecycle setup");
             if self.adaptive_battle_budget && !is_preview {
-                crate::adaptive_budget::AdaptiveBattleBudget::default()
+                crate::adaptive_budget::AdaptiveBattleBudget::with_cap(cfg.iterations)
                     .step(&mut bs, dex, &g.belief, &g.observer, cfg.iterations);
             } else {
                 bs.step(dex, &g.belief, &g.observer, cfg.iterations);
             }
-            bs.best()
-                .expect("search called with a non-empty choice list")
+            let picked = bs
+                .best()
+                .expect("search called with a non-empty choice list");
+            let policy_vec = bs
+                .decision_policy(crate::decision::PolicyMode::Legacy)
+                .map(|dp| {
+                    choices
+                        .iter()
+                        .map(|c| {
+                            dp.actions()
+                                .iter()
+                                .filter(|row| row.input == *c)
+                                .map(|row| row.probability)
+                                .sum::<f64>()
+                        })
+                        .collect::<Vec<f64>>()
+                });
+            (picked, policy_vec)
         };
+        self.decision_policy = policy_vec;
         self.rng = bs.rng.clone();
         picked
     }
@@ -347,6 +364,19 @@ impl ImperfectInfoCore {
                         for p in &mut legal_probs {
                             *p /= p_sum;
                         }
+                        self.decision_policy = Some(
+                            choices
+                                .iter()
+                                .map(|c| {
+                                    legal_choices
+                                        .iter()
+                                        .zip(legal_probs.iter())
+                                        .filter(|&(lc, _)| lc == c)
+                                        .map(|(_, &p)| p)
+                                        .sum()
+                                })
+                                .collect(),
+                        );
                         return legal_choices[sample_mixed(&legal_probs, &mut self.rng)];
                     }
                 }
@@ -3425,6 +3455,11 @@ pub fn resample_hidden_timers(
 ) {
     use crate::player_state::HiddenTimerKind;
     let is_castle = sim.is_castle();
+    let mid_turn_before_upkeep = sim.mid_turn
+        && sim
+            .queue
+            .iter()
+            .any(|a| matches!(a.choice, nc2000_engine::state::ActionKind::Residual));
     for &spec in specs {
         let side = spec.side as usize;
         let slot = spec.slot as usize;
@@ -3485,8 +3520,15 @@ pub fn resample_hidden_timers(
             }
             HiddenTimerKind::PartiallyTrapped { upkeeps } => {
                 if let Some(cid) = dex.conds_id("partiallytrapped") {
+                    let extra_tick = is_castle
+                        && mid_turn_before_upkeep
+                        && !sim.queue.iter().any(|a| {
+                            a.pokemon == Some(id)
+                                && matches!(a.choice, nc2000_engine::state::ActionKind::Move { .. })
+                        });
                     if let Some(vs) = sim.poke_mut(id).volatile_mut(cid) {
-                        vs.duration = Some(draw_remaining_uniform(rng, 3, 5, upkeeps));
+                        let eff_elapsed = upkeeps.saturating_add(u8::from(extra_tick));
+                        vs.duration = Some(draw_remaining_uniform(rng, 3, 5, eff_elapsed));
                     }
                 }
             }
@@ -3503,8 +3545,15 @@ pub fn resample_hidden_timers(
             }
             HiddenTimerKind::LockedMove { upkeeps } => {
                 if let Some(cid) = dex.conds_id("lockedmove") {
+                    let extra_tick = is_castle
+                        && mid_turn_before_upkeep
+                        && !sim.queue.iter().any(|a| {
+                            a.pokemon == Some(id)
+                                && matches!(a.choice, nc2000_engine::state::ActionKind::Move { .. })
+                        });
                     if let Some(vs) = sim.poke_mut(id).volatile_mut(cid) {
-                        vs.duration = Some(draw_remaining_uniform(rng, 2, 3, upkeeps));
+                        let eff_elapsed = upkeeps.saturating_add(u8::from(extra_tick));
+                        vs.duration = Some(draw_remaining_uniform(rng, 2, 3, eff_elapsed));
                     }
                 }
             }
@@ -3521,11 +3570,14 @@ fn resample_compact_hidden_timers(
     use crate::player_state::HiddenTimerKind;
     use nc2000_engine::compact::{ext_timer_idx, ext_vol_bit, timer_idx, vol_bit};
     let is_castle = table.ruleset.is_castle();
+    let mid_turn_before_upkeep = (cb.sides[0].request == 2 || cb.sides[1].request == 2)
+        && (cb.sides[0].side_flags & 0x08) == 0;
     for &spec in specs {
         let side = spec.side as usize;
         if side >= 2 {
             continue;
         }
+        let side_pending_move = (cb.sides[side].side_flags & 0x10) != 0;
         let Some(p_idx) = (0..3usize).find(|&i| cb.sides[side].party_roster[i] == spec.slot) else {
             continue;
         };
@@ -3567,15 +3619,19 @@ fn resample_compact_hidden_timers(
             }
             HiddenTimerKind::PartiallyTrapped { upkeeps } => {
                 if mon.partially_trapped() {
+                    let extra_tick = is_castle && mid_turn_before_upkeep && !side_pending_move;
+                    let eff_elapsed = upkeeps.saturating_add(u8::from(extra_tick));
                     mon.ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] =
-                        draw_remaining_uniform(rng, 3, 5, upkeeps) as u8;
+                        draw_remaining_uniform(rng, 3, 5, eff_elapsed) as u8;
                 }
             }
             HiddenTimerKind::Bide { .. } => {}
             HiddenTimerKind::LockedMove { upkeeps } => {
                 if (mon.ext_flags & ext_vol_bit::LOCKED_OUTRAGE) != 0 {
+                    let extra_tick = is_castle && mid_turn_before_upkeep && !side_pending_move;
+                    let eff_elapsed = upkeeps.saturating_add(u8::from(extra_tick));
                     mon.ext_timers[ext_timer_idx::LOCKED_TURNS] =
-                        draw_remaining_uniform(rng, 2, 3, upkeeps) as u8;
+                        draw_remaining_uniform(rng, 2, 3, eff_elapsed) as u8;
                 }
             }
         }

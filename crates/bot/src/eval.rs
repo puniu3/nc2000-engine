@@ -1071,7 +1071,10 @@ fn compact_side_false_boost_refund(
             let f_idx = foe_s * 3 + foe_slot;
             let f_mon = &cb.mons[f_idx];
             let f_st = f_mon.status_raw();
-            let f_hit = cb.best_hit_fraction(table, foe_s, foe_slot, s, act_slot);
+            // `best_hit_fraction` is damage divided by current `act_mon.hp()`, whereas
+            // Substitute HP is `0.25 * sub_frac * act_spec.maxhp`: rescale by `hp / maxhp`.
+            let my_hp_frac = (act_mon.hp().max(0) as f64) / (act_spec.maxhp.max(1) as f64);
+            let f_hit = cb.best_hit_fraction(table, foe_s, foe_slot, s, act_slot) * my_hp_frac;
             let f_cp = (f_mon.vol_flags & vol_bit::CONFUSION) != 0 || f_st == Status::Par as u8;
             let f_slp = f_st == Status::Slp as u8 && f_mon.status_counter() >= 2;
             (

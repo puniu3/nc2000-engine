@@ -264,6 +264,10 @@ pub fn compact_playout_value(
         .ruleset
         .turn_limit()
         .map_or(cutoff, |lim| cutoff.min(lim));
+    let max_turns = u32::from(effective_cutoff.saturating_sub(start_turn));
+    let max_plies = (max_turns + 2).saturating_mul(8);
+    let mut turns_elapsed = 0u32;
+    let mut plies = 0u32;
     loop {
         if let Some(v) = eval::compact_turn_limit_outcome(cb, table) {
             let mut info = SimEndInfo::from_compact(cb);
@@ -273,7 +277,10 @@ pub fn compact_playout_value(
             set_last_sim_end(info);
             return v;
         }
-        if cb.turn > effective_cutoff {
+        if cb.turn > effective_cutoff
+            || (cb.turn == u16::MAX && turns_elapsed > max_turns)
+            || plies >= max_plies
+        {
             set_last_sim_end(SimEndInfo::from_compact(cb));
             return match playout {
                 Playout::Uniform => compact_hp_eval(cb, table),
@@ -286,7 +293,7 @@ pub fn compact_playout_value(
                 }
             };
         }
-        let turn_offset = cb.turn.saturating_sub(start_turn).min(255) as u8;
+        let turn_offset = turns_elapsed.min(255) as u8;
         let mut picks = [7u8; 2];
         for s in 0..2usize {
             if cb.sides[s].request == 0 {
@@ -308,7 +315,14 @@ pub fn compact_playout_value(
                 );
             }
         }
+        let prev_turn = cb.turn;
         apply_compact_actions_with_bp_target(cb, table, picks);
+        plies += 1;
+        if cb.turn > prev_turn {
+            turns_elapsed += u32::from(cb.turn - prev_turn);
+        } else if prev_turn == u16::MAX && cb.sides[0].request == 1 && cb.sides[1].request == 1 {
+            turns_elapsed += 1;
+        }
     }
 }
 
@@ -334,6 +348,10 @@ pub(crate) fn compact_playout_with_leaf(
         .ruleset
         .turn_limit()
         .map_or(cutoff, |lim| cutoff.min(lim));
+    let max_turns = u32::from(effective_cutoff.saturating_sub(start_turn));
+    let max_plies = (max_turns + 2).saturating_mul(8);
+    let mut turns_elapsed = 0u32;
+    let mut plies = 0u32;
     loop {
         if let Some(v) = eval::compact_turn_limit_outcome(cb, table) {
             let mut info = SimEndInfo::from_compact(cb);
@@ -343,11 +361,14 @@ pub(crate) fn compact_playout_with_leaf(
             set_last_sim_end(info);
             return v;
         }
-        if cb.turn > effective_cutoff {
+        if cb.turn > effective_cutoff
+            || (cb.turn == u16::MAX && turns_elapsed > max_turns)
+            || plies >= max_plies
+        {
             set_last_sim_end(SimEndInfo::from_compact(cb));
             return eval_leaf(cb, table);
         }
-        let turn_offset = cb.turn.saturating_sub(start_turn).min(255) as u8;
+        let turn_offset = turns_elapsed.min(255) as u8;
         let mut picks = [7u8; 2];
         for s in 0..2usize {
             if cb.sides[s].request == 0 {
@@ -369,7 +390,14 @@ pub(crate) fn compact_playout_with_leaf(
                 );
             }
         }
+        let prev_turn = cb.turn;
         apply_compact_actions_with_bp_target(cb, table, picks);
+        plies += 1;
+        if cb.turn > prev_turn {
+            turns_elapsed += u32::from(cb.turn - prev_turn);
+        } else if prev_turn == u16::MAX && cb.sides[0].request == 1 && cb.sides[1].request == 1 {
+            turns_elapsed += 1;
+        }
     }
 }
 
@@ -919,13 +947,17 @@ fn encode_choices_to_compact(
     } else {
         0
     };
+    let forced_struggle = cb.is_forced_struggle(table, side);
     for &c in cs {
         if n >= 7 {
             break;
         }
         match c {
             SearchChoice::Move(id) => {
-                if let Some(m_i) = (0..num_moves)
+                if forced_struggle {
+                    out[n] = 0;
+                    n += 1;
+                } else if let Some(m_i) = (0..num_moves)
                     .find(|&m_i| table.mons[side * 3 + act_slot].moves[m_i] == id)
                 {
                     out[n] = m_i as u8;
@@ -944,12 +976,18 @@ fn encode_choices_to_compact(
 
 #[inline]
 fn decode_compact_choice(
+    dex: &Dex,
     table: &nc2000_engine::compact::MatchTable,
     cb: &nc2000_engine::compact::CompactBattle,
     side: usize,
     act: u8,
 ) -> SearchChoice {
     if act < 4 || act >= 16 {
+        if cb.is_forced_struggle(table, side) {
+            if let Some(st) = dex.known_moves.struggle {
+                return SearchChoice::Move(st);
+            }
+        }
         let act_slot = cb.sides[side].active_idx as usize;
         SearchChoice::Move(table.mons[side * 3 + act_slot].moves[(act & 3) as usize])
     } else if (4..7).contains(&act) {
@@ -987,7 +1025,7 @@ pub fn playout_pick(
         return cs[rng.below(cs.len())];
     }
     let act = compact_playout_pick(&cb, &table, playout, side, &compact_cs[..n], rng, rules);
-    decode_compact_choice(&table, &cb, side, act)
+    decode_compact_choice(dex, &table, &cb, side, act)
 }
 
 /// The Perish trap as a rollout side plays it, and the standard answer to it.
@@ -1000,7 +1038,7 @@ pub fn perish_combo(
     let (table, cb) = nc2000_engine::compact::CompactBattle::from_battle(sim, dex);
     let (compact_cs, n) = encode_choices_to_compact(&table, &cb, side, cs);
     let act = compact_perish_combo(&cb, &table, side, &compact_cs[..n])?;
-    Some(decode_compact_choice(&table, &cb, side, act))
+    Some(decode_compact_choice(dex, &table, &cb, side, act))
 }
 
 pub(crate) fn outcome_reward(o: Outcome) -> f64 {
@@ -1090,7 +1128,7 @@ mod perish_rollout_tests {
         let (table, cb) = nc2000_engine::compact::CompactBattle::from_battle(b, dex);
         let (compact_cs, n) = encode_choices_to_compact(&table, &cb, side, &cs);
         let act = compact_perish_escape(&cb, &table, side, &compact_cs[..n])?;
-        Some(decode_compact_choice(&table, &cb, side, act))
+        Some(decode_compact_choice(dex, &table, &cb, side, act))
     }
 
     #[test]

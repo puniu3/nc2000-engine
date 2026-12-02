@@ -907,6 +907,11 @@ fn dispatch_cond(
         // --------------------------------------------------------- disable
         CondCbOp::DisableStart => {
             let t = tpoke.unwrap();
+            let Some(last) = b.poke(t).last_move else { return RV::False };
+            let Some(slot) = b.poke(t).get_move_slot(last) else { return RV::False };
+            if slot.pp == 0 {
+                return RV::False;
+            }
             if b.is_castle() {
                 // #54① Castle PBS: Disable duration is uniform 1..=7 turns.
                 let base = b.prng.random_range(1, 8) as i32;
@@ -920,11 +925,6 @@ fn dispatch_cond(
                         st.duration = Some(d + 1);
                     }
                 }
-            }
-            let Some(last) = b.poke(t).last_move else { return RV::False };
-            let Some(slot) = b.poke(t).get_move_slot(last) else { return RV::False };
-            if slot.pp == 0 {
-                return RV::False;
             }
             let ts = b.poke_str(t);
             let name = dex.move_static(last).name.clone();

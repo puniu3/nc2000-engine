@@ -335,6 +335,7 @@ struct RootDoCtx {
     cell_n: Vec<Vec<u32>>,
     cell_w: Vec<Vec<f64>>,
     last_active_mats: Vec<ActiveTypeMat>,
+    last_active_a: Vec<usize>,
     last_x: Vec<f64>,
     full_opp_marg: Vec<Vec<f64>>,
     do_rounds: u8,
@@ -766,6 +767,7 @@ impl SteppedRootDo {
             cell_n,
             cell_w,
             last_active_mats: Vec::new(),
+            last_active_a: Vec::new(),
             last_x: Vec::new(),
             full_opp_marg: Vec::new(),
             do_rounds: 0,
@@ -811,20 +813,26 @@ impl SteppedRootDo {
             .max_by(|&a, &b| p2_m[a].total_cmp(&p2_m[b]));
 
         let Some(a2_pos) = best_alt else {
+            let p2_sampled = p2_n.iter().any(|&n| n > 0);
+            let eq_val = if p2_sampled {
+                v1_p2
+            } else {
+                search.means().get(ctx.a1).copied().unwrap_or(0.5)
+            };
             let res = RootDoResult {
                 choice: ctx.ch1,
                 policy: vec![(ctx.ch1, 1.0)],
                 total_iters: search.iterations(),
                 phase_reached: 2,
                 is_mix: false,
-                eq_val: v1_p2,
-                pure1_val: v1_p2,
-                pure2_val: v1_p2,
+                eq_val,
+                pure1_val: eq_val,
+                pure2_val: eq_val,
                 support_a: 1,
                 max_support_b: 1,
                 policy_support: 1,
                 do_rounds: 0,
-                converged: true,
+                converged: p2_sampled,
             };
             search.set_root_do_result(Some(res.clone()));
             self.result = Some(res);
@@ -996,6 +1004,7 @@ impl SteppedRootDo {
                 .map(|(i, _)| ctx.active_a[i]);
             let k_pos = sol.x.iter().filter(|&&p| p > 1e-4).count().max(1) as u32;
             ctx.last_active_mats = active_mats;
+            ctx.last_active_a = ctx.active_a.clone();
             ctx.last_x = sol.x.clone();
             ctx.full_opp_marg = full_opp_marg;
             (
@@ -1215,7 +1224,13 @@ impl SteppedRootDo {
     fn finalize_subgame(&mut self, search: &mut BlindSearch) {
         let ctx = self.ctx.as_ref().unwrap();
         let max_support_b = ctx.active_b.iter().map(|v| v.len()).max().unwrap_or(1);
-        let support_a = ctx.active_a.len();
+        let solved_a = if ctx.last_active_a.len() == ctx.last_x.len() && !ctx.last_active_a.is_empty()
+        {
+            &ctx.last_active_a
+        } else {
+            &ctx.active_a
+        };
+        let support_a = solved_a.len();
         let phase_reached = 3u8.saturating_add(ctx.do_rounds).min(9);
         let done = search.iterations();
 
@@ -1359,8 +1374,7 @@ impl SteppedRootDo {
 
             let supp_count = x_clean.iter().filter(|&&p| p > 0.0).count();
             if supp_count >= 2 && g_star > best_pure_g + self.cfg.mix_margin && mix_lcb > 0.0 {
-                let policy: Vec<(SearchChoice, f64)> = ctx
-                    .active_a
+                let policy: Vec<(SearchChoice, f64)> = solved_a
                     .iter()
                     .zip(x_clean.iter())
                     .filter(|&(_, &p)| p > 0.0)
@@ -1396,7 +1410,7 @@ impl SteppedRootDo {
                 && best_pure_g > g_pure1 + self.cfg.mix_margin
                 && pure_lcb > 0.0
             {
-                let ch_best = search.actions()[ctx.active_a[best_pure_idx]];
+                let ch_best = search.actions()[solved_a[best_pure_idx]];
                 RootDoResult {
                     choice: ch_best,
                     policy: vec![(ch_best, 1.0)],

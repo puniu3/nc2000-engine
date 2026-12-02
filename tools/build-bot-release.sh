@@ -22,7 +22,14 @@ cd "$ROOT"
 OUT_DIR="$ROOT/dist/nc2000-bot-linux-x86_64-musl"
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --out) OUT_DIR="$2"; shift 2 ;;
+    --out)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --out requires a non-empty directory argument" >&2
+        exit 2
+      fi
+      OUT_DIR="$2"
+      shift 2
+      ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -76,39 +83,104 @@ if [ ! -f "$BIN_SRC" ]; then
   exit 1
 fi
 
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
-BIN_DST="$OUT_DIR/nc2000-bot"
-cp "$BIN_SRC" "$BIN_DST"
-chmod 0755 "$BIN_DST"
-cp "$ROOT/docs/BOT-BINARY-BOUNDARY.md" "$OUT_DIR/BOT-BINARY-BOUNDARY.md"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nc2000-bot-release.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
 
-# Verify static ELF64 (EM_X86_64, no PT_INTERP, no DT_NEEDED) and emit manifest.json + SHA256SUMS
-python3 - "$BIN_DST" "$OUT_DIR/manifest.json" "$t0" "$TARGET_TRIPLE" "$TARGET_CPU" <<'PY'
+STAGE_BIN="$STAGE_DIR/nc2000-bot"
+cp "$BIN_SRC" "$STAGE_BIN"
+chmod 0755 "$STAGE_BIN"
+cp "$ROOT/docs/BOT-BINARY-BOUNDARY.md" "$STAGE_DIR/BOT-BINARY-BOUNDARY.md"
+
+# Verify static ELF64 (EM_X86_64, no PT_INTERP, no DT_NEEDED) in staging dir
+# and emit manifest.json + SHA256SUMS before touching OUT_DIR.
+SUMMARY_JSON="$(python3 - "$STAGE_BIN" "$STAGE_DIR/manifest.json" "$t0" "$TARGET_TRIPLE" "$TARGET_CPU" "$OUT_DIR/nc2000-bot" <<'PY'
 import hashlib, json, os, re, shutil, struct, subprocess, sys, time
 
-bin_path, manifest_path, t0_s, target, cpu = sys.argv[1:6]
+bin_path, manifest_path, t0_s, target, cpu, final_bin_path = sys.argv[1:7]
 t0 = float(t0_s)
-raw = open(bin_path, "rb").read()
+with open(bin_path, "rb") as f:
+    raw = f.read()
 sha256 = hashlib.sha256(raw).hexdigest()
 
-# 1. Pure-Python ELF64 header + PT_INTERP absence check
-assert raw[:4] == b"\x7fELF", "not an ELF binary"
-assert raw[4] == 2, f"expected ELFCLASS64, got {raw[4]}"
-assert raw[5] == 1, f"expected little-endian, got {raw[5]}"
+def fail(msg):
+    raise SystemExit(f"ELF64 verification failed: {msg}")
+
+# 1. Pure-Python ELF64 header, PT_INTERP, and PT_DYNAMIC/DT_NEEDED verification
+if len(raw) < 64:
+    fail(f"file too small for ELF64 header ({len(raw)} bytes)")
+if raw[:4] != b"\x7fELF":
+    fail("not an ELF binary")
+if raw[4] != 2:
+    fail(f"expected ELFCLASS64 (2), got {raw[4]}")
+if raw[5] != 1:
+    fail(f"expected little-endian ELFDATA2LSB (1), got {raw[5]}")
 e_machine = struct.unpack_from("<H", raw, 18)[0]
-assert e_machine == 62, f"expected EM_X86_64 (62), got {e_machine}"
+if e_machine != 62:
+    fail(f"expected EM_X86_64 (62), got {e_machine}")
 e_phoff = struct.unpack_from("<Q", raw, 32)[0]
 e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 54)
-interp = None
+if e_phentsize < 56 or e_phnum == 0:
+    fail(f"invalid ELF64 program header table (entsize={e_phentsize}, num={e_phnum})")
+if e_phoff + e_phentsize * e_phnum > len(raw):
+    fail("program header table extends past EOF")
+
+pt_loads = []
+pt_dynamics = []
 for i in range(e_phnum):
     off = e_phoff + i * e_phentsize
-    p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz = struct.unpack_from("<IIQQQQ", raw, off)
-    if p_type == 3:  # PT_INTERP
+    p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from(
+        "<IIQQQQQ", raw, off
+    )
+    if p_offset + p_filesz > len(raw):
+        fail(f"program header {i} (type={p_type}) extends past EOF")
+    if p_type == 1:  # PT_LOAD
+        pt_loads.append((p_offset, p_vaddr, p_filesz))
+    elif p_type == 2:  # PT_DYNAMIC
+        pt_dynamics.append((p_offset, p_filesz))
+    elif p_type == 3:  # PT_INTERP
         interp = raw[p_offset : p_offset + p_filesz].rstrip(b"\x00").decode("ascii", "replace")
-assert interp is None, f"expected statically linked binary with no PT_INTERP, got {interp!r}"
+        fail(f"expected statically linked binary with no PT_INTERP, got {interp!r}")
 
-# 2. Check DT_NEEDED is empty via llvm-readelf / readelf if available
+def vaddr_to_offset(vaddr):
+    for p_offset, p_vaddr, p_filesz in pt_loads:
+        if p_vaddr <= vaddr < p_vaddr + p_filesz:
+            return p_offset + (vaddr - p_vaddr)
+    return None
+
+needed = []
+for dyn_off, dyn_sz in pt_dynamics:
+    needed_offs = []
+    strtab_vaddr = None
+    strsz = None
+    pos = dyn_off
+    end = dyn_off + dyn_sz
+    while pos + 16 <= end:
+        d_tag, d_val = struct.unpack_from("<qQ", raw, pos)
+        pos += 16
+        if d_tag == 0:  # DT_NULL
+            break
+        elif d_tag == 1:  # DT_NEEDED
+            needed_offs.append(d_val)
+        elif d_tag == 5:  # DT_STRTAB
+            strtab_vaddr = d_val
+        elif d_tag == 10:  # DT_STRSZ
+            strsz = d_val
+    strtab_off = vaddr_to_offset(strtab_vaddr) if strtab_vaddr is not None else None
+    for noff in needed_offs:
+        name = f"<DT_NEEDED offset {noff}>"
+        if strtab_off is not None:
+            start = strtab_off + noff
+            limit = min(len(raw), strtab_off + strsz) if strsz else len(raw)
+            if 0 <= start < limit:
+                nul = raw.find(b"\x00", start, limit)
+                slice_end = nul if nul != -1 else limit
+                name = raw[start:slice_end].decode("utf-8", "replace")
+        needed.append(name)
+
+if needed:
+    fail(f"expected zero DT_NEEDED for static musl binary, got: {needed}")
+
+# 2. Optional secondary cross-check via llvm-readelf / readelf if available
 readelf = None
 for cand in [
     shutil.which("llvm-readelf"),
@@ -125,15 +197,17 @@ if not readelf:
             readelf = os.path.join(root, "llvm-readelf")
             break
 
-needed = []
 if readelf:
     dyn_out = subprocess.check_output([readelf, "-d", bin_path], text=True)
-    for m in re.finditer(r"Shared library:\s*\[([^\]]+)\]", dyn_out):
-        needed.append(m.group(1))
-assert not needed, f"expected zero DT_NEEDED for static musl binary, got: {needed}"
+    tool_needed = [m.group(1) for m in re.finditer(r"Shared library:\s*\[([^\]]+)\]", dyn_out)]
+    if tool_needed:
+        fail(f"{os.path.basename(readelf)} reported DT_NEEDED: {tool_needed}")
 
 git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 commit_ts = int(subprocess.check_output(["git", "log", "-1", "--format=%ct"], text=True).strip())
+verified_with = (
+    f"python-elf64+{os.path.basename(readelf)}" if readelf else "python-elf64"
+)
 manifest = {
     "schema": "nc2000-bot-release-v2",
     "binary": "nc2000-bot",
@@ -146,26 +220,24 @@ manifest = {
     "elf_class": "ELF64",
     "static": True,
     "needed_libs": [],
-    "verified_with": os.path.basename(readelf) if readelf else "raw-elf-header",
+    "verified_with": verified_with,
 }
 with open(manifest_path, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
 
-out_dir = os.path.dirname(bin_path)
-bundle_files = sorted(
-    name for name in os.listdir(out_dir)
-    if os.path.isfile(os.path.join(out_dir, name)) and name != "SHA256SUMS"
-)
-sums_path = os.path.join(out_dir, "SHA256SUMS")
+stage_dir = os.path.dirname(bin_path)
+bundle_files = sorted(["BOT-BINARY-BOUNDARY.md", "manifest.json", "nc2000-bot"])
+sums_path = os.path.join(stage_dir, "SHA256SUMS")
 with open(sums_path, "w") as f:
     for name in bundle_files:
-        h = hashlib.sha256(open(os.path.join(out_dir, name), "rb").read()).hexdigest()
+        with open(os.path.join(stage_dir, name), "rb") as bf:
+            h = hashlib.sha256(bf.read()).hexdigest()
         f.write(f"{h}  {name}\n")
 
 summary = {
     "ok": True,
-    "out": bin_path,
+    "out": final_bin_path,
     "size_mb": round(len(raw) / (1024 * 1024), 2),
     "sha256": sha256[:16],
     "commit_timestamp": commit_ts,
@@ -176,3 +248,17 @@ summary = {
 }
 print(json.dumps(summary))
 PY
+)"
+
+# Install only the 4 owned release artifacts into OUT_DIR without deleting unrelated files.
+mkdir -p "$OUT_DIR"
+for name in nc2000-bot BOT-BINARY-BOUNDARY.md manifest.json SHA256SUMS; do
+  tmp_dst="$OUT_DIR/.${name}.tmp.$$"
+  cp "$STAGE_DIR/$name" "$tmp_dst"
+  if [ "$name" = "nc2000-bot" ]; then
+    chmod 0755 "$tmp_dst"
+  fi
+  mv -f "$tmp_dst" "$OUT_DIR/$name"
+done
+
+printf '%s\n' "$SUMMARY_JSON"

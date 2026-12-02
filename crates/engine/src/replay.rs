@@ -139,7 +139,6 @@ impl Recorder {
         let chosen = resolve(dex, battle, side, &legal, input)
             .ok_or_else(|| EngineError::InvalidChoice(format!("cannot record {input}")))?;
         if let Err(error) = battle.choose(dex, side, input) {
-            self.pending[side] = None;
             return Err(error);
         }
         self.pending[side] = Some(chosen);
@@ -153,7 +152,7 @@ impl Recorder {
 
 fn resolve(
     dex: &Dex,
-    battle: &Battle,
+    battle: &mut Battle,
     side: usize,
     legal: &[SearchChoice],
     input: &str,
@@ -163,13 +162,33 @@ fn resolve(
         return None;
     }
     let mut parsed = parsed[0].clone();
+    let locked = battle
+        .active_id(side)
+        .and_then(|a| {
+            battle
+                .get_locked_move(dex, a)
+                .or_else(|| battle.get_semi_locked_move(dex, a))
+        })
+        .is_some();
     if let Choice::MoveBySlot(slot) = parsed {
         let p = battle.poke(battle.active_id(side)?);
-        parsed = Choice::MoveById(
-            dex.moves
-                .key(p.move_slots.iter().nth(slot.checked_sub(1)? as usize)?.id)
-                .into(),
-        );
+        let max_slot = p.move_slots.len().max(1);
+        if locked && slot >= 1 && (slot as usize) <= max_slot {
+            if let Some(SearchChoice::Move(id)) = legal.first().copied() {
+                parsed = Choice::MoveById(dex.moves.key(id).into());
+            }
+        } else if slot == 1
+            && legal.len() == 1
+            && matches!(legal[0], SearchChoice::Move(id) if dex.moves.key(id) == "struggle")
+        {
+            parsed = Choice::MoveById("struggle".into());
+        } else {
+            parsed = Choice::MoveById(
+                dex.moves
+                    .key(p.move_slots.iter().nth(slot.checked_sub(1)? as usize)?.id)
+                    .into(),
+            );
+        }
     }
     if let Choice::Team(slots) = &mut parsed {
         let size = battle.sides[side].party.len().min(3);
@@ -189,10 +208,11 @@ fn resolve(
         (Choice::Pass, SearchChoice::Pass) => true,
         (Choice::MoveById(m), SearchChoice::Move(id)) => {
             let name = toid(m);
-            dex.moves.key(*id) == name
-                || name == "hiddenpower" && dex.moves.key(*id).starts_with("hiddenpower")
-                || dex.moves.key(*id) == "struggle"
-                || legal.len() == 1
+            let key = dex.moves.key(*id);
+            key == name
+                || (name.starts_with("hiddenpower") && key.starts_with("hiddenpower"))
+                || key == "struggle"
+                || (locked && legal.len() == 1)
         }
         _ => false,
     })
@@ -233,6 +253,19 @@ impl Replay {
     pub fn encode(&self, dex: &Dex) -> Result<String, String> {
         if self.bot_side > 1 || self.rounds.len() > MAX_ROUNDS {
             return Err("replay limits exceeded".into());
+        }
+        for team in &self.teams {
+            if team.is_empty() || team.len() > 6 {
+                return Err("team size out of range".into());
+            }
+            for p in team {
+                if p.level == 0 {
+                    return Err("level out of range".into());
+                }
+                if p.moves.is_empty() || p.moves.len() > 4 {
+                    return Err("move count out of range".into());
+                }
+            }
         }
         let is_castle = self.ruleset.is_castle();
         let mut castle_initial = if is_castle {

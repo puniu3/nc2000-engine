@@ -587,6 +587,16 @@ impl Battle {
         let is_castle = self.is_castle();
         let happiness = set.happiness.unwrap_or(255);
 
+        if set.level == 0 {
+            return Err(EngineError::InvalidChoice("pokemon level must be >= 1".into()));
+        }
+        if set.moves.len() > 4 {
+            return Err(EngineError::InvalidChoice(format!(
+                "too many moves ({} > 4) on {}",
+                set.moves.len(),
+                set.species
+            )));
+        }
         let mut base_move_slots = MoveSlots::default();
         for mv in &set.moves {
             let move_id = dex

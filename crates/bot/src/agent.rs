@@ -88,6 +88,19 @@ impl Agent for RandomAgent {
     ) -> SearchChoice {
         choices[self.rng.below(choices.len())]
     }
+
+    fn root_policy(
+        &mut self,
+        _battle: &Battle,
+        _dex: &Dex,
+        _side: usize,
+        choices: &[SearchChoice],
+    ) -> Vec<f64> {
+        if choices.is_empty() {
+            return Vec::new();
+        }
+        vec![1.0 / choices.len() as f64; choices.len()]
+    }
 }
 
 // ------------------------------------------------------------ max damage

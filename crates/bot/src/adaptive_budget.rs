@@ -62,14 +62,18 @@ pub(crate) struct AdaptiveBattleBudget {
 
 impl Default for AdaptiveBattleBudget {
     fn default() -> Self {
-        Self {
-            inner: SteppedRootDo::new(RootDoConfig::for_budget(BATTLE_CAP)),
-            stopped: false,
-        }
+        Self::with_cap(BATTLE_CAP)
     }
 }
 
 impl AdaptiveBattleBudget {
+    pub(crate) fn with_cap(cap: u32) -> Self {
+        Self {
+            inner: SteppedRootDo::new(RootDoConfig::for_budget(cap.min(BATTLE_CAP))),
+            stopped: false,
+        }
+    }
+
     /// Absolute checkpoints and atomic phase transitions make the decision
     /// 0-ULP independent of caller slice size.
     pub(crate) fn step(

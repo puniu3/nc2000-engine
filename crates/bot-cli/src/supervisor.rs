@@ -9,7 +9,7 @@
 //!     if a new release crashes before staying healthy.
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -27,7 +27,7 @@ use crate::assets::{
 };
 use crate::config::{self, AppConfig, ConfigResolution};
 use crate::discord;
-use crate::logger::{safe_eprintln, safe_println, write_text_atomic};
+use crate::logger::{create_unique_file, safe_eprintln, safe_println, write_text_atomic};
 use crate::ps;
 use crate::runtime::{
     install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
@@ -35,8 +35,8 @@ use crate::runtime::{
 use crate::teams::{embedded_v4_pool, load_team_dir};
 use crate::updater::{
     self, apply_staged_update, auto_update_disabled, check_and_stage_update,
-    cleanup_stale_staging, exec_self, is_valid_sha256, modify_state, rollback_to_prev,
-    StagedUpdate,
+    cleanup_stale_staging, exec_self, is_valid_sha256, modify_state, quarantine_sha,
+    rollback_to_prev, StagedUpdate,
 };
 
 const CTRL_PREFIX: &str = "\x1eNC2000_CTRL:";
@@ -69,6 +69,7 @@ fn emit_ctrl(event: &str) {
 enum WorkerEvent {
     Ready,
     Drained,
+    Unhealthy,
 }
 
 struct ManagedWorker {
@@ -79,6 +80,7 @@ struct ManagedWorker {
     spawned_at: Instant,
     ready: bool,
     ready_at: Option<Instant>,
+    unhealthy: bool,
 }
 
 impl ManagedWorker {
@@ -113,6 +115,9 @@ impl ManagedWorker {
                                 Some("drained") => {
                                     let _ = tx.send(WorkerEvent::Drained);
                                 }
+                                Some("unhealthy") => {
+                                    let _ = tx.send(WorkerEvent::Unhealthy);
+                                }
                                 _ => {}
                             }
                         }
@@ -131,6 +136,7 @@ impl ManagedWorker {
             spawned_at: Instant::now(),
             ready: false,
             ready_at: None,
+            unhealthy: false,
         })
     }
 
@@ -144,9 +150,15 @@ impl ManagedWorker {
     fn poll_events(&mut self) -> Vec<WorkerEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.events.try_recv() {
-            if matches!(ev, WorkerEvent::Ready) && !self.ready {
-                self.ready = true;
-                self.ready_at = Some(Instant::now());
+            match ev {
+                WorkerEvent::Ready if !self.ready => {
+                    self.ready = true;
+                    self.ready_at = Some(Instant::now());
+                }
+                WorkerEvent::Unhealthy => {
+                    self.unhealthy = true;
+                }
+                _ => {}
             }
             out.push(ev);
         }
@@ -243,8 +255,7 @@ fn ps_account_is_startable(acct: &config::PsAccountConfig) -> Result<(), String>
 
 fn verify_dir_writable(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("create log_dir {}: {e}", dir.display()))?;
-    let probe = dir.join(format!(".nc2000-write-check-{}", std::process::id()));
-    let mut f = File::create(&probe)
+    let (mut f, probe) = create_unique_file(dir, ".nc2000-write-check", None)
         .map_err(|e| format!("log_dir is not writable ({}): {e}", dir.display()))?;
     let write_res = f.write_all(b"ok");
     drop(f);
@@ -376,7 +387,9 @@ pub fn run_supervisor(
         ));
     }
 
-    // 2. Single-instance exclusive locks on BOTH exe_dir and config base_dir
+    // 2. Single-instance exclusive locks on BOTH exe_dir and config base_dir.
+    // Locks stay held across `exec_self` (`FD_CLOEXEC` releases them atomically on execv
+    // success and keeps ownership intact if execv fails).
     let mut locks = acquire_instance_locks(&exe_dir, &cfg.base_dir, Duration::from_secs(3))?;
 
     // 3. Clean stale temp files and check post-update crash-loop guard
@@ -384,8 +397,33 @@ pub fn run_supervisor(
 
     let mut pending_update_active = false;
     let mut boot_failure_counted = false;
+    let mut state_corrupted = false;
+    let clear_unrecoverable_pending = |exe: &Path, bad_sha: &str| {
+        let _ = modify_state(exe, |st| {
+            st.pending_update = None;
+            (true, ())
+        });
+        let _ = quarantine_sha(exe, bad_sha);
+    };
+    let undo_probation_boot_failure = |exe: &Path, sha: &str, active: bool, counted: bool| {
+        if active && counted {
+            let sha_ref = sha.to_string();
+            let _ = modify_state(exe, |st| {
+                if let Some(ref mut pending) = st.pending_update {
+                    if pending.new_sha256.eq_ignore_ascii_case(&sha_ref)
+                        && pending.boot_failures > 0
+                    {
+                        pending.boot_failures -= 1;
+                        return (true, ());
+                    }
+                }
+                (false, ())
+            });
+        }
+    };
+
     if is_valid_sha256(&current_sha) {
-        let should_rollback = modify_state(&exe_path, |st| {
+        match modify_state(&exe_path, |st| {
             if let Some(ref mut pending) = st.pending_update {
                 if pending.new_sha256.eq_ignore_ascii_case(&current_sha) {
                     if pending.boot_failures >= 2 {
@@ -399,32 +437,46 @@ pub fn run_supervisor(
                 return (true, false);
             }
             (false, false)
-        })
-        .unwrap_or(false);
-
-        if should_rollback {
-            sup_log("更新後の連続起動失敗を検知したため、直前のバージョンへ自動ロールバックします。");
-            if let Err(e) = rollback_to_prev(&exe_path, &current_sha) {
-                sup_log(&format!("ロールバック失敗: {e}"));
-            } else {
-                locks.clear();
-                if let Err(e) = exec_self(&exe_path, &passthrough_args) {
-                    sup_log(&format!("ロールバック後の execv 失敗 ({e}); 現行プロセスで継続します"));
-                    locks = acquire_instance_locks(&exe_dir, &cfg.base_dir, Duration::from_secs(3))?;
+        }) {
+            Ok(true) => {
+                sup_log("更新後の連続起動失敗を検知したため、直前のバージョンへ自動ロールバックします。");
+                if let Err(e) = rollback_to_prev(&exe_path, &current_sha) {
+                    sup_log(&format!(
+                        "ロールバック失敗 ({e}); pending_update を解除して現行プロセスで継続します"
+                    ));
+                    clear_unrecoverable_pending(&exe_path, &current_sha);
+                } else if let Err(e) = exec_self(&exe_path, &passthrough_args) {
+                    sup_log(&format!(
+                        "ロールバック後の execv 失敗 ({e}); 現行プロセスで継続します"
+                    ));
                 } else {
                     unreachable!();
                 }
             }
-        } else {
-            let st = updater::load_state(&exe_path);
-            if st
-                .pending_update
-                .as_ref()
-                .map(|p| p.new_sha256.eq_ignore_ascii_case(&current_sha))
-                .unwrap_or(false)
-            {
-                pending_update_active = true;
-                boot_failure_counted = true;
+            Ok(false) => match updater::try_load_state(&exe_path) {
+                Ok(st) => {
+                    if st
+                        .pending_update
+                        .as_ref()
+                        .map(|p| p.new_sha256.eq_ignore_ascii_case(&current_sha))
+                        .unwrap_or(false)
+                    {
+                        pending_update_active = true;
+                        boot_failure_counted = true;
+                    }
+                }
+                Err(e) => {
+                    sup_log(&format!(
+                        "update state 読み込みエラー ({e}); 自動更新を一時無効化します"
+                    ));
+                    state_corrupted = true;
+                }
+            },
+            Err(e) => {
+                sup_log(&format!(
+                    "update state 読み込み/更新エラー ({e}); 自動更新を一時無効化します"
+                ));
+                state_corrupted = true;
             }
         }
     }
@@ -446,7 +498,8 @@ pub fn run_supervisor(
     let (upd_tx, upd_rx) = mpsc::sync_channel::<StagedUpdate>(1);
     let updater_stop = Arc::new(AtomicBool::new(false));
     let updater_paused = Arc::new(AtomicBool::new(pending_update_active));
-    let can_auto_update = !auto_update_disabled() && is_valid_sha256(&current_sha);
+    let can_auto_update =
+        !auto_update_disabled() && is_valid_sha256(&current_sha) && !state_corrupted;
     if can_auto_update {
         let stop_flag = Arc::clone(&updater_stop);
         let pause_flag = Arc::clone(&updater_paused);
@@ -512,6 +565,10 @@ pub fn run_supervisor(
         "NC2000_HEALTH_PROMOTE_SECS",
         DEFAULT_HEALTH_PROMOTE_SECS,
     ));
+    let ready_timeout = Duration::from_secs(env_u64(
+        "NC2000_READY_TIMEOUT_SECS",
+        health_promote_dur.as_secs().max(30),
+    ));
     let drain_timeout = Duration::from_secs(env_u64(
         "NC2000_DRAIN_TIMEOUT_SECS",
         DEFAULT_DRAIN_TIMEOUT_SECS,
@@ -519,6 +576,15 @@ pub fn run_supervisor(
 
     let Some(mut worker) = spawn_worker_with_retry(&exe_path, &cfg.config_path) else {
         updater_stop.store(true, Ordering::SeqCst);
+        if signal_stop_requested() {
+            undo_probation_boot_failure(
+                &exe_path,
+                &current_sha,
+                pending_update_active,
+                boot_failure_counted,
+            );
+        }
+        locks.clear();
         return Ok(());
     };
     let mut crash_backoff_secs: u64 = 2;
@@ -530,21 +596,6 @@ pub fn run_supervisor(
             sup_log("終了シグナルを受信しました。安全に停止します...");
             updater_stop.store(true, Ordering::SeqCst);
             worker.stop_gracefully(Duration::from_secs(10));
-            // Clean operator shutdown during probation is NOT a boot crash: undo our startup increment.
-            if pending_update_active && boot_failure_counted {
-                let sha_ref = current_sha.clone();
-                let _ = modify_state(&exe_path, |st| {
-                    if let Some(ref mut pending) = st.pending_update {
-                        if pending.new_sha256.eq_ignore_ascii_case(&sha_ref)
-                            && pending.boot_failures > 0
-                        {
-                            pending.boot_failures -= 1;
-                            return (true, ());
-                        }
-                    }
-                    (false, ())
-                });
-            }
             break;
         }
 
@@ -560,8 +611,102 @@ pub fn run_supervisor(
             }
         }
 
-        // Promote pending update once worker has been ready & alive for `health_promote_dur`.
-        if pending_update_active && worker.ready {
+        // Check if worker exited unexpectedly BEFORE checking probation promotion.
+        if let Some(status) = worker.try_wait() {
+            worker.join_reader();
+            let lived = worker.spawned_at.elapsed();
+            sup_log(&format!(
+                "ワーカープロセスが終了しました (status={status}, uptime={}s)",
+                lived.as_secs()
+            ));
+
+            let still_in_probation = pending_update_active
+                && (!worker.ready
+                    || worker
+                        .ready_at
+                        .map(|t| t.elapsed() < health_promote_dur)
+                        .unwrap_or(true));
+            if still_in_probation {
+                rapid_pending_failures += 1;
+                if !worker.ready || rapid_pending_failures >= 2 {
+                    sup_log(
+                        "更新直後のワーカー異常終了を検知したため、直前のバージョンへ自動ロールバックします。",
+                    );
+                    if let Err(e) = rollback_to_prev(&exe_path, &current_sha) {
+                        sup_log(&format!(
+                            "ロールバック失敗 ({e}); pending_update を解除して継続します"
+                        ));
+                        clear_unrecoverable_pending(&exe_path, &current_sha);
+                        pending_update_active = false;
+                        boot_failure_counted = false;
+                        postpone_until = Some(Instant::now() + check_interval);
+                    } else if let Err(e) = exec_self(&exe_path, &passthrough_args) {
+                        sup_log(&format!("ロールバック後の execv 失敗 ({e}); 継続します"));
+                        pending_update_active = false;
+                        boot_failure_counted = false;
+                        postpone_until = Some(Instant::now() + check_interval);
+                    } else {
+                        unreachable!();
+                    }
+                }
+            }
+
+            if lived >= Duration::from_secs(120) {
+                crash_backoff_secs = 2;
+            }
+            sup_log(&format!("{crash_backoff_secs}秒後にワーカーを再起動します..."));
+            let sleep_dl = Instant::now() + Duration::from_secs(crash_backoff_secs);
+            while Instant::now() < sleep_dl && !signal_stop_requested() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if signal_stop_requested() {
+                break;
+            }
+            // Cap at 120s so even an external crash loop cannot breach Discord's 1000 IDENTIFY/day limit.
+            crash_backoff_secs = (crash_backoff_secs * 2).min(120);
+            match spawn_worker_with_retry(&exe_path, &cfg.config_path) {
+                Some(w) => worker = w,
+                None => break,
+            }
+            continue;
+        }
+
+        // During probation, roll back if a service thread panics / fails fatally OR worker hangs before ready.
+        if pending_update_active
+            && (worker.unhealthy || (!worker.ready && worker.spawned_at.elapsed() >= ready_timeout))
+        {
+            let reason = if worker.unhealthy {
+                "更新直後のワーカー致命エラー/パニックを検知したため"
+            } else {
+                "更新直後のワーカーが起動完了(ready)しなかったため"
+            };
+            sup_log(&format!("{reason}、直前のバージョンへ自動ロールバックします。"));
+            worker.stop_gracefully(Duration::from_secs(5));
+            if let Err(e) = rollback_to_prev(&exe_path, &current_sha) {
+                sup_log(&format!(
+                    "ロールバック失敗 ({e}); pending_update を解除して継続します"
+                ));
+                clear_unrecoverable_pending(&exe_path, &current_sha);
+                pending_update_active = false;
+                boot_failure_counted = false;
+                postpone_until = Some(Instant::now() + check_interval);
+            } else if let Err(e) = exec_self(&exe_path, &passthrough_args) {
+                sup_log(&format!("ロールバック後の execv 失敗 ({e}); 継続します"));
+                pending_update_active = false;
+                boot_failure_counted = false;
+                postpone_until = Some(Instant::now() + check_interval);
+            } else {
+                unreachable!();
+            }
+            match spawn_worker_with_retry(&exe_path, &cfg.config_path) {
+                Some(w) => worker = w,
+                None => break,
+            }
+            continue;
+        }
+
+        // Promote pending update once worker has been ready, healthy & alive for `health_promote_dur`.
+        if pending_update_active && worker.ready && !worker.unhealthy {
             if let Some(ready_at) = worker.ready_at {
                 if ready_at.elapsed() >= health_promote_dur {
                     let promoted = modify_state(&exe_path, |st| {
@@ -635,24 +780,19 @@ pub fn run_supervisor(
                     continue;
                 }
 
-                // Drained cleanly: stop current worker, swap atomically, release locks, execv!
+                // Drained cleanly: stop current worker, swap atomically, execv (locks stay held via FD_CLOEXEC).
                 worker.stop_gracefully(Duration::from_secs(10));
 
                 match apply_staged_update(&exe_path, &current_sha, &staged) {
                     Ok(()) => {
                         sup_log("バイナリの差し替え完了。インプレース再起動します...");
-                        locks.clear();
                         if let Err(e) = exec_self(&exe_path, &passthrough_args) {
                             sup_log(&format!(
                                 "execv 失敗 ({e}); 旧バージョンへ復旧し現行プロセスで継続します"
                             ));
-                            let _ = rollback_to_prev(&exe_path, &staged.sha256);
-                            if let Ok(reacquired) = acquire_instance_locks(
-                                &exe_dir,
-                                &cfg.base_dir,
-                                Duration::from_secs(3),
-                            ) {
-                                locks = reacquired;
+                            if let Err(rb_err) = rollback_to_prev(&exe_path, &staged.sha256) {
+                                sup_log(&format!("execv 失敗後のロールバックも失敗: {rb_err}"));
+                                clear_unrecoverable_pending(&exe_path, &staged.sha256);
                             }
                             postpone_until = Some(Instant::now() + check_interval);
                             match spawn_worker_with_retry(&exe_path, &cfg.config_path) {
@@ -678,61 +818,17 @@ pub fn run_supervisor(
             }
         }
 
-        // Check if worker exited unexpectedly
-        if let Some(status) = worker.try_wait() {
-            worker.join_reader();
-            let lived = worker.spawned_at.elapsed();
-            sup_log(&format!(
-                "ワーカープロセスが終了しました (status={status}, uptime={}s)",
-                lived.as_secs()
-            ));
-
-            if pending_update_active && lived < health_promote_dur {
-                rapid_pending_failures += 1;
-                if !worker.ready || rapid_pending_failures >= 2 {
-                    sup_log(
-                        "更新直後のワーカー異常終了を検知したため、直前のバージョンへ自動ロールバックします。",
-                    );
-                    if let Err(e) = rollback_to_prev(&exe_path, &current_sha) {
-                        sup_log(&format!("ロールバック失敗: {e}"));
-                    } else {
-                        locks.clear();
-                        if let Err(e) = exec_self(&exe_path, &passthrough_args) {
-                            sup_log(&format!("ロールバック後の execv 失敗 ({e}); 継続します"));
-                            if let Ok(reacquired) = acquire_instance_locks(
-                                &exe_dir,
-                                &cfg.base_dir,
-                                Duration::from_secs(3),
-                            ) {
-                                locks = reacquired;
-                            }
-                        } else {
-                            unreachable!();
-                        }
-                    }
-                }
-            }
-
-            if lived >= Duration::from_secs(120) {
-                crash_backoff_secs = 2;
-            }
-            sup_log(&format!("{crash_backoff_secs}秒後にワーカーを再起動します..."));
-            let sleep_dl = Instant::now() + Duration::from_secs(crash_backoff_secs);
-            while Instant::now() < sleep_dl && !signal_stop_requested() {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if signal_stop_requested() {
-                break;
-            }
-            // Cap at 120s so even an external crash loop cannot breach Discord's 1000 IDENTIFY/day limit.
-            crash_backoff_secs = (crash_backoff_secs * 2).min(120);
-            match spawn_worker_with_retry(&exe_path, &cfg.config_path) {
-                Some(w) => worker = w,
-                None => break,
-            }
-        }
-
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Clean operator shutdown during probation is NOT a boot crash: undo our startup increment.
+    if signal_stop_requested() {
+        undo_probation_boot_failure(
+            &exe_path,
+            &current_sha,
+            pending_update_active,
+            boot_failure_counted,
+        );
     }
 
     updater_stop.store(true, Ordering::SeqCst);
@@ -859,6 +955,7 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                             "[discord] service panicked (isolated); restarting in {backoff_secs}s"
                         ));
                         ctrl.set_discord_connected(false);
+                        ctrl.mark_unhealthy();
                         if started.elapsed() >= Duration::from_secs(120) {
                             backoff_secs = 5;
                         }
@@ -884,8 +981,13 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
     // Signal readiness to Supervisor
     emit_ctrl("ready");
 
-    // Wait for shutdown signal
+    // Wait for shutdown signal, forwarding unhealthy service signals to Supervisor.
+    let mut emitted_unhealthy = false;
     while !control.is_shutdown() {
+        if !emitted_unhealthy && control.is_unhealthy() {
+            emit_ctrl("unhealthy");
+            emitted_unhealthy = true;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 

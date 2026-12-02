@@ -81,11 +81,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use nc2000_engine::battle::{tr, PokemonSet};
+use nc2000_engine::battle::{
+    events::{ev, EvTarget},
+    tr, EffectHandle, PokemonSet,
+};
 use nc2000_engine::dex::{toid, Dex, ItemId, MoveId};
 use nc2000_engine::rules::{LearnsetPolicy, Ruleset};
 use nc2000_engine::state::{
-    ActionKind, Battle, EffId, EffectState, MoveSlot, MoveSlots, PokeId, Pokemon,
+    ActionKind, Battle, EffId, EffectState, Gender, MoveSlot, MoveSlots, PokeId, Pokemon,
 };
 use nc2000_engine::validate::{validate_team_with_ruleset, CastleRules, Learnsets};
 
@@ -1045,6 +1048,9 @@ impl Belief {
         }
         let refs = build_refs_with_ruleset(dex, sets, obs.mons(), ruleset)
             .ok_or_else(|| "pinned opponent team does not match the public preview".to_string())?;
+        if !consistent(dex, &refs, obs.mons()) {
+            return Err("pinned opponent team contradicts public battle observations".to_string());
+        }
         Ok(Belief {
             ruleset,
             hp_observations: None,
@@ -2191,10 +2197,31 @@ impl Belief {
             }
             out.refresh_poke_mask(dex, PokeId { side: opp as u8, slot: slot as u8 });
         }
+        out.battle_mask = out.recompute_battle_mask(dex);
         // active speed reflects stats (+ paralysis, quick claw) like the
-        // engine's update_all_speeds
+        // engine's update_all_speeds, and imputed move_slots must re-evaluate
+        // Encore/Disable flags before pending-move scrubbing or search.
         if let Some(a) = out.active_id(opp) {
             if !out.poke(a).fainted {
+                {
+                    let p = out.poke_mut(a);
+                    for ms in &mut p.move_slots {
+                        ms.disabled = false;
+                    }
+                    for ms in &mut p.base_move_slots {
+                        ms.disabled = false;
+                    }
+                }
+                out.run_event(
+                    dex,
+                    &ev::DisableMove,
+                    EvTarget::Poke(a),
+                    None,
+                    EffectHandle::None,
+                    None,
+                    false,
+                    false,
+                );
                 out.update_speed(dex, a);
             }
         }
@@ -2654,29 +2681,46 @@ impl Belief {
         sets: &[PokemonSet],
     ) -> Vec<Pokemon> {
         let ruleset = obs.ruleset();
-        let mut roster =
-            match Battle::from_fixture_with_ruleset(dex, "1,2,3,4", sets, sets, ruleset) {
-                Ok(b) => b.sides[0].roster.clone(),
-                Err(_) => {
-                    // defensive second stage: minimal sets cannot fail (species /
-                    // level / gender come from the live battle, no parsed strings)
-                    let minimal: Vec<PokemonSet> = obs
-                        .mons()
-                        .iter()
-                        .map(|mo| match self.fallback_policy {
+        let mut adjusted_sets = sets.to_vec();
+        if ruleset.is_castle() {
+            for (slot, set) in adjusted_sets.iter_mut().enumerate() {
+                if let Some(mo) = obs.mons().get(slot) {
+                    apply_castle_gender_ivs(dex, set, mo.gender, ruleset);
+                }
+            }
+        }
+        let mut roster = match Battle::from_fixture_with_ruleset(
+            dex,
+            "1,2,3,4",
+            &adjusted_sets,
+            &adjusted_sets,
+            ruleset,
+        ) {
+            Ok(b) => b.sides[0].roster.clone(),
+            Err(_) => {
+                // defensive second stage: minimal sets cannot fail (species /
+                // level / gender come from the live battle, no parsed strings)
+                let minimal: Vec<PokemonSet> = obs
+                    .mons()
+                    .iter()
+                    .map(|mo| {
+                        let mut s = match self.fallback_policy {
                             FallbackPolicy::LegacyMetaOnly => legacy_base_set(dex, mo, ruleset),
                             FallbackPolicy::Layered
                             | FallbackPolicy::BayesianPointMass
                             | FallbackPolicy::Bayesian => base_set(dex, mo, ruleset),
-                        })
-                        .collect();
-                    Battle::from_fixture_with_ruleset(dex, "1,2,3,4", &minimal, &minimal, ruleset)
-                        .expect("minimal fallback set must construct")
-                        .sides[0]
-                        .roster
-                        .clone()
-                }
-            };
+                        };
+                        apply_castle_gender_ivs(dex, &mut s, mo.gender, ruleset);
+                        s
+                    })
+                    .collect();
+                Battle::from_fixture_with_ruleset(dex, "1,2,3,4", &minimal, &minimal, ruleset)
+                    .expect("minimal fallback set must construct")
+                    .sides[0]
+                    .roster
+                    .clone()
+            }
+        };
         if matches!(
             self.fallback_policy,
             FallbackPolicy::Bayesian | FallbackPolicy::BayesianPointMass
@@ -2694,7 +2738,8 @@ impl Belief {
                     let needs_hp_proj = poss.count_ones() == 1
                         && !crate::hp_evidence::consistent(dex, mon, mo.hp_type_mask);
                     let needs_maxhp_proj = mo.observed_maxhp.is_some_and(|m| mon.base_maxhp != m);
-                    if needs_hp_proj || needs_maxhp_proj {
+                    let needs_gender_proj = ruleset.is_castle() && mon.gender != mo.gender;
+                    if needs_hp_proj || needs_maxhp_proj || needs_gender_proj {
                         if let Some(proj) = crate::hp_evidence::project_deterministic_with_maxhp(
                             dex,
                             mon,
@@ -2710,17 +2755,17 @@ impl Belief {
         } else {
             for (slot, mon) in roster.iter_mut().enumerate() {
                 if let Some(mo) = obs.mons().get(slot) {
-                    if let Some(obs_hp) = mo.observed_maxhp {
-                        if mon.base_maxhp != obs_hp {
-                            if let Some(adj) = crate::hp_evidence::project_deterministic_with_maxhp(
-                                dex,
-                                mon,
-                                mo.gender,
-                                mo.hp_type_mask,
-                                Some(obs_hp),
-                            ) {
-                                *mon = adj;
-                            }
+                    let needs_maxhp = mo.observed_maxhp.is_some_and(|obs_hp| mon.base_maxhp != obs_hp);
+                    let needs_gender = ruleset.is_castle() && mon.gender != mo.gender;
+                    if needs_maxhp || needs_gender {
+                        if let Some(adj) = crate::hp_evidence::project_deterministic_with_maxhp(
+                            dex,
+                            mon,
+                            mo.gender,
+                            mo.hp_type_mask,
+                            mo.observed_maxhp,
+                        ) {
+                            *mon = adj;
                         }
                     }
                 }
@@ -3242,6 +3287,8 @@ impl Belief {
                         || explicit_hp_contradicted(dex, dex.moves.key(id), poss_hp, mo.hp_type_mask)
                         || mo.revealed_moves.iter().any(|&m| move_matches(dex, id, m))
                         || moves.iter().any(|m| dex.moves.id(&toid(m)) == Some(id))
+                        || (dex.moves.key(id).starts_with("hiddenpower")
+                            && moves.iter().any(|m| toid(m).starts_with("hiddenpower")))
                     {
                         continue;
                     }
@@ -3302,6 +3349,11 @@ impl Belief {
                 if moves.len() >= 4 {
                     break;
                 }
+                if toid(&name).starts_with("hiddenpower")
+                    && moves.iter().any(|m| toid(m).starts_with("hiddenpower"))
+                {
+                    continue;
+                }
                 moves.push(name);
             }
         } else if self.fallback_policy == FallbackPolicy::Bayesian && moves.len() < 4 {
@@ -3311,6 +3363,8 @@ impl Belief {
                 }
                 if !mo.revealed_moves.iter().any(|&m| move_matches(dex, id, m))
                     && !moves.iter().any(|m| dex.moves.id(&toid(m)) == Some(id))
+                    && !(dex.moves.key(id).starts_with("hiddenpower")
+                        && moves.iter().any(|m| toid(m).starts_with("hiddenpower")))
                 {
                     moves.push(name);
                 }
@@ -3323,6 +3377,7 @@ impl Belief {
         moves.truncate(4);
         set.moves = moves;
         apply_low_attack_spread_if_special(dex, &mut set, mo);
+        apply_castle_gender_ivs(dex, &mut set, mo.gender, self.ruleset);
         let pool_item = std::mem::take(&mut set.item);
         let preferred_item = prior_items
             .first()
@@ -3540,6 +3595,7 @@ impl Belief {
                     }
                 }
                 s.ivs = None;
+                apply_castle_gender_ivs(dex, &mut s, mo.gender, self.ruleset);
                 let built = Battle::from_fixture_with_ruleset(
                     dex,
                     "1,2,3,4",
@@ -3812,6 +3868,13 @@ impl Belief {
                             }
                             let idxs: Vec<usize> =
                                 (0..pool_len).filter(|&i| (mask & (1 << i)) != 0).collect();
+                            let hp_in_combo = idxs
+                                .iter()
+                                .filter(|&&i| fill_scores[i].1.starts_with("hiddenpower"))
+                                .count();
+                            if hp_in_combo > usize::from(!has_hp) {
+                                continue;
+                            }
                             let w: f64 = idxs.iter().map(|&i| fill_scores[i].2).product();
                             if w > 0.0 {
                                 combos.push((idxs, w));
@@ -3992,6 +4055,7 @@ impl Belief {
             }
             set.gender = Some(gender_str);
             set.ivs = None;
+            apply_castle_gender_ivs(dex, &mut set, mo.gender, self.ruleset);
             let built = Battle::from_fixture_with_ruleset(
                 dex,
                 "1,2,3,4",
@@ -4326,6 +4390,7 @@ impl Belief {
                         Vec::new()
                     };
 
+                let base_has_hp = base_moves.iter().any(|m| toid(m).starts_with("hiddenpower"));
                 let mut combos: Vec<(Vec<usize>, f64)> = Vec::new();
                 for mask in 0..(1usize << pool_len) {
                     if mask.count_ones() as usize != open_slots {
@@ -4333,6 +4398,13 @@ impl Belief {
                     }
                     let idxs: Vec<usize> =
                         (0..pool_len).filter(|&i| (mask & (1 << i)) != 0).collect();
+                    let hp_in_combo = idxs
+                        .iter()
+                        .filter(|&&i| toid(&move_scores[i].1).starts_with("hiddenpower"))
+                        .count();
+                    if hp_in_combo > usize::from(!base_has_hp) {
+                        continue;
+                    }
                     let w: f64 = idxs.iter().map(|&i| move_scores[i].2).product();
                     if w > 0.0 {
                         combos.push((idxs, w));
@@ -4548,22 +4620,49 @@ impl Belief {
                     }
                 })
                 .collect();
-            let mon_consistent_for_slot = |slot: usize, p: &Pokemon| -> bool {
+            let is_castle = obs.ruleset().is_castle();
+            let adapt_for_slot = |slot: usize, p: &Pokemon| -> Option<Pokemon> {
                 let mo = &obs_mons[slot];
-                p.species == mo.species
-                    && p.level == mo.level
-                    && p.gender == mo.gender
-                    && mo.observed_maxhp.is_none_or(|m| p.base_maxhp == m)
-                    && p.item.is_some() == mo.preview_has_item
-                    && mo.item.original.is_none_or(|known| known == p.item)
-                    && !Observer::is_item_excluded_for_slot(dex, obs_mons, slot, p.item)
-                    && crate::hp_evidence::consistent(dex, p, mo.hp_type_mask)
-                    && mo
+                if p.species != mo.species
+                    || p.level != mo.level
+                    || p.item.is_some() != mo.preview_has_item
+                    || !mo.item.original.is_none_or(|known| known == p.item)
+                    || Observer::is_item_excluded_for_slot(dex, obs_mons, slot, p.item)
+                    || !mo
                         .revealed_moves
                         .iter()
                         .all(|&rev| p.base_move_slots.iter().any(|s| move_matches(dex, s.id, rev)))
-                    && (prior_slot_sigs[slot].is_empty()
+                    || !mo.sketch_overlay.is_none_or(|copied| {
+                        !p.base_move_slots.iter().any(|s| move_matches(dex, s.id, copied))
+                    })
+                    || !(prior_slot_sigs[slot].is_empty()
                         || prior_slot_sigs[slot].contains(&move_item_sig(p)))
+                {
+                    return None;
+                }
+                if p.gender == mo.gender
+                    && mo.observed_maxhp.is_none_or(|m| p.base_maxhp == m)
+                    && crate::hp_evidence::consistent(dex, p, mo.hp_type_mask)
+                {
+                    return Some(p.clone());
+                }
+                if is_castle && dex.species.get(mo.species).gender.is_none() {
+                    if let Some(proj) = crate::hp_evidence::project_deterministic_with_maxhp(
+                        dex,
+                        p,
+                        mo.gender,
+                        mo.hp_type_mask,
+                        mo.observed_maxhp,
+                    ) {
+                        if proj.gender == mo.gender
+                            && mo.observed_maxhp.is_none_or(|m| proj.base_maxhp == m)
+                            && crate::hp_evidence::consistent(dex, &proj, mo.hp_type_mask)
+                        {
+                            return Some(proj);
+                        }
+                    }
+                }
+                None
             };
 
             let mut s1_sigs: Vec<TeamSig> = Vec::new();
@@ -4581,18 +4680,19 @@ impl Belief {
                     continue;
                 };
                 let mut used_src = vec![false; team_roster.len()];
-                let mut matched_idx: Vec<Option<usize>> = vec![None; n_mons];
+                let mut matched: Vec<Option<Pokemon>> = vec![None; n_mons];
                 for slot in 0..n_mons {
-                    if let Some(i) = team_roster
-                        .iter()
-                        .enumerate()
-                        .position(|(i, p)| !used_src[i] && mon_consistent_for_slot(slot, p))
-                    {
-                        used_src[i] = true;
-                        matched_idx[slot] = Some(i);
+                    for (i, p) in team_roster.iter().enumerate() {
+                        if !used_src[i] {
+                            if let Some(adapted) = adapt_for_slot(slot, p) {
+                                used_src[i] = true;
+                                matched[slot] = Some(adapted);
+                                break;
+                            }
+                        }
                     }
                 }
-                let k_consistent = matched_idx.iter().filter(|m| m.is_some()).count();
+                let k_consistent = matched.iter().filter(|m| m.is_some()).count();
                 if k_consistent < min_consistent {
                     continue;
                 }
@@ -4607,8 +4707,7 @@ impl Belief {
                 }
                 let mut repaired: Vec<Option<Pokemon>> = vec![None; n_mons];
                 for slot in 0..n_mons {
-                    let Some(idx) = matched_idx[slot] else { continue };
-                    let p = &team_roster[idx];
+                    let Some(p) = matched[slot].take() else { continue };
                     let item_ok = obs_mons[slot].item.original.is_some()
                         || p.item.is_none_or(|id| !used_items.contains(&id));
                     if item_ok {
@@ -4618,7 +4717,7 @@ impl Belief {
                             }
                         }
                         repaired[slot] =
-                            Some(align_moves_with_reference(dex, p.clone(), &roster[slot]));
+                            Some(align_moves_with_reference(dex, p, &roster[slot]));
                     }
                 }
                 let mut repair_slots: Vec<usize> =
@@ -5056,7 +5155,62 @@ fn with_reduced_speed_spread(dex: &Dex, mon: &Pokemon) -> Pokemon {
 
 /// A full-PP move slot, matching what `Battle::from_fixture_with_ruleset` builds
 /// for a set's move (`64` for base-40 PP moves on Castle PBS vs `61` on PS Stadium 2).
+/// On Castle PBS, gender is derived solely from species ratio + Atk DV (ignoring `set.gender`).
+/// Adjust Atk DV (and recompute HP DV) to the highest DV consistent with observed `gender`.
+fn apply_castle_gender_ivs(dex: &Dex, set: &mut PokemonSet, gender: Gender, ruleset: Ruleset) {
+    if !ruleset.is_castle() || gender == Gender::N {
+        return;
+    }
+    let Some(sp_id) = dex.species.id(&toid(&set.species)) else {
+        return;
+    };
+    let sp = dex.species.get(sp_id);
+    if sp.gender.is_some() {
+        return;
+    }
+    let f_ratio = sp
+        .extra
+        .get("genderRatio")
+        .and_then(|gr| gr.get("F"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.5);
+    let threshold = (f_ratio * 16.0).round() as i32;
+    if threshold <= 0 || threshold >= 16 {
+        return;
+    }
+    let mut ivs = set.ivs.clone().unwrap_or_else(|| {
+        ["hp", "atk", "def", "spa", "spd", "spe"]
+            .iter()
+            .map(|k| (k.to_string(), 31u8))
+            .collect()
+    });
+    let cur_atk_dv = (ivs.get("atk").copied().unwrap_or(31) / 2) as i32;
+    let cur_gender = if cur_atk_dv < threshold { Gender::F } else { Gender::M };
+    if cur_gender == gender {
+        return;
+    }
+    let new_atk_dv = match gender {
+        Gender::F => (threshold - 1).clamp(0, 15),
+        Gender::M => 15,
+        Gender::N => return,
+    };
+    let def_dv = (ivs.get("def").copied().unwrap_or(31) / 2) as i32;
+    let spe_dv = (ivs.get("spe").copied().unwrap_or(31) / 2) as i32;
+    let spc_dv = (ivs
+        .get("spa")
+        .or_else(|| ivs.get("spd"))
+        .copied()
+        .unwrap_or(31)
+        / 2) as i32;
+    let hp_dv =
+        ((new_atk_dv & 1) << 3) | ((def_dv & 1) << 2) | ((spe_dv & 1) << 1) | (spc_dv & 1);
+    ivs.insert("atk".to_string(), (new_atk_dv * 2 + 1).min(31) as u8);
+    ivs.insert("hp".to_string(), (hp_dv * 2 + 1).min(31) as u8);
+    set.ivs = Some(ivs);
+}
+
 fn fresh_move_slot(dex: &Dex, id: MoveId, is_castle: bool) -> MoveSlot {
+    let id = dex.canonical_move_id(id);
     let ms = dex.move_static(id);
     let pp_ups = if ms.no_pp_boosts { 0 } else { 3 };
     let mut pp = ms.pp * (5 + pp_ups) / 5;

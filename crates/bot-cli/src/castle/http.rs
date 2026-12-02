@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 use encoding_rs::EUC_JP;
 use nc2000_engine::battle::PokemonSet;
@@ -195,15 +197,41 @@ impl PbsHttpClient {
         body: Option<&str>,
         timeout_ms: u64,
     ) -> Result<HttpResponse, String> {
-        let addr = (host, port)
+        let addrs: Vec<_> = (host, port)
             .to_socket_addrs()
             .map_err(|e| format!("resolve {host}:{port}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("no address for {host}:{port}"))?;
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("no address for {host}:{port}"));
+        }
 
         let timeout = Duration::from_millis(timeout_ms);
-        let mut stream = TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|e| format!("connect {addr}: {e}"))?;
+        let deadline = Instant::now() + timeout;
+        let per_addr_timeout = (timeout / (addrs.len().min(3) as u32)).max(Duration::from_secs(2));
+        let mut stream_opt = None;
+        let mut last_conn_err = String::new();
+        for addr in addrs {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&addr, rem.min(per_addr_timeout)) {
+                Ok(s) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_conn_err = format!("connect {addr}: {e}");
+                }
+            }
+        }
+        let mut stream = stream_opt.ok_or_else(|| {
+            if last_conn_err.is_empty() {
+                format!("connect {host}:{port}: timed out")
+            } else {
+                last_conn_err
+            }
+        })?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
@@ -230,11 +258,108 @@ impl PbsHttpClient {
         }
         let _ = stream.flush();
 
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("read response: {e}"))?;
+        let raw = read_http_response_bounded(&mut stream, deadline)?;
         parse_http_response(&raw, |cookie| self.ingest_set_cookie(origin, cookie))
+    }
+}
+
+fn read_http_response_bounded(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::with_capacity(8192);
+    let mut buf = [0u8; 8192];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("read response: deadline exceeded".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read response: {e}")),
+        };
+        if raw.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "HTTP response exceeded {} byte limit",
+                MAX_HTTP_RESPONSE_BYTES
+            ));
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none() {
+            if let Some((h_end, b_start)) = find_header_end(&raw) {
+                header_end = Some(b_start);
+                let head_str = String::from_utf8_lossy(&raw[..h_end]);
+                for line in head_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let val = v.trim();
+                        if kl == "content-length" {
+                            if let Ok(cl) = val.parse::<usize>() {
+                                expected_total = b_start.checked_add(cl);
+                            }
+                        } else if kl == "transfer-encoding"
+                            && val.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(total) = expected_total {
+            if raw.len() >= total {
+                break;
+            }
+        } else if is_chunked {
+            if let Some(b_start) = header_end {
+                if decode_chunked_body(&raw[b_start..]).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    match (find_subslice(raw, b"\r\n\r\n"), find_subslice(raw, b"\n\n")) {
+        (Some(c), Some(l)) if c <= l => Some((c, c + 4)),
+        (Some(_), Some(l)) => Some((l, l + 2)),
+        (Some(c), None) => Some((c, c + 4)),
+        (None, Some(l)) => Some((l, l + 2)),
+        (None, None) => None,
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let nl = find_subslice(&raw[pos..], b"\n")?;
+        let line_end = pos + nl;
+        let line = std::str::from_utf8(&raw[pos..line_end]).ok()?.trim_end_matches('\r');
+        let size_hex = line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos = line_end + 1;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(size)?;
+        if end > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        if raw.get(pos) == Some(&b'\r') {
+            pos += 1;
+        }
+        if raw.get(pos) != Some(&b'\n') {
+            return None;
+        }
+        pos += 1;
     }
 }
 
@@ -279,14 +404,18 @@ pub fn parse_http_response(
 
     let mut location = String::new();
     let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut pending_cookies: Vec<&str> = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if kl == "set-cookie" {
-                on_set_cookie(val);
+                pending_cookies.push(val);
             } else if kl == "location" {
                 location = val.to_string();
+            } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
             } else if kl == "content-length" {
                 let parsed = val
                     .parse::<usize>()
@@ -302,7 +431,12 @@ pub fn parse_http_response(
             }
         }
     }
-    if let Some(expected) = content_length {
+    let decoded_chunked;
+    if is_chunked {
+        decoded_chunked = decode_chunked_body(body_bytes)
+            .ok_or_else(|| "truncated or malformed chunked HTTP body".to_string())?;
+        body_bytes = &decoded_chunked;
+    } else if let Some(expected) = content_length {
         if body_bytes.len() < expected {
             return Err(format!(
                 "truncated HTTP response ({}/{} bytes)",
@@ -317,6 +451,9 @@ pub fn parse_http_response(
     }
     if status_code == 200 && body_bytes.is_empty() {
         return Err("empty HTTP 200 body".to_string());
+    }
+    for cookie in pending_cookies {
+        on_set_cookie(cookie);
     }
 
     let (decoded, _, _) = EUC_JP.decode(body_bytes);

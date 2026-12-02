@@ -103,7 +103,7 @@ pub struct ExactSolver<'d> {
     /// Interval memo for the current (root, horizon) pass only.
     ival_memo: FxHashMap<u128, (f64, f64)>,
     t_max: u16,
-    limit: usize,
+    expanded: usize,
     work_limit: usize,
     pub stats: ExactStats,
 }
@@ -116,7 +116,7 @@ impl<'d> ExactSolver<'d> {
             exact_memo: FxHashMap::default(),
             ival_memo: FxHashMap::default(),
             t_max: 0,
-            limit: 0,
+            expanded: 0,
             work_limit: 0,
             stats: ExactStats::default(),
         }
@@ -127,8 +127,8 @@ impl<'d> ExactSolver<'d> {
     /// budget ran out, `eps` was reached, or deepening stopped paying
     /// (`stall_gain`); `None` if not even the first horizon finished.
     pub fn solve(&mut self, b: &Battle) -> Option<Certified> {
-        self.limit = self.exact_memo.len() + self.cfg.state_budget;
-        self.work_limit = self.stats.chance_runs + self.cfg.work_budget;
+        self.expanded = 0;
+        self.work_limit = self.stats.chance_runs.saturating_add(self.cfg.work_budget);
         let mut best: Option<Certified> = None;
         let mut prev_width = f64::INFINITY;
         for &h in self.cfg.horizons {
@@ -178,8 +178,8 @@ impl<'d> ExactSolver<'d> {
         // `entry_gap` near 1.0, a combination that cannot be true.
         self.t_max = b.turn.saturating_add(certified.horizon);
         self.ival_memo.clear();
-        self.limit = self.exact_memo.len() + self.cfg.state_budget;
-        self.work_limit = self.stats.chance_runs + self.cfg.work_budget;
+        self.expanded = 0;
+        self.work_limit = self.stats.chance_runs.saturating_add(self.cfg.work_budget);
         let needs = b.needs_choice();
         let mut probe = b.clone();
         let a0: Vec<Option<SearchChoice>> = if needs[0] {
@@ -200,7 +200,15 @@ impl<'d> ExactSolver<'d> {
         let mut worst = 0.0f64;
         for (i, &c0) in a0.iter().enumerate() {
             for (j, &c1) in a1.iter().enumerate() {
-                let step = enumerate_step(self.dex, b, [c0, c1], self.cfg.leaf_cap)?;
+                let rem_work = self.work_limit.saturating_sub(self.stats.chance_runs);
+                let cell_cap = self.cfg.leaf_cap.min(rem_work);
+                if cell_cap == 0 {
+                    return None;
+                }
+                let Some(step) = enumerate_step(self.dex, b, [c0, c1], cell_cap) else {
+                    self.stats.chance_runs += cell_cap;
+                    return None;
+                };
                 self.stats.chance_runs += step.runs;
                 self.stats.leaves += step.leaves.len();
                 let mut agg: FxHashMap<u128, (f64, usize)> = FxHashMap::default();
@@ -274,9 +282,10 @@ impl<'d> ExactSolver<'d> {
         if let Some(&iv) = self.ival_memo.get(&key) {
             return Some(iv);
         }
-        if self.exact_memo.len() >= self.limit || self.stats.chance_runs >= self.work_limit {
+        if self.expanded >= self.cfg.state_budget || self.stats.chance_runs >= self.work_limit {
             return None;
         }
+        self.expanded += 1;
 
         let needs = b.needs_choice();
         let mut probe = b.clone();
@@ -298,7 +307,15 @@ impl<'d> ExactSolver<'d> {
         let mut mhi = vec![0.0f64; n0 * n1];
         for (i, &c0) in a0.iter().enumerate() {
             for (j, &c1) in a1.iter().enumerate() {
-                let step = enumerate_step(self.dex, b, [c0, c1], self.cfg.leaf_cap)?;
+                let rem_work = self.work_limit.saturating_sub(self.stats.chance_runs);
+                let cell_cap = self.cfg.leaf_cap.min(rem_work);
+                if cell_cap == 0 {
+                    return None;
+                }
+                let Some(step) = enumerate_step(self.dex, b, [c0, c1], cell_cap) else {
+                    self.stats.chance_runs += cell_cap;
+                    return None;
+                };
                 self.stats.chance_runs += step.runs;
                 self.stats.leaves += step.leaves.len();
                 // Merge identical successors before recursing.
@@ -319,8 +336,9 @@ impl<'d> ExactSolver<'d> {
         }
 
         // The matrix-game value is monotone in every payoff entry, so
-        // solving the all-lo and all-hi matrices brackets the true value.
-        let mut game = |m: &[f64]| -> f64 {
+        // solving the all-lo and all-hi matrices (and widening outward by each
+        // LP's own certified duality gap) rigorously brackets the true value.
+        let mut game = |m: &[f64], upper: bool| -> f64 {
             if n0 == 1 && n1 == 1 {
                 m[0]
             } else if n1 == 1 {
@@ -330,10 +348,14 @@ impl<'d> ExactSolver<'d> {
             } else {
                 let (v, gap) = solve_matrix(m, n0, n1);
                 self.stats.worst_gap = self.stats.worst_gap.max(gap);
-                v
+                if upper {
+                    (v + gap * 0.5).min(1.0)
+                } else {
+                    (v - gap * 0.5).max(0.0)
+                }
             }
         };
-        let (lo, hi) = (game(&mlo), game(&mhi));
+        let (lo, hi) = (game(&mlo, false), game(&mhi, true));
         if n0 > 1 && n1 > 1 && n0 * n1 > self.stats.max_matrix[0] * self.stats.max_matrix[1] {
             self.stats.max_matrix = [n0, n1];
         }

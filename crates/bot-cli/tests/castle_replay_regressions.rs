@@ -279,3 +279,103 @@ fn trainer_named_draw_can_win() {
         "WIN"
     );
 }
+
+#[test]
+fn preview_trainer_and_win_banner_agree_on_winner_with_a_minus_sign() {
+    let header = HEADER.replace("Alice", "A−1");
+    let preview = parse_team_preview_html(&header).unwrap();
+    let result = resolve_bot_outcome(
+        "<font color=GoldenRod>A−1 WIN!</font>",
+        &preview.p1_name,
+        Some(&preview.p2_name),
+    );
+    assert_eq!(result, "WIN");
+}
+
+#[test]
+fn fullwidth_switch_and_move_options_keep_pp_hp_and_status() {
+    let page = form(1, "<option value=W1>ねむる ［１６］</option><option value=C2>カビゴン ［２３／２６６］どく</option>");
+    let (mv, bench) = (&page.options[0], &page.options[1]);
+    assert_eq!((mv.move_id.as_deref(), mv.pp), (Some("rest"), Some(16)));
+    assert_eq!(
+        (
+            bench.species_id.as_deref(),
+            bench.hp,
+            bench.max_hp,
+            bench.status.as_str()
+        ),
+        (Some("snorlax"), Some(23), Some(266), "psn")
+    );
+}
+
+#[test]
+fn preview_identifies_player_two_with_a_minus_sign_on_mirrored_teams() {
+    use nc2000_bot_cli::castle::session::detect_my_side;
+    let roster =
+        "<td valign=middle><tt>ミュウ LV50</tt><tt>ハピナス LV50</tt><tt>カビゴン LV50</tt>
+        <tt>ゲンガー LV50</tt><tt>サンダー LV50</tt><tt>スターミー LV50</tt></td>";
+    let preview = parse_team_preview_html(&format!(
+        "<table><tr><td>Alice</td><td rowspan=2>vs</td><td>A−1</td></tr>
+         <tr>{roster}{roster}</tr></table>"
+    ))
+    .unwrap();
+    assert_eq!(detect_my_side(&preview, "A−1", &own_sets()), 1);
+}
+
+#[test]
+fn transformed_sketch_move_row_preserves_its_one_pp_maximum() {
+    use nc2000_engine::state::Battle;
+    let dex = load_dex();
+    let mut own = own_sets();
+    own[0].moves = vec!["Transform".into()];
+    let foe: PokemonSet = serde_json::from_value(json!({
+        "species": "Smeargle", "name": "Smeargle", "level": 50, "moves": ["Sketch"]
+    }))
+    .unwrap();
+    let mut live =
+        Battle::from_fixture_with_ruleset(&dex, "1,2,3,4", &own, &[foe], Ruleset::castle_free())
+            .unwrap();
+    live.choose(&dex, 0, "team 1,2,3").unwrap();
+    live.choose(&dex, 1, "team 1").unwrap();
+    live.choose(&dex, 0, "move transform").unwrap();
+    live.choose(&dex, 1, "move sketch").unwrap();
+    let mew = live.poke(live.active_id(0).unwrap());
+    assert!(mew.transformed);
+    let slot = &mew.move_slots[0];
+    assert_eq!(
+        (dex.moves.key(slot.id), slot.pp, slot.maxpp),
+        ("sketch", 1, 1)
+    );
+
+    let preview =
+        parse_team_preview_html(&HEADER.replace("サンダー LV50", "ドーブル LV50")).unwrap();
+    let mut tracker = ProtocolTracker::new_with_ruleset(0, Ruleset::castle_free());
+    for line in preview_protocol_lines(&preview) {
+        tracker.push_line(&dex, &line);
+    }
+    for line in [
+        "|switch|p1a: Mew|Mew, L50|206/206",
+        "|switch|p2a: Smeargle|Smeargle, L50|",
+        "|-transform|p1a: Mew|p2a: Smeargle",
+    ] {
+        tracker.push_line(&dex, line);
+    }
+    let (request, _) = build_battle_request(
+        &dex,
+        0,
+        &own,
+        &preview.p1_mons,
+        &[0, 1, 2],
+        &form(1, "<option value=W1>スケッチ [1]</option>"),
+        None,
+        None,
+        &tracker,
+        TurnPhase::Input,
+    )
+    .unwrap();
+    let request: Value = serde_json::from_str(&request).unwrap();
+    let row = &request["active"][0]["moves"][0];
+    assert_eq!(row["id"], "sketch");
+    assert_eq!(row["pp"], slot.pp);
+    assert_eq!(row["maxpp"], slot.maxpp);
+}

@@ -272,7 +272,10 @@ fn parse_castle_custom(rest: &str) -> Option<Ruleset> {
     let perish_dbond_lastmon_forfeit = parse_bit(parts[1], 'p')?;
     let turn_limit = match parts[2].strip_prefix('t')? {
         "none" => None,
-        num => Some(num.parse::<u16>().ok()?),
+        num => {
+            let n = num.parse::<u16>().ok()?;
+            if n == 0 { None } else { Some(n) }
+        }
     };
     let overflow_mode = parse_bit(parts[3], 'o')?;
     let learnset_policy = match parts.get(4).copied() {

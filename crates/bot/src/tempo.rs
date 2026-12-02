@@ -221,6 +221,17 @@ impl Default for StaticMonCache {
     }
 }
 
+impl StaticMonCache {
+    #[inline(always)]
+    pub(crate) fn item_matches_init(&self, ispec: &nc2000_engine::compact::CompactItemSpec) -> bool {
+        self.init_boost_type == ispec.boost_type
+            && self.init_castle_boost_type == ispec.castle_boost_type
+            && self.init_stat_kind == ispec.stat_kind
+            && self.init_brightpowder == ispec.is_brightpowder
+            && self.init_scope_lens == ispec.is_scope_lens
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CachedPairEntry {
     pub(crate) moves: [CachedMoveDmg; 4],
@@ -661,32 +672,18 @@ impl PreviewTempoCache {
 
 #[inline]
 fn summarize_kernel(kern: &DmgKernel1D, ms: &CompactMoveSpec) -> CachedMoveDmg {
-    let mut p_hit = 0.0f32;
-    let mut min_norm = f32::INFINITY;
-    let mut max_norm = 0.0f32;
-    let mut p_crit = 0.0f32;
-    for k in 0..kern.len {
-        let (dmg, prob) = kern.pts[k];
-        if dmg > 0 {
-            p_hit += prob;
-            if prob >= 0.06 {
-                let df = dmg as f32;
-                if df < min_norm {
-                    min_norm = df;
-                }
-                if df > max_norm {
-                    max_norm = df;
-                }
-            } else {
-                p_crit += prob;
-            }
-        }
-    }
-    if !min_norm.is_finite() {
-        min_norm = kern.mean_dmg;
-        max_norm = kern.max_dmg as f32;
-    }
-    let crit_frac = if p_hit > 1e-4 { (p_crit / p_hit).clamp(0.0, 1.0) } else { 0.0 };
+    let p_hit = kern.p_hit.clamp(0.0, 1.0);
+    let min_norm = if kern.min_norm > 0 || kern.max_norm > 0 {
+        kern.min_norm as f32
+    } else {
+        kern.mean_dmg
+    };
+    let max_norm = if kern.max_norm > 0 {
+        kern.max_norm as f32
+    } else {
+        kern.max_dmg as f32
+    };
+    let crit_frac = kern.p_crit.clamp(0.0, 1.0);
     let mut flags = MOVE_FLAG_USABLE;
     if ms.is_physical {
         flags |= MOVE_FLAG_PHYSICAL;

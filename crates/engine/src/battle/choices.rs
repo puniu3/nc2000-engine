@@ -35,6 +35,13 @@ impl Battle {
         }
         let parsed = ParsedChoice::parse(input)
             .map_err(|e| EngineError::InvalidChoice(format!("p{}: {e}", side_n + 1)))?;
+        if parsed.len() != 1 {
+            return Err(EngineError::InvalidChoice(format!(
+                "p{}: singles accepts exactly one choice component, got {}",
+                side_n + 1,
+                parsed.len()
+            )));
+        }
         self.submit_choice(dex, side_n, || input.to_owned(), |battle| {
             for part in &parsed {
                 match part {
@@ -93,9 +100,14 @@ impl Battle {
                 "p{}: no request pending for choice {:?}", side_n + 1, input()
             )));
         }
+        let prev_choice = self.sides[side_n].choice.clone();
         self.clear_choice(side_n);
-        choose(self)?;
+        if let Err(err) = choose(self) {
+            self.sides[side_n].choice = prev_choice;
+            return Err(err);
+        }
         if !self.is_choice_done(side_n) {
+            self.sides[side_n].choice = prev_choice;
             return Err(EngineError::InvalidChoice(format!(
                 "p{}: incomplete choice {:?}", side_n + 1, input()
             )));
@@ -291,16 +303,6 @@ impl Battle {
             }
         }
         if move_slot.is_none() {
-            // struggle chosen explicitly (not in move slots)
-            if move_id_str == "struggle" {
-                self.sides[side_n].choice.actions.push(ChosenAction::Move {
-                    pokemon,
-                    target_loc: 0,
-                    move_id,
-                    move_slot: None,
-                });
-                return Ok(());
-            }
             return Err(EngineError::InvalidChoice(format!(
                 "p{}: doesn't have {move_id_str}",
                 side_n + 1
@@ -325,9 +327,25 @@ impl Battle {
         if slot == 0 {
             return Err(EngineError::InvalidChoice("no move slot 0".into()));
         }
+        if self.sides[side_n].request_state() != Some(RequestKind::Move) {
+            return Err(EngineError::InvalidChoice(format!(
+                "p{}: move choice without move request",
+                side_n + 1
+            )));
+        }
         let pokemon = self
             .active_id(side_n)
             .ok_or_else(|| EngineError::InvalidChoice("no active pokemon".into()))?;
+        if let Some(locked_id) = self
+            .get_locked_move(dex, pokemon)
+            .or_else(|| self.get_semi_locked_move(dex, pokemon))
+        {
+            let max_slot = self.poke(pokemon).move_slots.len().max(1);
+            if (slot as usize) <= max_slot {
+                return self.choose_move_id(dex, side_n, &locked_id, None);
+            }
+            return Err(EngineError::InvalidChoice(format!("no move slot {slot}")));
+        }
         if let Some(enc_id) = self.castle_encore_disabled_move(dex, pokemon) {
             let idx = slot as usize - 1;
             let slots = &self.poke(pokemon).move_slots;
@@ -336,6 +354,12 @@ impl Battle {
             }
         }
         let moves = self.pokemon_choosable_moves(pokemon);
+        if moves.is_empty() {
+            if slot == 1 {
+                return self.choose_move_id(dex, side_n, "struggle", dex.moves.id("struggle"));
+            }
+            return Err(EngineError::InvalidChoice(format!("no move slot {slot}")));
+        }
         let idx = slot as usize - 1;
         if idx >= moves.len() {
             return Err(EngineError::InvalidChoice(format!("no move slot {slot}")));
