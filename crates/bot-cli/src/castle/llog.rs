@@ -581,6 +581,7 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             || clean.contains("ひきずりだされた");
 
         let mut block_moves: Vec<String> = Vec::new();
+        let mut first_move_start: Option<usize> = None;
         for bc in re_bold.captures_iter(block) {
             let b_norm = norm_jp(&bc[1]);
             if let Some(mid) = dict.moves_by_jp.get(&b_norm) {
@@ -595,7 +596,11 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
                         || suff.starts_with("の効果がきえた")
                         || suff.starts_with("の効果が消えた")
                         || suff.starts_with("の効果がなくなった"));
-                if !is_expiry {
+                let is_trainer_sendout = is_sendout && suff.starts_with("は");
+                if !is_expiry && !is_trainer_sendout {
+                    if first_move_start.is_none() {
+                        first_move_start = Some(start);
+                    }
                     block_moves.push(mid.clone());
                 }
             }
@@ -610,10 +615,63 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             }
         }
 
-        // 1. Switch / initial send-out / drag
+        let block_lines: Vec<String> = re_br
+            .split(block)
+            .map(|raw_line| {
+                strip_html_tags(raw_line)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // 1. Switch / initial send-out / drag (scoped to the specific sendout/drag-in line)
         if is_sendout || is_drag {
             let target_side = if is_drag { foe_idx } else { side_idx };
-            if let Some(slot) = find_explicit_slot(target_side, &clean) {
+            let target_text = if is_drag {
+                block_lines
+                    .iter()
+                    .find(|l| {
+                        l.contains("引きずり出された")
+                            || l.contains("ひきずりだされた")
+                            || l.contains("飛び出した")
+                            || l.contains("とびだした")
+                            || l.contains("出てきた")
+                            || l.contains("でてきた")
+                            || l.contains("を繰り出した")
+                            || l.contains("をくりだした")
+                    })
+                    .or_else(|| {
+                        block_lines.iter().find(|l| {
+                            l.contains("吹き飛ばされた") || l.contains("ふきとばされた")
+                        })
+                    })
+                    .map(String::as_str)
+                    .unwrap_or(clean.as_str())
+            } else {
+                let raw_line = block_lines
+                    .iter()
+                    .find(|l| {
+                        l.contains("を繰り出した")
+                            || l.contains("をくりだした")
+                            || l.contains("ゆけっ！")
+                            || l.contains("いけっ！")
+                            || l.contains("出てこい")
+                    })
+                    .map(String::as_str)
+                    .unwrap_or(clean.as_str());
+                // For ordinary switches like `スターミーを戻してカビゴンを繰り出した`,
+                // search only after the withdrawal delimiter so the outgoing mon is not matched.
+                raw_line
+                    .rsplit_once("戻して")
+                    .or_else(|| raw_line.rsplit_once("もどして"))
+                    .or_else(|| raw_line.rsplit_once("引っ込めて"))
+                    .or_else(|| raw_line.rsplit_once("ひっこめて"))
+                    .map(|(_, tail)| tail)
+                    .unwrap_or(raw_line)
+            };
+            if let Some(slot) = find_explicit_slot(target_side, target_text) {
                 set_active(
                     &mut info,
                     target_side,
@@ -628,6 +686,7 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
         let move_failed = clean.contains("しかしうまく決まらなかった")
             || clean.contains("うまくきまらなかった")
             || clean.contains("攻撃は外れた")
+            || clean.contains("攻撃ははずれた")
             || clean.contains("こうげきははずれた")
             || clean.contains("にはきかない")
             || clean.contains("には効かない")
@@ -637,9 +696,12 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             || clean.contains("まもりきった")
             || clean.contains("守りきった");
 
-        // 2. Move execution
+        // 2. Move execution (match actor only in text before `<B>move</B>`)
         if let Some(mv_id) = block_moves.first().cloned() {
-            let actor_slot = find_explicit_slot(side_idx, &clean)
+            let actor_prefix = first_move_start
+                .map(|pos| strip_html_tags(&block[..pos]))
+                .unwrap_or_default();
+            let actor_slot = find_explicit_slot(side_idx, &actor_prefix)
                 .or(info.sides[side_idx].active_slot);
             let foe_slot = info.sides[foe_idx].active_slot;
 
@@ -661,7 +723,16 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
                     info.sides[side_idx].mons[a_slot].charging = None;
                 }
                 info.sides[side_idx].mons[a_slot].must_recharge = false;
+                info.sides[side_idx].mons[a_slot].volatiles.remove("destinybond");
                 info.sides[side_idx].mons[a_slot].last_move = Some(mv_id.clone());
+                // NC2000 Destiny Bond expires after the foe's own move if the holder survives
+                if let Some(f_slot) = foe_slot {
+                    if !info.sides[foe_idx].mons[f_slot].fainted {
+                        info.sides[foe_idx].mons[f_slot]
+                            .volatiles
+                            .remove("destinybond");
+                    }
+                }
 
                 if !releasing_charge && mv_id != "struggle" {
                     *info.sides[side_idx].mons[a_slot]
@@ -932,19 +1003,14 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
         }
 
         // 3. Line-by-line status, boosts, faints, sleep ticks, items, side-condition expiry
-        for raw_line in re_br.split(block) {
-            let line_clean: String = strip_html_tags(raw_line)
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if line_clean.is_empty() {
-                continue;
-            }
-            let line_norm = norm_jp(&line_clean);
+        let first_move = block_moves.first().map(String::as_str);
+        let mut saw_self_damage_cue = false;
+        for line_clean in &block_lines {
+            let line_norm = norm_jp(line_clean);
 
             // Determine subject side/slot for this line.
             // Prefer currently active mons (never attribute to un-appeared mirror species),
-            // and for residual/self lines inside `side_idx`'s block prefer `side_idx` first.
+            // and disambiguate mirror matches using block ownership & faint/move context.
             let line_mentions_slot = |s: usize, slot: usize| -> bool {
                 side_species_sorted[s]
                     .iter()
@@ -958,10 +1024,100 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             let foe_active_match = info.sides[foe_idx]
                 .active_slot
                 .filter(|&slot| line_mentions_slot(foe_idx, slot));
-            let is_self_owned_cue = line_norm.contains("たべのこし")
+
+            let is_faint_line = line_clean.contains("たおれた") || line_clean.contains("倒れた");
+            let is_boost_up = line_clean.contains("あがった") || line_clean.contains("上がった");
+            let is_pure_self_status_move = matches!(
+                first_move,
+                Some(
+                    "bellydrum"
+                        | "swordsdance"
+                        | "curse"
+                        | "agility"
+                        | "growth"
+                        | "amnesia"
+                        | "barrier"
+                        | "acidarmor"
+                        | "meditate"
+                        | "sharpen"
+                        | "minimize"
+                        | "defensecurl"
+                        | "harden"
+                        | "withdraw"
+                        | "doubleteam"
+                        | "focusenergy"
+                        | "rest"
+                        | "substitute"
+                        | "recover"
+                        | "softboiled"
+                        | "milkdrink"
+                        | "moonlight"
+                        | "morningsun"
+                        | "synthesis"
+                )
+            );
+            let is_self_boost_move = is_pure_self_status_move
+                || matches!(
+                    first_move,
+                    Some("ancientpower" | "steelwing" | "metalclaw" | "rage")
+                );
+            let is_cant_sleep = line_clean.contains("ぐうぐう眠っている")
+                || line_clean.contains("ぐうぐうねむっている");
+            let is_cant_par = line_clean.contains("しびれて動けない")
+                || line_clean.contains("しびれてうごけない")
+                || line_clean.contains("痺れて動けない")
+                || line_clean.contains("痺れてうごけない");
+            let is_cant_frz = line_clean.contains("凍って動けない")
+                || line_clean.contains("こおってうごけない")
+                || line_clean.contains("凍っていて動けない")
+                || line_clean.contains("こおっていてうごけない")
+                || line_clean.contains("凍りついて動けない")
+                || line_clean.contains("こおりついてうごけない");
+            let is_cant_flinch = line_clean.contains("ひるんで動けない")
+                || line_clean.contains("怯んで動けない")
+                || line_clean.contains("ひるんで技が出せない")
+                || line_clean.contains("ひるんでわざがだせない")
+                || line_clean.contains("ひるんだ")
+                || line_clean.contains("怯んだ");
+            let is_cant_recharge =
+                line_clean.contains("反動で動けない") || line_clean.contains("はんどうでうごけない");
+            let is_cant_attract = line_clean.contains("メロメロで技が出せない")
+                || line_clean.contains("メロメロで技がだせない")
+                || line_clean.contains("メロメロで技がだせなかった")
+                || line_clean.contains("メロメロで技が出せなかった")
+                || line_clean.contains("メロメロでわざがだせない")
+                || line_clean.contains("メロメロで動けない");
+            let is_confusion_self_hit = line_clean.contains("わからず自分を攻撃")
+                || line_clean.contains("わからずじぶんをこうげき")
+                || line_clean.contains("自分を攻撃した")
+                || line_clean.contains("じぶんをこうげきした");
+            let is_cant_or_self_hit = is_cant_sleep
+                || is_cant_par
+                || is_cant_frz
+                || is_cant_flinch
+                || is_cant_recharge
+                || is_cant_attract
+                || is_confusion_self_hit;
+
+            if line_clean.contains("反動を")
+                || line_clean.contains("はんどうを")
+                || line_clean.contains("反動で")
+                || line_clean.contains("はんどうで")
+                || is_confusion_self_hit
+            {
+                saw_self_damage_cue = true;
+            }
+
+            let is_curse_self_spe_drop = first_move == Some("curse")
+                && (line_clean.contains("すばやさ") || line_clean.contains("素早さ"))
+                && (line_clean.contains("さがった") || line_clean.contains("下がった"));
+
+            let is_self_owned_cue = block_moves.is_empty()
+                || is_cant_or_self_hit
+                || line_norm.contains("たべのこし")
                 || line_norm.contains("せんせいのツメ")
-                || line_clean.contains("ぐうぐう眠っている")
-                || line_clean.contains("ぐうぐうねむっている")
+                || line_norm.contains("おうじゃのしるし")
+                || line_norm.contains("はかいのいでんし")
                 || line_clean.contains("毒のダメージ")
                 || line_clean.contains("どくのダメージ")
                 || line_clean.contains("やけどのダメージ")
@@ -970,8 +1126,31 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
                 || line_clean.contains("めをさました")
                 || line_clean.contains("氷が溶けた")
                 || line_clean.contains("氷がとけた")
-                || line_clean.contains("こおりがとけた");
-            let (subj_side, subj_slot) = if is_self_owned_cue {
+                || line_clean.contains("こおりがとけた")
+                || is_curse_self_spe_drop
+                || (is_boost_up && is_self_boost_move && first_move != Some("swagger"));
+
+            let (subj_side, subj_slot) =
+                if let (true, Some(own_s), Some(foe_s)) =
+                    (is_faint_line, own_active_match, foe_active_match)
+                {
+                    let own_already_fainted = info.sides[side_idx].mons[own_s].fainted;
+                    let foe_already_fainted = info.sides[foe_idx].mons[foe_s].fainted;
+                    if foe_already_fainted && !own_already_fainted {
+                        (side_idx, Some(own_s))
+                    } else if own_already_fainted && !foe_already_fainted {
+                        (foe_idx, Some(foe_s))
+                    } else if block_moves.is_empty()
+                        || move_failed
+                        || saw_self_damage_cue
+                        || is_pure_self_status_move
+                        || matches!(first_move, Some("explosion" | "selfdestruct"))
+                    {
+                        (side_idx, Some(own_s))
+                    } else {
+                        (foe_idx, Some(foe_s))
+                    }
+                } else if is_self_owned_cue {
                 if let Some(s) = own_active_match {
                     (side_idx, Some(s))
                 } else if let Some(s) = foe_active_match {
@@ -1006,10 +1185,21 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             let Some(slot) = subj_slot else {
                 continue;
             };
+            if is_cant_or_self_hit {
+                info.sides[subj_side].acted_this_turn = true;
+                info.sides[subj_side].pending_bp = false;
+                let m = &mut info.sides[subj_side].mons[slot];
+                m.locked = None;
+                m.charging = None;
+                m.volatiles.remove("destinybond");
+                if is_cant_recharge {
+                    m.must_recharge = false;
+                }
+            }
             let mon = &mut info.sides[subj_side].mons[slot];
 
             // Faint (also marks `turn_had_faint` for Castle Turn-Cut protection)
-            if line_clean.contains("たおれた") || line_clean.contains("倒れた") {
+            if is_faint_line {
                 mon.fainted = true;
                 mon.active = false;
                 mon.status = "fnt".to_string();
@@ -1031,12 +1221,33 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             }
 
             // Perish Song tick / count 0 & other EOT residual cues mark `upkeep_this_turn = true`
+            let is_leech_seed_eot = (line_clean.contains("やどりぎ")
+                || line_clean.contains("宿り木"))
+                && (line_clean.contains("吸い取")
+                    || line_clean.contains("すいと")
+                    || line_clean.contains("体力")
+                    || line_clean.contains("ダメージ"));
+            let is_nightmare_eot = (line_clean.contains("あくむ")
+                || line_clean.contains("悪夢"))
+                && (line_clean.contains("うなされ")
+                    || line_clean.contains("ダメージ")
+                    || line_clean.contains("体力"));
+            let is_bind_eot = block_moves.is_empty()
+                && (line_clean.contains("締め付けられて")
+                    || line_clean.contains("しめつけられて")
+                    || line_clean.contains("巻き付かれて")
+                    || line_clean.contains("まきつかれて")
+                    || line_clean.contains("からではさまれ")
+                    || ((line_clean.contains("炎の渦")
+                        || line_clean.contains("ほのおのうず")
+                        || line_clean.contains("うずしお")
+                        || line_clean.contains("渦潮"))
+                        && line_clean.contains("ダメージ")));
             if line_clean.contains("ほろびのカウント")
                 || line_clean.contains("滅びのカウント")
-                || line_clean.contains("やどりぎ")
-                || line_clean.contains("宿り木")
-                || line_clean.contains("あくむ")
-                || line_clean.contains("悪夢")
+                || is_leech_seed_eot
+                || is_nightmare_eot
+                || is_bind_eot
                 || line_clean.contains("のろいで体力")
                 || line_clean.contains("呪いで体力")
                 || line_clean.contains("砂嵐が襲う")
@@ -1077,8 +1288,7 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
             }
 
             // Sleep turn counter
-            if line_clean.contains("ぐうぐう眠っている") || line_clean.contains("ぐうぐうねむっている")
-            {
+            if is_cant_sleep {
                 mon.status = "slp".to_string();
                 mon.slept += 1;
             }
@@ -1093,11 +1303,19 @@ pub fn parse_llog_html(html: &str, preview_sides: &[Vec<PreviewMonInfo>; 2]) -> 
                     || line_norm.contains("最大まで")
                 {
                     12
-                } else if line_norm.contains("ぐぐーん") || line_norm.contains("ぐーん") {
+                } else if line_norm.contains("ぐぐーん")
+                    || line_norm.contains("ぐーん")
+                    || line_norm.contains("ぐ〜ん")
+                    || line_norm.contains("ぐ～ん")
+                {
                     2
                 } else if line_clean.contains("あがった") || line_clean.contains("上がった") {
                     1
-                } else if line_norm.contains("がくっと") || line_norm.contains("がくーん") {
+                } else if line_norm.contains("がくっと")
+                    || line_norm.contains("がくーん")
+                    || line_norm.contains("がく〜ん")
+                    || line_norm.contains("がく～ん")
+                {
                     -2
                 } else {
                     -1
@@ -1311,7 +1529,13 @@ fn set_active(
                 ));
             }
             old_mon.clear_on_exit();
-            // Clear or transfer sourced traps/binds/attract from both sides
+            // Clear or transfer sourced traps/binds/attract from both sides,
+            // and clear foe's Destiny Bond on switch-out (NC2000 rule).
+            if let Some(foe_active) = info.sides[1 - side_idx].active_slot {
+                if let Some(foe_mon) = info.sides[1 - side_idx].mons.get_mut(foe_active) {
+                    foe_mon.volatiles.remove("destinybond");
+                }
+            }
             for s in 0..2 {
                 for m in &mut info.sides[s].mons {
                     if bp {

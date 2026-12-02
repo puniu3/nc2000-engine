@@ -510,3 +510,233 @@ fn baton_pass_from_picked_duplicate_keeps_trap_source_in_the_picked_party() {
         "only the picked Umbreon can be the source of Mean Look"
     );
 }
+
+#[test]
+fn damaging_move_with_optional_self_boost_faints_the_mirror_target() {
+    for side in 0..2 {
+        let mut board = Board::new(side, OWN);
+        board.preview[1 - side] = roster(OWN);
+        let align = ["left", "right"][side];
+        let history = format!(
+            "<P ALIGN=left>ミュウを繰り出した</P><P ALIGN=right>ミュウを繰り出した</P>
+             <HR><P ALIGN={align}>ミュウの<B>げんしのちから</B>！<BR>ミュウは倒れた！</P>"
+        );
+        let log = parse_llog_html(&history, &board.preview);
+        assert_eq!(log.sides[side].last_move.as_deref(), Some("ancientpower"));
+        assert_eq!(
+            (
+                log.sides[side].fainted_this_turn,
+                log.sides[1 - side].fainted_this_turn
+            ),
+            (None, Some(3)),
+            "attacker side {side}"
+        );
+        assert!(!log.sides[side].mons[3].fainted);
+    }
+}
+
+#[test]
+fn recharge_with_pdat_allows_only_auto_until_the_recharge_turn_is_spent() {
+    let mut board = Board::new(0, OWN);
+    board.sets[3].moves = vec!["Hyper Beam".into(), "Rest".into()];
+    let history = "<P ALIGN=left>ミュウを繰り出した</P><P ALIGN=right>ブラッキーを繰り出した</P>
+        <HR><P ALIGN=left>ミュウの<B>はかいこうせん</B></P><HR>";
+    let pd = parse_pdat_html(
+        "<tr><td>50</td><td>ミュウ</td><td>150/200</td><td></td>
+        <td>はかいこうせん (7)</td><td>ねむる (12)</td><td></td><td></td><td></td></tr>",
+    );
+    assert_eq!(pd.mons[0].moves.len(), 2);
+    let dex = load_dex();
+    let log = parse_llog_html(history, &board.preview);
+    let bt = parse_battle_turn_html("<select name=MOVE><option value=A>自動</select>");
+    let spec = board.position(&bt, Some(&pd), &log, false, false);
+    let request = Request::parse(&dex, &spec.request_json(&dex).unwrap()).unwrap();
+    assert_eq!(request.legal_inputs(), ["move recharge"]);
+
+    let next = format!("{history}<P ALIGN=left>ミュウは反動で動けない</P><HR>");
+    let log = parse_llog_html(&next, &board.preview);
+    let bt = parse_battle_turn_html("<select name=MOVE><option value=W2>ねむる [9]<option value=C1>ピカチュウ [130/130]<option value=C2>カビゴン [200/200]</select>");
+    let spec = board.position(&bt, Some(&pd), &log, false, false);
+    assert!(!spec.sides[0].mons[3].must_recharge);
+    let req = Request::parse(&dex, &spec.request_json(&dex).unwrap()).unwrap();
+    assert_eq!(req.legal_inputs(), ["move rest", "switch 2", "switch 3"]);
+    assert_eq!(
+        req.active_moves.iter().find(|m| m.id == "rest").unwrap().pp,
+        Some(9)
+    );
+}
+
+#[test]
+fn auto_struggle_with_one_disabled_move_and_remaining_pp() {
+    let mut board = Board::new(0, OWN);
+    board.sets[3].moves = vec!["Psychic".into()];
+    let log = parse_llog_html(
+        "<P ALIGN=left>ミュウを繰り出した</P><P ALIGN=right>ゲンガーを繰り出した</P>
+         <HR><P ALIGN=left>ミュウの<B>サイコキネシス</B></P>
+         <P ALIGN=right>ゲンガーの<B>かなしばり</B></P><HR>",
+        &board.preview,
+    );
+    assert_eq!(
+        log.sides[0].mons[3].volatiles["disable"]
+            .move_key
+            .as_deref(),
+        Some("psychic")
+    );
+    let bt = parse_battle_turn_html(
+        "<select name=MOVE><option value=A>わるあがき
+        <option value=C1>ピカチュウ [130/130]<option value=C2>カビゴン [200/200]</select>",
+    );
+    let pd = parse_pdat_html(
+        "<tr><td>50</td><td>ミュウ</td><td>200/200</td><td></td>
+        <td>サイコキネシス (9)</td><td></td><td></td><td></td><td></td></tr>",
+    );
+    let spec = board.position(&bt, Some(&pd), &log, false, false);
+    let dex = load_dex();
+    let req = Request::parse(&dex, &spec.request_json(&dex).unwrap()).unwrap();
+    assert_eq!(
+        req.legal_inputs(),
+        ["move struggle", "switch 2", "switch 3"]
+    );
+}
+
+#[test]
+fn transformed_move_resolves_to_current_castle_slot_after_reordering() {
+    let mut board = Board::new(0, OWN);
+    board.sets[3].moves = vec!["Transform".into(), "Rest".into()];
+    let log = parse_llog_html(
+        "<P ALIGN=left>ミュウを繰り出した</P><P ALIGN=right>ゲンガーを繰り出した</P>
+         <HR><P ALIGN=left>ミュウの<B>へんしん</B>！<BR>ミュウはゲンガーに変身した！</P><HR>",
+        &board.preview,
+    );
+    let bt = parse_battle_turn_html(
+        "<select name=MOVE><option value=W1>ねむる [5]
+        <option value=W2>シャドーボール [5]</select>",
+    );
+    let spec = board.position(&bt, None, &log, false, false);
+    let dex = load_dex();
+    let req = Request::parse(&dex, &spec.request_json(&dex).unwrap()).unwrap();
+    assert!(req.legal_inputs().contains(&"move rest".to_owned()));
+    let mapped = resolve_legal_pbs_option(
+        Some("move rest"),
+        None,
+        &spec,
+        &PICK,
+        &bt.options,
+        &board.sets,
+        false,
+        &mut SmallRng::new(1),
+    );
+    assert_eq!(mapped.value, "W1", "W2 submits Shadow Ball");
+}
+
+#[test]
+fn whirlwind_tracks_incoming_foe_even_when_outgoing_name_matches_own_bench() {
+    let mut own = OWN;
+    own[1] = "Cloyster";
+    let board = Board::new(0, own);
+    let log = parse_llog_html(
+        "<P ALIGN=left>ミュウを繰り出した</P><P ALIGN=right>パルシェンを繰り出した</P>
+         <HR><P ALIGN=left>ミュウの<B>ふきとばし</B>！<BR>パルシェンは吹き飛ばされた！
+         <BR>ゲンガーが飛び出した！</P>",
+        &board.preview,
+    );
+    assert_eq!(log.sides[0].active_slot, Some(3));
+    assert_eq!(log.sides[0].mons[3].last_move.as_deref(), Some("whirlwind"));
+    assert!(!log.sides[0].mons[1].appeared);
+    assert_eq!(log.sides[1].active_slot, Some(4));
+}
+
+#[test]
+fn leech_seed_application_and_residual_are_distinct_upkeep_boundaries() {
+    let board = Board::new(0, OWN);
+    let applied = "<P ALIGN=left>ミュウを繰り出した</P><P ALIGN=right>ゲンガーを繰り出した</P>
+        <HR><P ALIGN=left>ミュウの<B>やどりぎのタネ</B>！<BR>ゲンガーにタネをうえつけた！</P>";
+    let log = parse_llog_html(applied, &board.preview);
+    assert_eq!(log.sides[0].last_move.as_deref(), Some("leechseed"));
+    assert!(!log.upkeep_this_turn);
+    let residual = format!("{applied}<P ALIGN=right>ゲンガーはやどりぎに体力を吸い取られた！</P>");
+    assert!(parse_llog_html(&residual, &board.preview).upkeep_this_turn);
+}
+
+#[test]
+fn dropped_post_response_rechecks_room_and_retries_unchanged_input_once() {
+    use clap::Parser;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback fixture");
+    let room = format!("http://{}/PS.cgi", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut room_gets = 0;
+        let mut actions = Vec::new();
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("Content-Length: ") {
+                    length = n.parse().unwrap();
+                }
+            }
+            if request.starts_with("POST /PS.cgi ") {
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                actions.push(String::from_utf8(body).unwrap());
+                // Orderly EOF after consuming the whole POST, before any response bytes.
+                continue;
+            }
+            let html = if request.starts_with("GET /PS.cgi ") {
+                room_gets += 1;
+                if room_gets == 4 {
+                    "PS.CGI?ACTION=END"
+                } else {
+                    "<input name=ACTION value=INPUT><input name=NOW value=3><select name=MOVE><option value=W1>Rest [8]</select>"
+                }
+            } else {
+                "" // PDAT and LLOG are optional for this resumed match.
+            };
+            write!(
+                socket,
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{html}",
+                html.len()
+            )
+            .unwrap();
+            if room_gets == 4 {
+                break;
+            }
+        }
+        actions
+    });
+    let cli = crate::Cli::try_parse_from([
+        "nc2000-bot",
+        "castle",
+        "--room",
+        room.as_str(),
+        "--poll-ms",
+        "250",
+        "--random",
+        "--no-human-delay",
+        "--quiet",
+        "--seed",
+        "1",
+    ])
+    .unwrap();
+    let crate::Command::Castle(args) = cli.command else {
+        unreachable!()
+    };
+    super::run(args).unwrap();
+    let actions = server.join().unwrap();
+    assert_eq!(
+        actions.len(),
+        2,
+        "expected initial POST and exactly one retry: {actions:?}"
+    );
+    assert_eq!(actions[0], actions[1]);
+    assert!(actions[0].contains("ACTION=INPUT") && actions[0].contains("MOVE=W1"));
+}

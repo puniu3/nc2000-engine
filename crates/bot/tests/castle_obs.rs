@@ -1868,3 +1868,26 @@ fn castle_legality_cache_separates_team_size_and_same_id_mutations() {
     assert_eq!(Belief::new(&dex, &legal_pool, &obs6).pool_candidate_count(), 1);
     assert_eq!(Belief::new(&dex, &illegal_pool, &obs6).pool_candidate_count(), 0);
 }
+
+#[test]
+fn castle_scaled_hp_on_a_large_opponent_is_not_exact_maxhp() {
+    let dex = load_dex();
+    let set = make_set("Snorlax", 55, "Leftovers", &["Body Slam"]);
+    let mon = serde_json::json!({
+        "species": "Snorlax", "level": 55, "active": true, "appeared": true,
+        "appear_count": 1, "hp_num": 100, "hp_den": 100
+    });
+    let side = serde_json::json!({"active": 0, "party": [0], "mons": [mon]});
+    let mut spec = PositionSpec::parse(&serde_json::json!({
+        "schema": "nc2000-position-v1", "ruleset": "castle-free", "side": 0,
+        "turn": 1, "own_sets": [set], "sides": [side, side]
+    }).to_string()).unwrap();
+    // The same healthy Snorlax shown at full HP via three supported denominators.
+    for (den, expected) in [(292, Some(292)), (100, None), (48, None)] {
+        spec.sides[1].mons[0].hp_num = den;
+        spec.sides[1].mons[0].hp_den = den;
+        spec.check().unwrap();
+        let obs = Observer::from_position(&dex, &spec).unwrap();
+        assert_eq!(obs.mons()[0].observed_maxhp, expected, "denominator {den}");
+    }
+}

@@ -454,6 +454,7 @@ fn play_one_game(
     let mut host_wait_started: Option<Instant> = None;
     let mut unknown_streak: u32 = 0;
     let mut last_submitted_key: Option<String> = None;
+    let mut pending_post_retry: Option<(String, String)> = None;
 
     let report_entry = |ctx: &GameRunCtx<'_>, sent: &mut bool, status: &str, reason: &str| {
         if *sent {
@@ -567,7 +568,7 @@ fn play_one_game(
 
         match page.kind {
             PageKind::Finished { ref reason } => {
-                if !entered_room && reason == "match_end_page" {
+                if !entered_room && decisions == 0 && reason == "match_end_page" {
                     res = http.get(&format!("{}?ACTION=TITLE", ctx.room_url))?;
                     continue;
                 }
@@ -744,7 +745,7 @@ fn play_one_game(
                     my_side = Some(1);
                     entered_room = true;
                     entry_attempts += 1;
-                    res = http.post_form(
+                    res = match http.post_form(
                         ctx.room_url,
                         &[
                             ("ACTION", "ENTORY"),
@@ -752,7 +753,18 @@ fn play_one_game(
                             ("PASS", &ctx.args.pass),
                         ],
                         1,
-                    )?;
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            ctx.log_anomaly(
+                                &match_id,
+                                "POST_RESPONSE_ERROR_RECOVERING",
+                                json!({ "action_type": "ENTORY_JOIN", "error": e }),
+                            );
+                            std::thread::sleep(poll_dur);
+                            http.get(ctx.room_url)?
+                        }
+                    };
                     continue;
                 } else {
                     if ctx.args.mode == "join" {
@@ -808,7 +820,7 @@ fn play_one_game(
                     host_wait_started.get_or_insert_with(Instant::now);
                     let lturn_s = ctx.args.lturn.to_string();
                     let tlimit_s = ctx.args.tlimit.to_string();
-                    res = http.post_form(
+                    res = match http.post_form(
                         ctx.room_url,
                         &[
                             ("ACTION", "ENTORY"),
@@ -819,7 +831,18 @@ fn play_one_game(
                             ("TLIMIT", &tlimit_s),
                         ],
                         1,
-                    )?;
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            ctx.log_anomaly(
+                                &match_id,
+                                "POST_RESPONSE_ERROR_RECOVERING",
+                                json!({ "action_type": "ENTORY_HOST", "error": e }),
+                            );
+                            std::thread::sleep(poll_dur);
+                            http.get(ctx.room_url)?
+                        }
+                    };
                     continue;
                 }
             }
@@ -1038,7 +1061,7 @@ fn play_one_game(
                 let sente = (picked[0] + 1).to_string();
                 let p1_key = format!("P{}", picked[1] + 1);
                 let p2_key = format!("P{}", picked[2] + 1);
-                res = http.post_form(
+                res = match http.post_form(
                     ctx.room_url,
                     &[
                         ("ACTION", "CHECK"),
@@ -1047,7 +1070,18 @@ fn play_one_game(
                         (&p2_key, "1"),
                     ],
                     1,
-                )?;
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        ctx.log_anomaly(
+                            &match_id,
+                            "POST_RESPONSE_ERROR_RECOVERING",
+                            json!({ "action_type": "CHECK", "error": e }),
+                        );
+                        std::thread::sleep(poll_dur);
+                        http.get(ctx.room_url)?
+                    }
+                };
                 continue;
             }
 
@@ -1056,7 +1090,7 @@ fn play_one_game(
                 let sente = (picked[0] + 1).to_string();
                 let p1_key = format!("P{}", picked[1] + 1);
                 let p2_key = format!("P{}", picked[2] + 1);
-                res = http.post_form(
+                res = match http.post_form(
                     ctx.room_url,
                     &[
                         ("ACTION", "SELECT"),
@@ -1065,7 +1099,18 @@ fn play_one_game(
                         (&p2_key, "1"),
                     ],
                     1,
-                )?;
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        ctx.log_anomaly(
+                            &match_id,
+                            "POST_RESPONSE_ERROR_RECOVERING",
+                            json!({ "action_type": "SELECT", "error": e }),
+                        );
+                        std::thread::sleep(poll_dur);
+                        http.get(ctx.room_url)?
+                    }
+                };
                 continue;
             }
 
@@ -1081,6 +1126,7 @@ fn play_one_game(
             }
 
             PageKind::BattleInput | PageKind::BattleChange | PageKind::BattleBatonn => {
+                entered_room = true;
                 let is_baton = matches!(page.kind, PageKind::BattleBatonn);
                 let is_force_switch = !matches!(page.kind, PageKind::BattleInput);
                 let action_type = if is_baton {
@@ -1106,6 +1152,36 @@ fn play_one_game(
                     std::thread::sleep(poll_dur);
                     res = http.get(ctx.room_url)?;
                     continue;
+                }
+                if let Some((retry_key, retry_val)) = pending_post_retry.take() {
+                    if retry_key == submit_key {
+                        last_submitted_key = Some(submit_key);
+                        res = match http.post_form(
+                            ctx.room_url,
+                            &[
+                                ("ACTION", action_type),
+                                ("MOVE", &retry_val),
+                                ("NOW", &bt.now_val),
+                            ],
+                            1,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                ctx.log_anomaly(
+                                    &match_id,
+                                    "POST_RETRY_ERROR_RECOVERING",
+                                    json!({
+                                        "action_type": action_type,
+                                        "submitted_value": retry_val,
+                                        "error": e,
+                                    }),
+                                );
+                                std::thread::sleep(poll_dur);
+                                http.get(ctx.room_url)?
+                            }
+                        };
+                        continue;
+                    }
                 }
 
                 let raw_now: u16 = bt.now_val.parse().unwrap_or(0);
@@ -1316,9 +1392,8 @@ fn play_one_game(
                     let _ = append_jsonl(path, &row);
                 }
 
-                last_submitted_key = Some(submit_key);
                 let _ = parsed_llog.take();
-                res = http.post_form(
+                res = match http.post_form(
                     ctx.room_url,
                     &[
                         ("ACTION", action_type),
@@ -1326,7 +1401,33 @@ fn play_one_game(
                         ("NOW", &bt.now_val),
                     ],
                     1,
-                )?;
+                ) {
+                    Ok(r) => {
+                        last_submitted_key = Some(submit_key);
+                        pending_post_retry = None;
+                        r
+                    }
+                    Err(e) => {
+                        ctx.log_anomaly(
+                            &match_id,
+                            "POST_RESPONSE_ERROR_RECOVERING",
+                            json!({
+                                "turn": turn_num,
+                                "action_type": action_type,
+                                "submitted_value": resolved.value,
+                                "error": e,
+                            }),
+                        );
+                        ctx.log(&format!(
+                            "POST {action_type} response error ({e}); re-fetching room state via GET."
+                        ));
+                        // Cache the exact submitted value for at most 1 retry if re-GET proves the
+                        // server still serves the exact same actionable form (never re-search).
+                        pending_post_retry = Some((submit_key, resolved.value.clone()));
+                        std::thread::sleep(poll_dur);
+                        http.get(ctx.room_url)?
+                    }
+                };
                 continue;
             }
 

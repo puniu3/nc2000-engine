@@ -162,6 +162,9 @@ impl PbsHttpClient {
         stream
             .read_to_end(&mut raw)
             .map_err(|e| format!("read response: {e}"))?;
+        if raw.is_empty() {
+            return Err("empty HTTP response".to_string());
+        }
 
         let (head_bytes, body_bytes) = if let Some(idx) = find_subslice(&raw, b"\r\n\r\n") {
             (&raw[..idx], &raw[idx + 4..])
@@ -181,6 +184,7 @@ impl PbsHttpClient {
             .unwrap_or(200);
 
         let mut location = String::new();
+        let mut content_length: Option<usize> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim().to_ascii_lowercase();
@@ -189,7 +193,20 @@ impl PbsHttpClient {
                     self.ingest_set_cookie(val);
                 } else if kl == "location" {
                     location = val.to_string();
+                } else if kl == "content-length" {
+                    if let Ok(n) = val.parse::<usize>() {
+                        content_length = Some(n);
+                    }
                 }
+            }
+        }
+        if let Some(expected) = content_length {
+            if body_bytes.len() < expected {
+                return Err(format!(
+                    "truncated HTTP response ({}/{} bytes)",
+                    body_bytes.len(),
+                    expected
+                ));
             }
         }
 

@@ -296,17 +296,21 @@ class ThinCastleDiscordBot {
     matchState.child = child;
 
     let entryReplied = false;
+    let entryReplyPromise = Promise.resolve();
     let matchSummary = null;
 
-    const respondEntry = async (status, reason) => {
-      if (entryReplied) return;
+    const respondEntry = (status, reason) => {
+      if (entryReplied) return entryReplyPromise;
       entryReplied = true;
       this.log(`Castle entry_status=${status} reason=${reason || 'none'}`);
-      if (status === 'success') {
-        await this.sendChannelMessage(channelId, `${this.config.roomEnterGreetText}\n${K_ROOM_LINK}`);
-      } else {
-        await this.sendChannelMessage(channelId, '現在部屋が利用できません');
-      }
+      entryReplyPromise = (async () => {
+        if (status === 'success') {
+          await this.sendChannelMessage(channelId, `${this.config.roomEnterGreetText}\n${K_ROOM_LINK}`);
+        } else {
+          await this.sendChannelMessage(channelId, '現在部屋が利用できません');
+        }
+      })();
+      return entryReplyPromise;
     };
 
     const rl = readline.createInterface({ input: child.stdout });
@@ -327,6 +331,8 @@ class ThinCastleDiscordBot {
     child.stderr.on('data', chunk => process.stderr.write(chunk));
 
     child.on('error', err => {
+      rl.close();
+      if (this.activeMatch === matchState) this.activeMatch = null;
       this.log(`nc2000-bot process error: ${err.message}`);
       void respondEntry('failed', 'process_error');
     });
@@ -336,6 +342,8 @@ class ThinCastleDiscordBot {
       if (this.activeMatch === matchState) this.activeMatch = null;
       if (!entryReplied) {
         await respondEntry('failed', 'process_closed_before_entry');
+      } else {
+        await entryReplyPromise;
       }
       const decisions = matchSummary?.decisions ?? 0;
       const timedOut = Boolean(matchSummary?.timed_out);

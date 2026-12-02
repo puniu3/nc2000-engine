@@ -469,23 +469,136 @@ pub fn build_position_spec(
             status = "fnt".to_string();
         }
 
-        // Override own active PP directly from `<select Name="MOVE">` options when available
-        if is_active {
+        // Reconcile own active PP & disabled/locked moves directly with `<select Name="MOVE">`
+        if is_active && !is_force_switch {
             if let Some(bt) = battle_turn {
                 let move_opts: Vec<&PbsOption> = bt
                     .options
                     .iter()
                     .filter(|o| o.kind == OptionKind::Move)
                     .collect();
-                if !move_opts.is_empty() && pp_rows.is_empty() {
-                    for opt in move_opts {
-                        if let Some(mid) = &opt.move_id {
-                            pp_rows.push(PpSpec {
-                                move_key: mid.clone(),
-                                pp: opt.pp,
+                let has_auto = bt.options.iter().any(|o| o.kind == OptionKind::Auto);
+                let has_llog_lock = llog_mon.is_some_and(|lm| {
+                    lm.must_recharge
+                        || lm.charging.is_some()
+                        || lm.locked.is_some()
+                        || lm.volatiles.contains_key("bide")
+                });
+                let plain_id = |k: &str| {
+                    let id = toid(k);
+                    if id.starts_with("hiddenpower") {
+                        "hiddenpower".to_string()
+                    } else {
+                        id
+                    }
+                };
+                let form_has_unseen_move = move_opts.iter().any(|opt| {
+                    opt.move_id.as_deref().is_some_and(|mid| {
+                        let p = plain_id(mid);
+                        !pp_rows.iter().any(|r| plain_id(&r.move_key) == p)
+                    })
+                });
+
+                if move_opts.is_empty() && has_auto {
+                    if has_llog_lock {
+                        // Let PositionSpec::own_move_rows() emit the locked/charging/recharge move
+                        // and activate `inferred_lock_trap`.
+                        pp_rows.clear();
+                    } else {
+                        let encored_move = llog_mon.and_then(|lm| {
+                            lm.volatiles
+                                .get("encore")
+                                .and_then(|v| v.move_key.as_deref())
+                                .map(toid)
+                        });
+                        let disabled_move = llog_mon.and_then(|lm| {
+                            lm.volatiles
+                                .get("disable")
+                                .and_then(|v| v.move_key.as_deref())
+                                .map(toid)
+                        });
+                        let encore_not_disabled = encored_move
+                            .as_deref()
+                            .is_some_and(|em| disabled_move.as_deref() != Some(em));
+                        if encore_not_disabled && pp_rows.is_empty() {
+                            // Leave `pp_rows` empty so PositionSpec::own_move_rows() applies
+                            // Encore + LLOG use counts from `own_sets` (and falls back to Struggle at 0 PP).
+                        } else if let (true, Some(em)) = (
+                            encore_not_disabled
+                                && encored_move.as_deref().is_some_and(|em| {
+                                    pp_rows
+                                        .iter()
+                                        .any(|r| toid(&r.move_key) == em && r.pp != Some(0))
+                                }),
+                            encored_move.as_deref(),
+                        ) {
+                            for row in &mut pp_rows {
+                                if toid(&row.move_key) != em {
+                                    row.disabled = true;
+                                }
+                            }
+                        } else {
+                            // Castle omitted all W1..W4 options and offered only `Value="A"`
+                            // with no active lock/encore (e.g., 0 PP or last move Disabled) -> Struggle.
+                            pp_rows = vec![PpSpec {
+                                move_key: "struggle".to_string(),
+                                pp: None,
                                 maxpp: None,
-                                disabled: opt.pp == Some(0),
-                            });
+                                disabled: false,
+                            }];
+                        }
+                    }
+                } else if !move_opts.is_empty() {
+                    if pp_rows.is_empty() || form_has_unseen_move {
+                        // Adopt live `<select Name="MOVE">` options directly when PDAT is missing
+                        // or differs from the active moveset (Transform / Mimic / Sketch).
+                        pp_rows = move_opts
+                            .iter()
+                            .filter_map(|opt| {
+                                opt.move_id.as_ref().map(|mid| PpSpec {
+                                    move_key: mid.clone(),
+                                    pp: opt.pp,
+                                    maxpp: None,
+                                    disabled: opt.pp == Some(0),
+                                })
+                            })
+                            .collect();
+                    } else {
+                        for (idx, row) in pp_rows.iter_mut().enumerate() {
+                            let row_plain = plain_id(&row.move_key);
+                            let matched = move_opts
+                                .iter()
+                                .copied()
+                                .find(|o| {
+                                    o.slot_index == idx + 1
+                                        && o.move_id
+                                            .as_deref()
+                                            .is_none_or(|m| plain_id(m) == row_plain)
+                                })
+                                .or_else(|| {
+                                    move_opts.iter().copied().find(|o| {
+                                        o.move_id
+                                            .as_deref()
+                                            .is_some_and(|m| plain_id(m) == row_plain)
+                                    })
+                                });
+                            if let Some(opt) = matched {
+                                if opt.pp.is_some() {
+                                    row.pp = opt.pp;
+                                }
+                                row.disabled = opt.pp == Some(0);
+                            } else {
+                                // Castle omitted this move from `<select Name="MOVE">` (Encore/Disable)
+                                row.disabled = true;
+                            }
+                        }
+                        if has_auto && pp_rows.iter().all(|r| r.disabled || r.pp == Some(0)) {
+                            pp_rows = vec![PpSpec {
+                                move_key: "struggle".to_string(),
+                                pp: None,
+                                maxpp: None,
+                                disabled: false,
+                            }];
                         }
                     }
                 }
@@ -1000,10 +1113,13 @@ fn map_choice_to_option(
                 id == move_arg || (id.starts_with("hiddenpower") && base_arg == "hiddenpower")
             }) {
                 let want = format!("W{}", m_idx + 1);
-                if let Some(opt) = options
-                    .iter()
-                    .find(|o| o.value == want && o.pp.map(|p| p > 0).unwrap_or(true))
-                {
+                if let Some(opt) = options.iter().find(|o| {
+                    o.value == want
+                        && o.pp.map(|p| p > 0).unwrap_or(true)
+                        && o.move_id
+                            .as_deref()
+                            .is_none_or(|m| m == move_arg || m == base_arg)
+                }) {
                     return Some((opt.value.clone(), "move-slot"));
                 }
             }

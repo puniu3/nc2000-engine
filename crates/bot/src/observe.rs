@@ -325,8 +325,17 @@ impl Observer {
                     revealed.push(id);
                 }
             }
+            let base_hp = dex.species.get(species).base_stats.hp;
+            let min_possible_maxhp = crate::hp_evidence::calc_maxhp(base_hp, m.level, 0, 0);
+            let max_possible_maxhp = crate::hp_evidence::calc_maxhp(base_hp, m.level, 15, 63);
+            let den_is_plausible_maxhp =
+                m.hp_den >= min_possible_maxhp && m.hp_den <= max_possible_maxhp;
+            let is_scaled_placeholder = (m.hp_den == crate::import::HP_DEN_PERCENT
+                || m.hp_den == crate::import::HP_DEN_PIXELS)
+                && !den_is_plausible_maxhp;
             let observed_maxhp = if !m.fainted
                 && m.hp_den > 0
+                && !is_scaled_placeholder
                 && ((is_castle && m.appeared)
                     || (m.hp_den != crate::import::HP_DEN_PERCENT
                         && m.hp_den != crate::import::HP_DEN_PIXELS))
