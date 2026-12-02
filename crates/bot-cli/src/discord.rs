@@ -3,6 +3,7 @@
 //! Replaces the Node.js `pbs-discord-bot.thin.js` adapter completely: zero Node.js,
 //! zero `npm install ws`, zero subprocess NDJSON contract drift.
 
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -22,7 +23,12 @@ use crate::logger::safe_eprintln;
 use crate::runtime::ServiceControl;
 
 const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg";
+/// Non-privileged intents: `GUILDS` (1 << 0) for managed bot role discovery via
+/// `GUILD_CREATE` / `GUILD_ROLE_*` and `GUILD_MESSAGES` (1 << 9) for `MESSAGE_CREATE`.
+pub const DISCORD_GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 9);
 const DISCORD_REST_TIMEOUT_SECS: u64 = 10;
+const DISCORD_REST_ROLES_TIMEOUT_SECS: u64 = 5;
+const DISCORD_REST_ROLES_RETRY_COOLDOWN_SECS: u64 = 60;
 const DISCORD_REST_MAX_ATTEMPTS: usize = 3;
 const RECONNECT_BASE_MS: u64 = 5_000;
 const RECONNECT_MAX_MS: u64 = 60_000;
@@ -77,9 +83,152 @@ pub fn room_title_link(room: &str) -> String {
     }
 }
 
+/// Returns `true` when `role` is the Discord-managed integration role owned
+/// exclusively by `bot_user_id` (`tags.bot_id == bot_user_id`).
+pub fn is_bot_managed_role(role: &Value, bot_user_id: &str) -> bool {
+    if bot_user_id.is_empty() {
+        return false;
+    }
+    if role.get("managed").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    role.get("tags")
+        .and_then(|t| t.get("bot_id"))
+        .and_then(Value::as_str)
+        == Some(bot_user_id)
+}
+
+/// Tracks Discord-managed bot role IDs (`tags.bot_id == bot_user_id`) per guild
+/// so role mentions (`<@&ROLE_ID>`) targeting the bot's auto-created role are
+/// recognized without matching unrelated guild roles.
+#[derive(Debug, Default, Clone)]
+pub struct BotRoleCache {
+    by_guild: HashMap<String, HashSet<String>>,
+}
+
+impl BotRoleCache {
+    pub fn clear(&mut self) {
+        self.by_guild.clear();
+    }
+
+    pub fn has_guild(&self, guild_id: &str) -> bool {
+        self.by_guild.contains_key(guild_id)
+    }
+
+    /// Replace the cached managed bot role set for `guild_id` from a full `roles` array.
+    pub fn apply_guild_roles(
+        &mut self,
+        guild_id: &str,
+        roles: &[Value],
+        bot_user_id: &str,
+    ) -> Vec<String> {
+        if guild_id.is_empty() || bot_user_id.is_empty() {
+            return Vec::new();
+        }
+        let mut set = HashSet::new();
+        for role in roles {
+            if is_bot_managed_role(role, bot_user_id) {
+                if let Some(id) = role.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        set.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        let mut found: Vec<String> = set.iter().cloned().collect();
+        found.sort();
+        self.by_guild.insert(guild_id.to_string(), set);
+        found
+    }
+
+    /// Apply a `GUILD_CREATE` dispatch payload.
+    pub fn apply_guild_create(&mut self, guild: &Value, bot_user_id: &str) -> Vec<String> {
+        if guild.get("unavailable").and_then(Value::as_bool) == Some(true) {
+            return Vec::new();
+        }
+        let Some(guild_id) = guild.get("id").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let Some(roles) = guild.get("roles").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        self.apply_guild_roles(guild_id, roles, bot_user_id)
+    }
+
+    /// Apply a `GUILD_ROLE_CREATE` or `GUILD_ROLE_UPDATE` dispatch payload.
+    pub fn apply_guild_role_upsert(&mut self, payload: &Value, bot_user_id: &str) {
+        let Some(guild_id) = payload.get("guild_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(role) = payload.get("role") else {
+            return;
+        };
+        let Some(role_id) = role.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        if guild_id.is_empty() || role_id.is_empty() {
+            return;
+        }
+        if is_bot_managed_role(role, bot_user_id) {
+            self.by_guild
+                .entry(guild_id.to_string())
+                .or_default()
+                .insert(role_id.to_string());
+        } else if let Some(set) = self.by_guild.get_mut(guild_id) {
+            set.remove(role_id);
+        }
+    }
+
+    /// Apply a `GUILD_ROLE_DELETE` dispatch payload.
+    pub fn apply_guild_role_delete(&mut self, payload: &Value) {
+        let Some(guild_id) = payload.get("guild_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(role_id) = payload.get("role_id").and_then(Value::as_str) else {
+            return;
+        };
+        if let Some(set) = self.by_guild.get_mut(guild_id) {
+            set.remove(role_id);
+        }
+    }
+
+    /// Apply a `GUILD_DELETE` dispatch payload (ignores transient `unavailable: true` outages).
+    pub fn apply_guild_delete(&mut self, payload: &Value) {
+        if payload.get("unavailable").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        if let Some(guild_id) = payload.get("id").and_then(Value::as_str) {
+            self.by_guild.remove(guild_id);
+        }
+    }
+
+    /// Return known managed bot role IDs for `guild_id`. Messages without a
+    /// `guild_id` never inherit roles from other guilds.
+    pub fn roles_for_guild(&self, guild_id: Option<&str>) -> Vec<String> {
+        match guild_id.filter(|s| !s.is_empty()) {
+            Some(gid) => self
+                .by_guild
+                .get(gid)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+}
+
 /// Check whether a Discord `MESSAGE_CREATE` payload is a direct challenge `@mention`
 /// for `bot_user_id` from a non-bot user.
 pub fn is_challenge_mention(msg: &Value, bot_user_id: &str) -> bool {
+    is_challenge_mention_with_roles(msg, bot_user_id, &[] as &[&str])
+}
+
+/// Check whether a Discord `MESSAGE_CREATE` payload is a direct challenge `@mention`
+/// for `bot_user_id` or one of its managed `bot_role_ids` from a non-bot user.
+pub fn is_challenge_mention_with_roles<S: AsRef<str>>(
+    msg: &Value,
+    bot_user_id: &str,
+    bot_role_ids: &[S],
+) -> bool {
     if bot_user_id.is_empty() {
         return false;
     }
@@ -91,16 +240,45 @@ pub fn is_challenge_mention(msg: &Value, bot_user_id: &str) -> bool {
             return false;
         }
     }
-    // Prefer Discord's parsed `mentions` array so code-quoted `<@id>` does not trigger.
-    if let Some(arr) = msg.get("mentions").and_then(Value::as_array) {
-        return arr
-            .iter()
-            .any(|u| u.get("id").and_then(Value::as_str) == Some(bot_user_id));
-    }
+
+    let user_mentions = msg.get("mentions").and_then(Value::as_array);
+    let role_mentions = msg.get("mention_roles").and_then(Value::as_array);
     let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
-    let p1 = format!("<@{bot_user_id}>");
-    let p2 = format!("<@!{bot_user_id}>");
-    content.contains(&p1) || content.contains(&p2)
+
+    // Prefer Discord's parsed `mentions` array when present so code-quoted `<@id>`
+    // does not false-trigger; fall back to `content` only if `mentions` is absent.
+    let user_hit = match user_mentions {
+        Some(arr) => arr
+            .iter()
+            .any(|u| u.get("id").and_then(Value::as_str) == Some(bot_user_id)),
+        None => {
+            let p1 = format!("<@{bot_user_id}>");
+            let p2 = format!("<@!{bot_user_id}>");
+            content.contains(&p1) || content.contains(&p2)
+        }
+    };
+    if user_hit {
+        return true;
+    }
+
+    if bot_role_ids.is_empty() {
+        return false;
+    }
+
+    // Prefer Discord's parsed `mention_roles` array when present; fall back to
+    // `content` only when neither structured mention array is present.
+    match role_mentions {
+        Some(arr) => arr.iter().filter_map(Value::as_str).any(|rid| {
+            bot_role_ids
+                .iter()
+                .any(|bot_rid| !bot_rid.as_ref().is_empty() && bot_rid.as_ref() == rid)
+        }),
+        None if user_mentions.is_none() => bot_role_ids.iter().any(|rid| {
+            let r = rid.as_ref();
+            !r.is_empty() && content.contains(&format!("<@&{r}>"))
+        }),
+        None => false,
+    }
 }
 
 fn log_line(msg: &str) {
@@ -133,6 +311,40 @@ fn send_ws_json(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, payload: &Value) 
             false
         }
     }
+}
+
+fn fetch_guild_roles(token: &str, guild_id: &str) -> Option<Vec<Value>> {
+    if token.is_empty() || guild_id.is_empty() {
+        return None;
+    }
+    let url = format!("https://discord.com/api/v10/guilds/{guild_id}/roles");
+    let ua = format!("nc2000-bot (https://github.com/puniu3/nc2000-engine, {BINARY_VERSION})");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(DISCORD_REST_ROLES_TIMEOUT_SECS))
+        .build();
+    let resp = match agent
+        .get(&url)
+        .set("Authorization", &format!("Bot {token}"))
+        .set("User-Agent", &ua)
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(status, _)) => {
+            log_line(&format!(
+                "Discord REST GET guild roles failed ({status}) for guild={guild_id}"
+            ));
+            return None;
+        }
+        Err(ureq::Error::Transport(err)) => {
+            log_line(&format!(
+                "Discord REST GET guild roles transport error for guild={guild_id}: {err}"
+            ));
+            return None;
+        }
+    };
+    let text = resp.into_string().ok()?;
+    let parsed: Value = serde_json::from_str(&text).ok()?;
+    parsed.as_array().cloned()
 }
 
 pub fn send_channel_message(
@@ -271,6 +483,8 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
     let mut last_seq: Option<u64> = None;
     let mut consecutive_resume_failures: u32 = 0;
     let mut reconnect_delay_ms = RECONNECT_BASE_MS;
+    let mut bot_roles = BotRoleCache::default();
+    let mut role_fetch_cooldowns: HashMap<String, Instant> = HashMap::new();
 
     let match_busy = Arc::new(AtomicBool::new(false));
     let inflight_replies = Arc::new(AtomicUsize::new(0));
@@ -411,13 +625,14 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 }
                                 handshake_sent_at = Some(Instant::now());
                             } else {
-                                // GUILD_MESSAGES (1 << 9) delivers `msg.mentions` for direct @mentions
-                                // without requiring privileged MESSAGE_CONTENT intent.
+                                // GUILDS (1 << 0) + GUILD_MESSAGES (1 << 9) delivers managed bot
+                                // role metadata plus `msg.mentions` / `msg.mention_roles` without
+                                // requiring privileged MESSAGE_CONTENT intent.
                                 let identify_pkt = json!({
                                     "op": 2,
                                     "d": {
                                         "token": cfg.token,
-                                        "intents": 1 << 9,
+                                        "intents": DISCORD_GATEWAY_INTENTS,
                                         "properties": {
                                             "os": std::env::consts::OS,
                                             "browser": "nc2000-bot",
@@ -476,6 +691,8 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 consecutive_resume_failures = 0;
                                 reconnect_delay_ms = RECONNECT_BASE_MS;
                                 control.set_discord_connected(true);
+                                bot_roles.clear();
+                                role_fetch_cooldowns.clear();
                                 bot_user_id = pkt
                                     .get("d")
                                     .and_then(|d| d.get("user"))
@@ -511,6 +728,36 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 reconnect_delay_ms = RECONNECT_BASE_MS;
                                 control.set_discord_connected(true);
                                 log_line("gateway session RESUMED");
+                            } else if ev == "GUILD_CREATE" {
+                                if let (Some(guild), Some(uid)) =
+                                    (pkt.get("d"), bot_user_id.as_deref())
+                                {
+                                    let found = bot_roles.apply_guild_create(guild, uid);
+                                    if !found.is_empty() {
+                                        let gid = guild
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("?");
+                                        log_line(&format!(
+                                            "tracked managed bot role(s) [{}] for guild={gid}",
+                                            found.join(",")
+                                        ));
+                                    }
+                                }
+                            } else if ev == "GUILD_ROLE_CREATE" || ev == "GUILD_ROLE_UPDATE" {
+                                if let (Some(d), Some(uid)) =
+                                    (pkt.get("d"), bot_user_id.as_deref())
+                                {
+                                    bot_roles.apply_guild_role_upsert(d, uid);
+                                }
+                            } else if ev == "GUILD_ROLE_DELETE" {
+                                if let Some(d) = pkt.get("d") {
+                                    bot_roles.apply_guild_role_delete(d);
+                                }
+                            } else if ev == "GUILD_DELETE" {
+                                if let Some(d) = pkt.get("d") {
+                                    bot_roles.apply_guild_delete(d);
+                                }
                             } else if ev == "MESSAGE_CREATE" {
                                 if let (Some(msg), Some(uid)) =
                                     (pkt.get("d"), bot_user_id.as_deref())
@@ -518,6 +765,8 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                     handle_message_create(
                                         msg,
                                         uid,
+                                        &mut bot_roles,
+                                        &mut role_fetch_cooldowns,
                                         &cfg,
                                         &log_dir,
                                         &control,
@@ -608,6 +857,8 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
 fn handle_message_create(
     msg: &Value,
     bot_user_id: &str,
+    bot_roles: &mut BotRoleCache,
+    role_fetch_cooldowns: &mut HashMap<String, Instant>,
     cfg: &DiscordConfig,
     log_dir: &PathBuf,
     control: &ServiceControl,
@@ -619,7 +870,55 @@ fn handle_message_create(
     if ch != cfg.channel_id {
         return;
     }
-    if !is_challenge_mention(msg, bot_user_id) {
+    let guild_id = msg.get("guild_id").and_then(Value::as_str);
+    let mut matched =
+        is_challenge_mention_with_roles(msg, bot_user_id, &bot_roles.roles_for_guild(guild_id));
+
+    if !matched {
+        let has_role_mentions = msg
+            .get("mention_roles")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let is_non_bot_author = msg.get("author").is_none_or(|author| {
+            author.get("id").and_then(Value::as_str) != Some(bot_user_id)
+                && author.get("bot").and_then(Value::as_bool) != Some(true)
+        });
+
+        // If a role mention arrives before GUILD_CREATE populates `bot_roles`, perform
+        // a one-shot REST lookup (rate-limited per guild) so the first mention isn't missed.
+        if is_non_bot_author && has_role_mentions {
+            if let Some(gid) = guild_id.filter(|s| !s.is_empty()) {
+                if !bot_roles.has_guild(gid) {
+                    let now = Instant::now();
+                    let cooling_down = role_fetch_cooldowns.get(gid).is_some_and(|until| now < *until);
+                    if !cooling_down {
+                        if let Some(roles) = fetch_guild_roles(&cfg.token, gid) {
+                            let found = bot_roles.apply_guild_roles(gid, &roles, bot_user_id);
+                            role_fetch_cooldowns.remove(gid);
+                            if !found.is_empty() {
+                                log_line(&format!(
+                                    "fetched managed bot role(s) [{}] for guild={gid} via REST",
+                                    found.join(",")
+                                ));
+                            }
+                            matched = is_challenge_mention_with_roles(
+                                msg,
+                                bot_user_id,
+                                &bot_roles.roles_for_guild(Some(gid)),
+                            );
+                        } else {
+                            role_fetch_cooldowns.insert(
+                                gid.to_string(),
+                                now + Duration::from_secs(DISCORD_REST_ROLES_RETRY_COOLDOWN_SECS),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !matched {
         return;
     }
     let reply_id = msg.get("id").and_then(Value::as_str).map(str::to_string);
@@ -763,5 +1062,50 @@ fn handle_message_create(
             match_busy.store(false, Ordering::SeqCst);
             log_line(&format!("failed to spawn Castle match thread: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod role_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn cold_cache_direct_mention_with_another_role_skips_rest_lookup() {
+        let cfg = DiscordConfig {
+            token: String::new(), // fetch_guild_roles returns before doing any I/O.
+            channel_id: "64".into(),
+            room: String::new(),
+            pbs_name: String::new(),
+            pbs_pass: String::new(),
+            pbs_msg: String::new(),
+            greet_text: String::new(),
+            host_timeout_sec: 0,
+            team_dir: None,
+        };
+        let mut msg = json!({
+            "guild_id": "51", "channel_id": "64", "author": {"id": "19"},
+            "mentions": [{"id": "42"}], "mention_roles": ["73"]
+        });
+        let mut cache = BotRoleCache::default();
+        let mut cooldowns = HashMap::new();
+        let mut dispatch = |msg: &Value| {
+            // A busy match and a full reply queue suppress both outbound actions.
+            handle_message_create(
+                msg,
+                "42",
+                &mut cache,
+                &mut cooldowns,
+                &cfg,
+                &PathBuf::new(),
+                &ServiceControl::new(),
+                &Arc::new(AtomicBool::new(true)),
+                &Arc::new(AtomicUsize::new(MAX_INFLIGHT_REPLIES)),
+                &mut None,
+            );
+            cooldowns.remove("51").is_some()
+        };
+        assert!(!dispatch(&msg), "direct mention initiated a role lookup");
+        msg["mentions"] = json!([]);
+        assert!(dispatch(&msg), "role-only mention should initiate a lookup");
     }
 }
