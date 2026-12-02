@@ -554,7 +554,13 @@ pub struct RootDoConfig {
     pub pure_gate_z: f64,
     pub expand_margin: f64,
     pub expand_z: f64,
+    /// Minimum minimax advantage (`g_star - best_pure_g`) required to mix.
+    /// Provisional value (`0.03`, `policy-v8`) calibrated to clear the current
+    /// `CF-V_net v3 + P_net` systematic error floor; revisit if leaf/tree accuracy improves.
     pub mix_margin: f64,
+    /// Minimum pure-guarantee advantage required to replace Phase 1a leader `ch1` with
+    /// `best_pure_idx` when collapsing to a pure action (decoupled from `mix_margin`).
+    pub pure_switch_margin: f64,
 }
 
 impl RootDoConfig {
@@ -575,7 +581,8 @@ impl RootDoConfig {
             pure_gate_z: 1.28,
             expand_margin: 0.01,
             expand_z: 1.28,
-            mix_margin: 0.01,
+            mix_margin: 0.03,
+            pure_switch_margin: 0.01,
         }
     }
 }
@@ -838,7 +845,7 @@ pub struct BlindSearch {
     avail: Vec<(SearchChoice, u32)>,
     endgame: crate::smmcts::EndgameRootStats,
     /// Finalized uncapped Bayesian Root Double-Oracle decision when driven by
-    /// `AdaptiveBattleBudget` / `SteppedRootDo` (`policy-v7`).
+    /// `AdaptiveBattleBudget` / `SteppedRootDo` (`policy-v8`).
     root_do_result: Option<RootDoResult>,
 }
 
@@ -2813,7 +2820,7 @@ impl BlindSearch {
     }
 
     /// Finalized uncapped Bayesian Root Double-Oracle result when driven via
-    /// `AdaptiveBattleBudget` / `run_root_double_oracle` (`policy-v7`).
+    /// `AdaptiveBattleBudget` / `run_root_double_oracle` (`policy-v8`).
     pub fn root_do_result(&self) -> Option<&RootDoResult> {
         self.root_do_result.as_ref()
     }

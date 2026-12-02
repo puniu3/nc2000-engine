@@ -1,4 +1,4 @@
-//! Adversarial probes for the uncommitted `policy-v7` / `SteppedRootDo` diff.
+//! Adversarial probes for unified `policy-v8` `SteppedRootDo`.
 //!
 //! Target invariants (each test names the exact claim it attacks):
 //!  1. `SteppedRootDo::step` is 0-ULP invariant to caller slice size for *arbitrary*
@@ -10,48 +10,13 @@
 //!     `decision_policy(EstimatedMix)` read back.
 //!  4. `run_root_double_oracle` (one-shot public API) and the stepped driver agree
 //!     bit-for-bit on the finalized decision.
-//!  5. Forced switches / settled endgames take the legacy path with
-//!     `root_do_result == None`, so `best()` keeps legacy endgame selection.
+//!  5. Single-side forced switches (`replies <= 1`) take the legacy path with
+//!     `root_do_result == None`, while all contested 2-player roots (including
+//!     `SafeWin`/`FastWin`/`ComebackLoss`) stay on unified `SteppedRootDo`.
 //!  6. Root-DO never returns an ineligible/masked action.
 //!  7. `RootDoConfig::for_budget` is total and monotone for adversarial caps.
-//!  8. `LegacyAdaptiveBudget` (still shipped for forced/settled roots) makes progress,
-//!     respects the cap, and stops on an exact `INTERVAL` checkpoint.
-//!
-//! ## Re-audited: no production failures here (B1/B2 were false positives)
-//!
-//! An earlier revision of this file asserted two "real `root_do.rs` bugs" (B1/B2)
-//! from `settled_regime_handoff_is_slice_invariant` and
-//! `handoff_at_an_exact_checkpoint_finalizes_the_driver`. Both were **false
-//! positives caused by comparing a truncated `&[27_000]` slice against
-//! `&[u32::MAX]`**: the former simply runs out of slice budget mid-driver, the
-//! latter completes. Driven to full completion, every schedule agrees bit-for-bit
-//! on every fixture (verified for `[u32::MAX]`, `[INTERVAL, u32::MAX]`,
-//! `[27_000, u32::MAX]`, `[8_321; 35]`, `[u32::MAX, u32::MAX]`, `[1; 300_000]`,
-//! `[512; 600]`, `[40_500, u32::MAX]`, `[81_000, u32::MAX]`).
-//!
-//! What actually happens on settled roots, and why the original expectations were
-//! wrong:
-//!
-//! * The Phase-1a ladder stops at `min(p1a_end, INTERVAL, p1a_first)` while
-//!   `!checked_13k`, then at `min(p1a_end, p1a_first)` while `!checked_first`. The
-//!   13_500 arm does **not** clobber the 27_000 checkpoint: it `continue`s, and the
-//!   loop re-derives 27_000 on the very next iteration.
-//! * The 13_500 `checked_13k` arm already calls `legacy.record(13_500, …)`, so the
-//!   settled hand-off (`EndgameRegime != Normal`) fires there — not only at 27_000.
-//!   `LegacyAdaptiveBudget` then early-stops only when it sees the *same*
-//!   `sole_candidate` at two checkpoints 13_500 apart.
-//! * On the `fastwin`/`comeback` fixtures `sole_candidate()` is `None` at both
-//!   13_500 and 27_000, so no early stop is certified and the legacy arm legitimately
-//!   runs to `BATTLE_CAP`. That is the documented legacy behaviour, identical for
-//!   every slice schedule.
-//! * On `safewin` (and on a fixture with a genuine `>= 0.01` visit/mean gap, e.g. a
-//!   level-30 Machamp vs Golem) `sole_candidate()` is `Some` at 13_500 and 27_000, so
-//!   the legacy arm certifies at 27_000 for **every** schedule — including
-//!   `[u32::MAX]`, which reaches 27_000 in a single slice via the ladder.
-//!
-//! The two tests below were rewritten to compare **full-completion** slice schedules
-//! against each other, and to assert exact-checkpoint finalization only on fixtures
-//! whose ladder actually reaches a certified stop.
+//!  8. `LegacyAdaptiveBudget` (still shipped for forced switches & pre-stepped roots)
+//!     makes progress, respects the cap, and stops on an exact `INTERVAL` checkpoint.
 
 use super::*;
 use crate::adaptive_budget::{sole_candidate, AdaptiveBattleBudget, BATTLE_CAP, INTERVAL};
@@ -321,24 +286,11 @@ fn root_do_is_slice_invariant_across_phase_boundaries() {
     }
 }
 
-/// Attack: settled regimes (`EndgameRegime != Normal`) hand off to
-/// `LegacyAdaptiveBudget`, and the driver is "0-ULP invariant to the caller's choice
-/// of slice size `n`".
-///
-/// This test compares **full-completion** schedules only. Comparing a truncated
-/// `&[27_000]` slice against `&[u32::MAX]` measures budget exhaustion, not
-/// invariance: `[27_000]` stops at 27_000 because its slice ran out, while
-/// `[u32::MAX]` keeps going. Driven to completion every schedule must agree
-/// bit-for-bit on iterations, RNG state, visits, means, `best()`, Bayesian
-/// equilibrium, and the driver-level result.
-///
-/// Note the settled outcomes differ per fixture and both are correct:
-/// * `safewin` / `gap_safewin` certify an early stop at exactly 27_000 (the legacy
-///   arm sees the same `sole_candidate` at 13_500 and 27_000).
-/// * `fastwin` / `comeback` have `sole_candidate() == None` at both checkpoints, so
-///   the legacy arm never certifies and legitimately runs to `BATTLE_CAP`.
+/// Attack: all 2-player simultaneous-move roots (including formerly-handed-off
+/// `SafeWin`/`FastWin`/`ComebackLoss` fixtures) stay on unified `SteppedRootDo`
+/// (`policy-v8`), publish `root_do_result`, and remain 0-ULP slice-invariant.
 #[test]
-fn settled_regime_handoff_is_slice_invariant() {
+fn settled_regime_roots_stay_on_unified_root_do_and_are_slice_invariant() {
     let schedules: [(&str, Vec<u32>); 3] = [
         ("13.5k + 27k + MAX", vec![INTERVAL, 27_000, u32::MAX]),
         ("8_321 x 35", vec![8_321; 35]),
@@ -351,7 +303,6 @@ fn settled_regime_handoff_is_slice_invariant() {
         ("safewin", settled_root()),
         ("gap_safewin", gap_safewin_root()),
     ] {
-        // Reference: the coarsest possible schedule.
         let (ref_search, ref_driver) = drive_to_completion(&root, 2027, &[u32::MAX]);
         let reference = Fingerprint::of(&ref_search, Some(&ref_driver));
         assert!(
@@ -359,8 +310,12 @@ fn settled_regime_handoff_is_slice_invariant() {
             "{name}: driver never finalized on the u32::MAX schedule"
         );
         assert!(
-            ref_search.iterations() <= BATTLE_CAP,
-            "{name}: iterations {} exceeded the cap",
+            ref_search.root_do_result().is_some(),
+            "{name}: contested 2-player root must stay on unified SteppedRootDo"
+        );
+        assert!(
+            ref_search.iterations() >= 81_000 && ref_search.iterations() <= BATTLE_CAP,
+            "{name}: unexpected unified Root-DO iterations {}",
             ref_search.iterations()
         );
 
@@ -379,84 +334,51 @@ fn settled_regime_handoff_is_slice_invariant() {
     }
 }
 
-/// Attack: on settled fixtures whose checkpoint ladder *does* certify, the legacy
-/// hand-off must stop on the exact 27_000 checkpoint and publish a finalized result,
-/// for every slice schedule — including `u32::MAX`, which reaches 27_000 inside a
-/// single slice.
-///
-/// This is the corrected form of the old "B2" probe. The old version asserted this
-/// on `fastwin`/`comeback`, where `sole_candidate()` is `None` at both checkpoints,
-/// so no certification is even possible; the failure it reported was really
-/// "the driver was not finished after being given only 27_000 iterations", which is
-/// expected. Here the assertion runs on fixtures with a genuine `>= 0.01` gap.
+/// Attack: on single-side forced-switch roots (`replies <= 1`), the `LegacyAdaptive`
+/// hand-off must stop on the exact certified checkpoint and publish a finalized result
+/// identically for every slice schedule — including `u32::MAX`.
 #[test]
-fn handoff_at_an_exact_checkpoint_finalizes_the_driver() {
-    for (name, root) in [
-        ("safewin", settled_root()),
-        ("gap_safewin", gap_safewin_root()),
-    ] {
-        // Sanity: these fixtures really do certify at the 27k checkpoint.
-        let (probe, _) = drive_direct(&root, 2027, &[27_000]);
-        assert_eq!(probe.iterations(), 27_000, "{name}: expected the 27k checkpoint");
-        assert!(
-            sole_candidate(&probe).is_some(),
-            "{name}: fixture is not a certification witness (sole_candidate is None)"
-        );
+fn forced_switch_handoff_at_exact_checkpoint_finalizes_the_driver() {
+    let root = forced_switch_root();
+    let (ref_s, ref_d) = drive_to_completion(&root, 2027, &[u32::MAX]);
+    let stop_at = ref_s.iterations();
+    assert!(stop_at < BATTLE_CAP && stop_at % INTERVAL == 0);
+    let reference = Fingerprint::of(&ref_s, Some(&ref_d));
 
-        for (sched_name, slices) in [
-            ("27k", vec![27_000u32]),
-            ("13.5k + 13.5k", vec![INTERVAL, INTERVAL]),
-            ("u32::MAX", vec![u32::MAX]),
-            ("8_321 x 35", vec![8_321; 35]),
-        ] {
-            let (s, d) = drive_to_completion(&root, 2027, &slices);
-            assert_eq!(
-                s.iterations(),
-                27_000,
-                "{name}: schedule `{sched_name}` stopped at {} instead of the \
-                 certified 27_000 checkpoint",
-                s.iterations()
-            );
-            assert!(
-                d.is_done(),
-                "{name}: driver is not Done after the settled-regime hand-off on \
-                 `{sched_name}`; AdaptiveBattleBudget::stopped would report false"
-            );
-            let res = d
-                .result()
-                .unwrap_or_else(|| panic!("{name}: `{sched_name}` did not publish a result"));
-            assert_eq!(
-                res.total_iters, 27_000,
-                "{name}: `{sched_name}` result iteration drifted"
-            );
-            assert_eq!(res.phase_reached, 1, "{name}: `{sched_name}` legacy phase drifted");
-            assert!(!res.is_mix, "{name}: `{sched_name}` legacy result must be pure");
-            assert!(
-                s.root_do_result().is_none(),
-                "{name}: `{sched_name}` legacy hand-off leaked a root_do_result"
-            );
-            assert_eq!(
-                s.best(),
-                Some(res.choice),
-                "{name}: `{sched_name}` best() diverged from the legacy result"
-            );
-        }
+    for (sched_name, slices) in [
+        ("13.5k + 13.5k + MAX", vec![INTERVAL, INTERVAL, u32::MAX]),
+        ("27k + MAX", vec![27_000u32, u32::MAX]),
+        ("u32::MAX", vec![u32::MAX]),
+        ("8_321 x 35", vec![8_321; 35]),
+    ] {
+        let (s, d) = drive_to_completion(&root, 2027, &slices);
+        assert_eq!(
+            Fingerprint::of(&s, Some(&d)),
+            reference,
+            "forced_switch schedule `{sched_name}` diverged from u32::MAX"
+        );
+        assert_eq!(s.iterations(), stop_at);
+        assert!(d.is_done());
+        let res = d.result().expect("forced_switch must finalize a result");
+        assert_eq!(res.total_iters, stop_at);
+        assert_eq!(res.phase_reached, 1);
+        assert!(!res.is_mix);
+        assert!(s.root_do_result().is_none());
+        assert_eq!(s.best(), Some(res.choice));
     }
 }
 
-/// Attack: the `LegacyAdaptiveBudget` early stop is determined by `sole_candidate`
-/// agreement, not by the caller's slice shape. This pins down the mechanism the two
-/// tests above depend on, so a future change to the certification rule is caught
-/// here rather than silently turning those tests into no-ops.
+/// Attack: `LegacyAdaptiveBudget` early-stop is determined by `sole_candidate`
+/// agreement on adjacent `INTERVAL` checkpoints (exercised directly on `LegacyAdaptiveBudget`).
 #[test]
 fn legacy_early_stop_tracks_sole_candidate_agreement() {
+    use crate::adaptive_budget::LegacyAdaptiveBudget;
     for (name, root, expect_stop) in [
         ("safewin", settled_root(), Some(27_000u32)),
         ("gap_safewin", gap_safewin_root(), Some(27_000)),
         ("fastwin", fastwin_root(), None),
         ("comeback", comeback_root(), None),
     ] {
-        // `sole_candidate` at the two checkpoints the ladder visits.
         let at_13k = {
             let mut s = root.search(2027);
             s.step(&root.dex, &root.belief, &root.obs, INTERVAL);
@@ -477,7 +399,9 @@ fn legacy_early_stop_tracks_sole_candidate_agreement() {
             "{name}: fixture is not a settled endgame (regime={regime:?})"
         );
 
-        let (s, d) = drive_to_completion(&root, 2027, &[u32::MAX]);
+        let mut s = root.search(2027);
+        let mut legacy = LegacyAdaptiveBudget::default();
+        legacy.step(&mut s, &root.dex, &root.belief, &root.obs, BATTLE_CAP, BATTLE_CAP);
         let same_candidate = at_13k.is_some() && at_13k == at_27k;
         assert_eq!(
             same_candidate,
@@ -488,16 +412,14 @@ fn legacy_early_stop_tracks_sole_candidate_agreement() {
         match expect_stop {
             Some(stop) => {
                 assert_eq!(s.iterations(), stop, "{name}: certified stop drifted");
-                assert!(d.is_done(), "{name}: certified stop must finalize the driver");
-                assert_eq!(d.result().map(|r| r.total_iters), Some(stop));
+                assert!(legacy.stopped, "{name}: certified stop must mark legacy stopped");
             }
             None => {
                 assert_eq!(
                     s.iterations(),
                     BATTLE_CAP,
-                    "{name}: uncertified settled root must exhaust the cap"
+                    "{name}: uncertified legacy root must exhaust the cap"
                 );
-                assert!(d.is_done(), "{name}: cap exhaustion must still finalize the driver");
             }
         }
     }
@@ -737,6 +659,8 @@ fn for_budget_is_total_and_monotone() {
             assert_eq!(cfg.oracle_iters, 13_500);
             assert_eq!(cfg.phase2, 27_000);
             assert_eq!(cfg.polish_unit, 9_000);
+            assert!((cfg.mix_margin - 0.03).abs() < 1e-12);
+            assert!((cfg.pure_switch_margin - 0.01).abs() < 1e-12);
         }
     }
 }

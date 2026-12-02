@@ -1,9 +1,10 @@
-//! Adaptive iteration budget for one blind battle decision (`policy-v7`).
+//! Adaptive iteration budget for one blind battle decision (`policy-v8`).
 //!
-//! Normal contested battle roots run the slice-invariant uncapped Bayesian Root Double-Oracle
-//! (`SteppedRootDo`, `1×1 .. 6×6` natural convergence up to `BATTLE_CAP = 243_000`). Forced
-//! switches (`replies <= 1`), settled endgames (`EndgameRegime != Normal`), and pre-stepped
-//! searches retain deterministic `LegacyAdaptiveBudget` early stopping every `13_500` iters.
+//! All contested simultaneous-move battle roots run the slice-invariant unified Bayesian Root
+//! Double-Oracle (`SteppedRootDo`, `1×1 .. 6×6` natural convergence up to `BATTLE_CAP = 243_000`,
+//! mixing only on strong RPS signals `mix_margin = 0.03`). Single-side forced switches
+//! (`replies <= 1`) and pre-stepped searches retain deterministic `LegacyAdaptiveBudget` early
+//! stopping every `13_500` iters.
 use crate::blind::{BlindSearch, RootDoConfig};
 use crate::root_do::SteppedRootDo;
 use crate::{Belief, Observer};

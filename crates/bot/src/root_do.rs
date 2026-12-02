@@ -1,4 +1,4 @@
-//! Slice-invariant uncapped Bayesian Root Double-Oracle (`policy-v7`).
+//! Slice-invariant unified Bayesian Root Double-Oracle (`policy-v8`).
 //!
 //! Certifies pure-Nash `1×1` boards at Phase 2 (`81k` at default `243k` cap) and dynamically
 //! expands the active subgame (`2×2`, `2×3`, `3×3`, …, up to the full `|A|×|B| <= 6×6` game)
@@ -12,7 +12,6 @@
 
 use crate::adaptive_budget::{sole_candidate, LegacyAdaptiveBudget, INTERVAL};
 use crate::blind::{BlindSearch, RootDoConfig, RootDoResult};
-use crate::endgame_root::EndgameRegime;
 use crate::rng::SplitMix64;
 use crate::root_policy::{solve_bayesian_subgame, SubgameTypeMatrix};
 use crate::{Belief, Observer};
@@ -347,9 +346,8 @@ enum RootDoPhase {
     PreviewPassthrough,
     LegacyAdaptive,
     Phase1a {
-        p1a_first: u32,
-        checked_13k: bool,
-        checked_first: bool,
+        check_at: u32,
+        checked: bool,
     },
     Phase1b(OppBrState),
     Phase2(OwnBrState),
@@ -441,11 +439,10 @@ impl SteppedRootDo {
                     self.phase = RootDoPhase::Done;
                     return search.iterations();
                 }
-                let p1a_first = self.cfg.phase1a.min(27_000).max(256);
+                let check_at = self.cfg.phase1a.min(INTERVAL).max(256);
                 self.phase = RootDoPhase::Phase1a {
-                    p1a_first,
-                    checked_13k: false,
-                    checked_first: false,
+                    check_at,
+                    checked: false,
                 };
             }
         }
@@ -501,19 +498,13 @@ impl SteppedRootDo {
                     }
                     return search.iterations();
                 }
-                RootDoPhase::Phase1a {
-                    p1a_first,
-                    checked_13k,
-                    checked_first,
-                } => {
+                RootDoPhase::Phase1a { check_at, checked } => {
                     let p1a_end = self.cfg.phase1a.min(self.cfg.total_cap);
-                    let mut next_stop = p1a_end;
-                    if !*checked_13k && INTERVAL <= *p1a_first {
-                        next_stop = next_stop.min(INTERVAL);
-                    }
-                    if !*checked_first {
-                        next_stop = next_stop.min(*p1a_first);
-                    }
+                    let next_stop = if !*checked {
+                        p1a_end.min(*check_at)
+                    } else {
+                        p1a_end
+                    };
                     if cur < next_stop {
                         if rem_slice == 0 {
                             return cur;
@@ -522,30 +513,18 @@ impl SteppedRootDo {
                         search.step(dex, belief, obs, step_n);
                         continue;
                     }
-                    // Hit checkpoint at `cur == next_stop`.
-                    if !*checked_13k && INTERVAL <= *p1a_first && cur == INTERVAL {
-                        *checked_13k = true;
-                        self.legacy.record(cur, sole_candidate(search));
-                        let (replies, _) = search.root_type_summary();
-                        let single_side_switch =
-                            replies.is_empty() || replies.iter().all(|&m| m <= 1);
-                        if single_side_switch {
-                            self.phase = RootDoPhase::LegacyAdaptive;
-                            continue;
-                        }
-                    }
-                    if !*checked_first && cur == *p1a_first {
-                        *checked_first = true;
-                        if cur % INTERVAL == 0 && cur != INTERVAL {
+                    // Single-side forced switches (`replies <= 1`) are 1-player roots with no
+                    // opponent simultaneous choice; hand them off to `LegacyAdaptiveBudget`.
+                    // All contested 2-player roots stay on unified `SteppedRootDo` (`policy-v8`).
+                    if !*checked && cur == *check_at {
+                        *checked = true;
+                        if cur % INTERVAL == 0 {
                             self.legacy.record(cur, sole_candidate(search));
                         }
                         let (replies, _) = search.root_type_summary();
                         let single_side_switch =
                             replies.is_empty() || replies.iter().all(|&m| m <= 1);
-                        let settled_endgame = search
-                            .endgame_analysis()
-                            .is_some_and(|info| !matches!(info.regime, EndgameRegime::Normal));
-                        if single_side_switch || settled_endgame {
+                        if single_side_switch {
                             self.phase = RootDoPhase::LegacyAdaptive;
                             continue;
                         }
@@ -1407,7 +1386,7 @@ impl SteppedRootDo {
                     converged: ctx.converged,
                 }
             } else if best_pure_idx != 0
-                && best_pure_g > g_pure1 + self.cfg.mix_margin
+                && best_pure_g > g_pure1 + self.cfg.pure_switch_margin
                 && pure_lcb > 0.0
             {
                 let ch_best = search.actions()[solved_a[best_pure_idx]];
