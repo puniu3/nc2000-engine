@@ -48,6 +48,15 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
+    let commit_ts = Command::new("git")
+        .args(["log", "-1", "--format=%ct"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
 
     let rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS")
@@ -60,6 +69,7 @@ fn main() {
         .to_string();
 
     println!("cargo:rustc-env=NC2000_GIT_SHA={git_sha}");
+    println!("cargo:rustc-env=NC2000_COMMIT_TS={commit_ts}");
     println!("cargo:rustc-env=NC2000_TARGET={target}");
     println!("cargo:rustc-env=NC2000_TARGET_CPU={target_cpu}");
 }

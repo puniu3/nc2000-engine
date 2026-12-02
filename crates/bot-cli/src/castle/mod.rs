@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use nc2000_bot::{BeliefPrior, PickPrior, SplitMix64};
 use nc2000_engine::dex::Dex;
-use nc2000_engine::rules::Ruleset;
-use nc2000_engine::validate::Learnsets;
 use serde_json::{json, Value};
 use url::Url;
 
@@ -42,7 +40,7 @@ use crate::castle::session::{
     CastleSession, SessionConfig,
 };
 use crate::castle::transpile::TurnPhase;
-use crate::logger::{append_jsonl, write_text_atomic};
+use crate::logger::{append_jsonl, safe_eprintln, safe_println, write_text_atomic};
 use crate::teams::{embedded_v4_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam, TeamPool};
 
 #[derive(Args, Debug, Clone)]
@@ -195,23 +193,51 @@ fn diag(args: &CastleArgs, msg: &str) {
         return;
     }
     if args.events_stdout {
-        eprintln!("[castle:{}] {msg}", args.name);
+        safe_eprintln(&format!("[castle:{}] {msg}", args.name));
     } else {
-        println!("[castle:{}] {msg}", args.name);
+        safe_println(&format!("[castle:{}] {msg}", args.name));
     }
 }
 
-fn human_delay(no_delay: bool, started: Instant, min_ms: u64) {
+fn sleep_ctrl(is_shutdown: &dyn Fn() -> bool, dur: Duration) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if is_shutdown() {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+    !is_shutdown()
+}
+
+fn is_shutdown_ctrl(is_shutdown: &dyn Fn() -> bool) -> bool {
+    is_shutdown()
+}
+
+fn human_delay(no_delay: bool, is_shutdown: &dyn Fn() -> bool, started: Instant, min_ms: u64) {
     if no_delay {
         return;
     }
     let elapsed = started.elapsed().as_millis() as u64;
     if elapsed < min_ms {
-        std::thread::sleep(Duration::from_millis(min_ms - elapsed));
+        let _ = sleep_ctrl(is_shutdown, Duration::from_millis(min_ms - elapsed));
     }
 }
 
 pub fn run(args: CastleArgs) -> Result<(), String> {
+    run_with_hooks(args, || false, |_, _, _| {})
+}
+
+pub fn run_with_hooks<S, F>(
+    args: CastleArgs,
+    is_shutdown: S,
+    mut on_entry: F,
+) -> Result<(), String>
+where
+    S: Fn() -> bool,
+    F: FnMut(&str, Option<&str>, &str),
+{
     if !matches!(args.mode.as_str(), "host" | "join" | "auto") {
         return Err(format!(
             "invalid --mode `{}` (expected host | join | auto)",
@@ -286,6 +312,9 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
     let mut draws = 0u64;
 
     loop {
+        if is_shutdown_ctrl(&is_shutdown) {
+            break;
+        }
         game_idx += 1;
         let chosen = pick_team(
             &args.team,
@@ -323,6 +352,7 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
             room_url: &room_url,
             room_tag: &room_tag,
             castle_log_root: castle_log_root.as_deref(),
+            control: &is_shutdown,
         };
 
         let summary = play_one_game(
@@ -337,6 +367,7 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
                 meta_pool.clone(),
                 game_idx,
             ),
+            &mut on_entry,
         )?;
 
         match summary.outcome.as_str() {
@@ -346,10 +377,12 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
             _ => {}
         }
 
-        if args.games > 0 && game_idx >= args.games {
+        if is_shutdown_ctrl(&is_shutdown) || (args.games > 0 && game_idx >= args.games) {
             break;
         }
-        std::thread::sleep(Duration::from_secs(3));
+        if !sleep_ctrl(&is_shutdown, Duration::from_secs(3)) {
+            break;
+        }
     }
 
     diag(
@@ -365,6 +398,7 @@ struct GameCtx<'a> {
     room_url: &'a str,
     room_tag: &'a str,
     castle_log_root: Option<&'a Path>,
+    control: &'a dyn Fn() -> bool,
 }
 
 struct GameSummary {
@@ -412,13 +446,17 @@ fn log_anomaly(
     );
 }
 
-fn play_one_game(
+fn play_one_game<F>(
     ctx: &GameCtx,
     game_idx: u64,
     chosen_team: &ChosenTeam,
     pd0_cookie: &str,
     mut session: CastleSession,
-) -> Result<GameSummary, String> {
+    on_entry: &mut F,
+) -> Result<GameSummary, String>
+where
+    F: FnMut(&str, Option<&str>, &str),
+{
     let match_id = format!(
         "{}-{}-g{}-p{}",
         utc_now_file_stamp(),
@@ -457,6 +495,7 @@ fn play_one_game(
             return;
         }
         entry_emitted = true;
+        on_entry(status, reason, ctx.room_url);
         let mut ev = json!({
             "event": "entry_status",
             "status": status,
@@ -550,10 +589,42 @@ fn play_one_game(
     };
 
     let poll_dur = Duration::from_millis(ctx.args.poll_ms.max(500));
+    if is_shutdown_ctrl(ctx.control) {
+        return Ok(finish_game(
+            "ABORTED",
+            false,
+            decisions,
+            last_turn,
+            &session,
+            last_llog_html.as_deref(),
+        ));
+    }
     let mut res = http.get(ctx.room_url)?;
 
     loop {
         let page = classify_page(&res, ctx.room_url);
+        if is_shutdown_ctrl(ctx.control) {
+            let confirmed_waiting = entered || matches!(page.kind, PageKind::WaitingEntry);
+            if confirmed_waiting && !match_started {
+                let _ = http.post_form(
+                    ctx.room_url,
+                    &[
+                        ("ACTION", "TAIJOU"),
+                        ("NAME", &ctx.args.name),
+                        ("PASS", &ctx.args.pass),
+                    ],
+                    1,
+                );
+            }
+            return Ok(finish_game(
+                "ABORTED",
+                false,
+                decisions,
+                last_turn,
+                &session,
+                last_llog_html.as_deref(),
+            ));
+        }
         if let Some(rec) = &page.recovered_from {
             log_anomaly(ctx, &match_id, "PAGE_RECOVERY", rec, Some(&page.html));
         }
@@ -631,7 +702,9 @@ fn play_one_game(
                         last_llog_html.as_deref(),
                     ));
                 }
-                std::thread::sleep(poll_dur);
+                if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                 res = http.get(ctx.room_url)?;
                 continue;
             }
@@ -658,7 +731,9 @@ fn play_one_game(
                     return Ok(finish_game("OCCUPIED", false, 0, 0, &session, None));
                 }
                 if ctx.args.mode == "join" && !p1_waiting {
-                    std::thread::sleep(poll_dur);
+                    if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                     res = http.get(ctx.room_url)?;
                     continue;
                 }
@@ -785,7 +860,9 @@ fn play_one_game(
                         }
                     }
                 }
-                std::thread::sleep(poll_dur);
+                if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                 res = http.get(ctx.room_url)?;
                 continue;
             }
@@ -853,7 +930,7 @@ fn play_one_game(
                     dec.picked
                 };
 
-                human_delay(ctx.args.no_human_delay, started, 800);
+                human_delay(ctx.args.no_human_delay, ctx.control, started, 800);
                 match http.post_form(
                     ctx.room_url,
                     &[
@@ -866,7 +943,9 @@ fn play_one_game(
                     Ok(r) => res = r,
                     Err(e) => {
                         log_anomaly(ctx, &match_id, "CHECK_POST_ERROR", &e, None);
-                        std::thread::sleep(poll_dur);
+                        if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                         res = http.get(ctx.room_url)?;
                     }
                 }
@@ -929,7 +1008,9 @@ fn play_one_game(
                                         error_text,
                                         Some(&r.html),
                                     );
-                                    std::thread::sleep(poll_dur);
+                                    if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                                     res = http.get(ctx.room_url)?;
                                 }
                                 PageKind::TeamPreviewSelect => {
@@ -940,7 +1021,9 @@ fn play_one_game(
                                         &format!("attempt={select_attempts}"),
                                         Some(&r.html),
                                     );
-                                    std::thread::sleep(poll_dur);
+                                    if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                                     res = http.get(ctx.room_url)?;
                                 }
                                 PageKind::RedirectOther { .. } => {
@@ -956,12 +1039,16 @@ fn play_one_game(
                         }
                         Err(e) => {
                             log_anomaly(ctx, &match_id, "SELECT_POST_ERROR", &e, None);
-                            std::thread::sleep(poll_dur);
+                            if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                             res = http.get(ctx.room_url)?;
                         }
                     }
                 } else {
-                    std::thread::sleep(poll_dur);
+                    if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                     res = http.get(ctx.room_url)?;
                 }
                 continue;
@@ -969,7 +1056,9 @@ fn play_one_game(
             PageKind::WaitingSelect | PageKind::SelectDone | PageKind::WaitingTurn => {
                 error_streak = 0;
                 unknown_streak = 0;
-                std::thread::sleep(poll_dur);
+                if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                 res = http.get(ctx.room_url)?;
                 continue;
             }
@@ -992,7 +1081,9 @@ fn play_one_game(
 
                 // Already acknowledged this exact turn/form state: just poll.
                 if last_submitted_key.as_deref() == Some(submit_key.as_str()) {
-                    std::thread::sleep(poll_dur);
+                    if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                     res = http.get(ctx.room_url)?;
                     continue;
                 }
@@ -1063,7 +1154,9 @@ fn play_one_game(
                                         Some(&r.html),
                                     );
                                     pending_retry = Some(pending);
-                                    std::thread::sleep(poll_dur);
+                                    if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                                     res = http.get(ctx.room_url)?;
                                 }
                                 continue;
@@ -1071,7 +1164,9 @@ fn play_one_game(
                             Err(e) => {
                                 log_anomaly(ctx, &match_id, "POST_RETRY_ERROR", &e, None);
                                 pending_retry = Some(pending);
-                                std::thread::sleep(poll_dur);
+                                if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                                 res = http.get(ctx.room_url)?;
                                 continue;
                             }
@@ -1172,7 +1267,7 @@ fn play_one_game(
                     ),
                 );
 
-                human_delay(ctx.args.no_human_delay, started, 600);
+                human_delay(ctx.args.no_human_delay, ctx.control, started, 600);
                 match http.post_form(
                     ctx.room_url,
                     &[
@@ -1203,7 +1298,9 @@ fn play_one_game(
                                 now_val: bt.now_val,
                                 attempts: 1,
                             });
-                            std::thread::sleep(poll_dur);
+                            if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                             res = http.get(ctx.room_url)?;
                         }
                     }
@@ -1216,7 +1313,9 @@ fn play_one_game(
                             now_val: bt.now_val,
                             attempts: 1,
                         });
-                        std::thread::sleep(poll_dur);
+                        if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                         res = http.get(ctx.room_url)?;
                     }
                 }
@@ -1244,7 +1343,9 @@ fn play_one_game(
                         last_llog_html.as_deref(),
                     ));
                 }
-                std::thread::sleep(poll_dur);
+                if !sleep_ctrl(ctx.control, poll_dur) {
+                    continue;
+                }
                 res = http.get(ctx.room_url)?;
                 continue;
             }

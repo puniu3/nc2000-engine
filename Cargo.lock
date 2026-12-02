@@ -776,6 +776,7 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "encoding_rs",
+ "libc",
  "nc2000-bot",
  "nc2000-engine",
  "regex",

@@ -1,0 +1,896 @@
+//! Built-in Parent Watchdog Supervisor + Child Worker architecture.
+//!
+//! Launching `./nc2000-bot` starts the Supervisor:
+//!   - discovers/bootstraps `nc2000-bot.json`
+//!   - holds exclusive `flock` single-instance lock on the installation directory (and config dir)
+//!   - supervises the child worker (`--internal-worker`) with auto-restart & capped backoff
+//!   - polls GitHub Releases for updates once healthy, drains active matches cleanly,
+//!     swaps atomically, re-execs in place (`execv`), and automatically rolls back to `.prev`
+//!     if a new release crashes before staying healthy.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nc2000_engine::rules::Ruleset;
+use serde_json::{json, Value};
+
+use crate::assets::{
+    binary_sha256, load_dex, load_learnsets, presence_label, utc_now_iso, version_info,
+    EMBEDDED_BELIEF_POOL_V3_JSON,
+};
+use crate::config::{self, AppConfig, ConfigResolution};
+use crate::discord;
+use crate::logger::{safe_eprintln, safe_println, write_text_atomic};
+use crate::ps;
+use crate::runtime::{
+    install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
+};
+use crate::teams::{embedded_v4_pool, load_team_dir};
+use crate::updater::{
+    self, apply_staged_update, auto_update_disabled, check_and_stage_update,
+    cleanup_stale_staging, exec_self, is_valid_sha256, modify_state, rollback_to_prev,
+    StagedUpdate,
+};
+
+const CTRL_PREFIX: &str = "\x1eNC2000_CTRL:";
+const DEFAULT_UPDATE_INITIAL_DELAY_SECS: u64 = 10;
+const DEFAULT_UPDATE_INTERVAL_SECS: u64 = 900; // 15 minutes
+const DEFAULT_HEALTH_PROMOTE_SECS: u64 = 60;
+const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 2700; // 45 minutes
+const LOG_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn sup_log(msg: &str) {
+    safe_eprintln(&format!("[nc2000-bot {}] {msg}", utc_now_iso()));
+}
+
+fn emit_ctrl(event: &str) {
+    let line = format!("{CTRL_PREFIX}{}", json!({ "event": event }));
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+#[derive(Debug)]
+enum WorkerEvent {
+    Ready,
+    Drained,
+}
+
+struct ManagedWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    events: Receiver<WorkerEvent>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
+    spawned_at: Instant,
+    ready: bool,
+    ready_at: Option<Instant>,
+}
+
+impl ManagedWorker {
+    fn spawn(exe_path: &Path, config_path: &Path) -> Result<Self, String> {
+        let mut child = Command::new(exe_path)
+            .arg("--internal-worker")
+            .arg("--config")
+            .arg(config_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("spawn worker: {e}"))?;
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let (tx, rx) = mpsc::channel();
+
+        let reader_thread = stdout.map(|out| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line_res in reader.lines() {
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    if let Some(json_part) = line.strip_prefix(CTRL_PREFIX) {
+                        if let Ok(val) = serde_json::from_str::<Value>(json_part) {
+                            match val.get("event").and_then(Value::as_str) {
+                                Some("ready") => {
+                                    let _ = tx.send(WorkerEvent::Ready);
+                                }
+                                Some("drained") => {
+                                    let _ = tx.send(WorkerEvent::Drained);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        safe_println(&line);
+                    }
+                }
+            })
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            events: rx,
+            reader_thread,
+            spawned_at: Instant::now(),
+            ready: false,
+            ready_at: None,
+        })
+    }
+
+    fn send_cmd(&mut self, cmd: &str) {
+        if let Some(ref mut stdin) = self.stdin {
+            let _ = writeln!(stdin, "{cmd}");
+            let _ = stdin.flush();
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<WorkerEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            if matches!(ev, WorkerEvent::Ready) && !self.ready {
+                self.ready = true;
+                self.ready_at = Some(Instant::now());
+            }
+            out.push(ev);
+        }
+        out
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    /// Gracefully stop the worker via stdin `shutdown`, escalating to SIGTERM then SIGKILL.
+    fn stop_gracefully(&mut self, grace: Duration) {
+        self.send_cmd("shutdown");
+        self.stdin = None; // closing stdin also triggers EOF shutdown
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if self.try_wait().is_some() {
+                self.join_reader();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+
+        let term_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < term_deadline {
+            if self.try_wait().is_some() {
+                self.join_reader();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.join_reader();
+    }
+
+    fn join_reader(&mut self) {
+        if let Some(h) = self.reader_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Acquire deterministic exclusive locks covering BOTH the executable installation directory
+/// (protecting `.prev`, `.nc2000-bot.state.json`, staging files, and preventing duplicate
+/// instances of the same binary via different configs) AND the config directory (preventing
+/// two different binaries from running the same config).
+fn acquire_instance_locks(
+    exe_dir: &Path,
+    config_base_dir: &Path,
+    wait: Duration,
+) -> Result<Vec<InstanceLock>, String> {
+    let exe_canon = fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+    let cfg_canon =
+        fs::canonicalize(config_base_dir).unwrap_or_else(|_| config_base_dir.to_path_buf());
+
+    let mut lock_paths = vec![exe_canon.join(".nc2000-bot.lock")];
+    if cfg_canon != exe_canon {
+        lock_paths.push(cfg_canon.join(".nc2000-bot.lock"));
+    }
+    // Sort deterministically to eliminate AB/BA lock-order deadlocks.
+    lock_paths.sort();
+
+    let mut locks = Vec::with_capacity(lock_paths.len());
+    for p in lock_paths {
+        locks.push(InstanceLock::acquire(&p, wait)?);
+    }
+    Ok(locks)
+}
+
+fn ps_account_is_startable(acct: &config::PsAccountConfig) -> Result<(), String> {
+    if acct.mode == "open" {
+        if acct.accept.trim().is_empty() {
+            return Err(format!(
+                "PS account `{}` in open mode requires non-empty `accept`",
+                acct.name
+            ));
+        }
+        if acct.dynamic_open_token.trim().len() < 32 {
+            return Err(format!(
+                "PS account `{}` in open mode requires dynamic_open_token (>= 32 chars)",
+                acct.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_dir_writable(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create log_dir {}: {e}", dir.display()))?;
+    let probe = dir.join(format!(".nc2000-write-check-{}", std::process::id()));
+    let mut f = File::create(&probe)
+        .map_err(|e| format!("log_dir is not writable ({}): {e}", dir.display()))?;
+    let write_res = f.write_all(b"ok");
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    write_res.map_err(|e| format!("log_dir write failed ({}): {e}", dir.display()))
+}
+
+/// Entrypoint for `--internal-check-config --config <path>`:
+/// validates config, startable services, effective log_dir write access, and embedded data
+/// with zero network side effects.
+pub fn run_check_config(config_path: &Path) -> Result<(), String> {
+    let cfg = config::load_config(config_path)?;
+    if !cfg.has_any_service() {
+        return Err("有効な Discord または PS 設定がありません".to_string());
+    }
+
+    let mut startable_ps = 0usize;
+    let mut ps_errors = Vec::new();
+    for acct in &cfg.ps {
+        match ps_account_is_startable(acct) {
+            Ok(()) => startable_ps += 1,
+            Err(e) => ps_errors.push(e),
+        }
+    }
+    if cfg.discord.is_none() && startable_ps == 0 {
+        let detail = if ps_errors.is_empty() {
+            "起動可能な PS アカウントがありません".to_string()
+        } else {
+            ps_errors.join("; ")
+        };
+        return Err(detail);
+    }
+
+    verify_dir_writable(&cfg.log_dir)?;
+
+    let dex = load_dex();
+    let learnsets = load_learnsets();
+    let pool = embedded_v4_pool();
+    if pool.teams.is_empty() {
+        return Err("embedded v4 pool is empty".to_string());
+    }
+    let _: Value = serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON)
+        .map_err(|e| format!("embedded belief pool json: {e}"))?;
+
+    for acct in &cfg.ps {
+        if let Some(dir) = &acct.team_dir {
+            if dir.exists() {
+                let _ = load_team_dir(dir, &dex, &learnsets, Ruleset::PsStadium2, false);
+            }
+        }
+    }
+
+    safe_println(
+        &json!({
+            "ok": true,
+            "discord_enabled": cfg.discord.is_some(),
+            "ps_accounts": startable_ps,
+            "log_dir": cfg.log_dir.display().to_string(),
+        })
+        .to_string(),
+    );
+    Ok(())
+}
+
+/// Spawn worker with resilient retry/backoff so transient `EAGAIN`/`ENOMEM` never kills Supervisor.
+fn spawn_worker_with_retry(
+    exe_path: &Path,
+    config_path: &Path,
+) -> Option<ManagedWorker> {
+    let mut backoff_secs: u64 = 2;
+    loop {
+        if signal_stop_requested() {
+            return None;
+        }
+        match ManagedWorker::spawn(exe_path, config_path) {
+            Ok(w) => return Some(w),
+            Err(e) => {
+                sup_log(&format!(
+                    "ワーカー起動に失敗しました ({e}); {backoff_secs}秒後に再試行します"
+                ));
+                let dl = Instant::now() + Duration::from_secs(backoff_secs);
+                while Instant::now() < dl && !signal_stop_requested() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+        }
+    }
+}
+
+/// Main consumer Supervisor entrypoint (`./nc2000-bot`).
+pub fn run_supervisor(
+    explicit_config: Option<PathBuf>,
+    passthrough_args: Vec<OsString>,
+) -> Result<(), String> {
+    install_signal_handlers();
+
+    // Capture executable path and SHA-256 up-front BEFORE any future rename can occur.
+    let raw_exe =
+        std::env::current_exe().map_err(|e| format!("cannot determine executable path: {e}"))?;
+    let exe_path = fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let current_sha = binary_sha256().to_string();
+    let exe_dir = updater::exe_dir(&exe_path);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // 1. Discover or bootstrap config
+    let cfg: AppConfig = match config::discover_or_bootstrap(
+        explicit_config.as_deref(),
+        &exe_dir,
+        &cwd,
+    )? {
+        ConfigResolution::Bootstrapped(path) => {
+            safe_println(&format!(
+                "[nc2000-bot] 初回設定ファイルを作成しました: {}\n\
+                 Discord Bot Token や PS アカウントを記入してから、もう一度 ./nc2000-bot を起動してください。\n\
+                 使わない機能（discord / ps）は空欄または enabled: false のままで問題ありません。",
+                path.display()
+            ));
+            return Ok(());
+        }
+        ConfigResolution::Loaded(c) => c,
+    };
+
+    if !cfg.has_any_service() {
+        return Err(format!(
+            "有効な Discord Token または PS アカウントが設定されていません ({})。\n\
+             ファイル内の discord.token または ps を設定してから再起動してください。",
+            cfg.config_path.display()
+        ));
+    }
+
+    // 2. Single-instance exclusive locks on BOTH exe_dir and config base_dir
+    let mut locks = acquire_instance_locks(&exe_dir, &cfg.base_dir, Duration::from_secs(3))?;
+
+    // 3. Clean stale temp files and check post-update crash-loop guard
+    cleanup_stale_staging(&exe_path);
+
+    let mut pending_update_active = false;
+    let mut boot_failure_counted = false;
+    if is_valid_sha256(&current_sha) {
+        let should_rollback = modify_state(&exe_path, |st| {
+            if let Some(ref mut pending) = st.pending_update {
+                if pending.new_sha256.eq_ignore_ascii_case(&current_sha) {
+                    if pending.boot_failures >= 2 {
+                        return (false, true);
+                    }
+                    pending.boot_failures += 1;
+                    return (true, false);
+                }
+                // Stale pending entry for another binary version; clear cleanly.
+                st.pending_update = None;
+                return (true, false);
+            }
+            (false, false)
+        })
+        .unwrap_or(false);
+
+        if should_rollback {
+            sup_log("更新後の連続起動失敗を検知したため、直前のバージョンへ自動ロールバックします。");
+            if let Err(e) = rollback_to_prev(&exe_path, &current_sha) {
+                sup_log(&format!("ロールバック失敗: {e}"));
+            } else {
+                locks.clear();
+                if let Err(e) = exec_self(&exe_path, &passthrough_args) {
+                    sup_log(&format!("ロールバック後の execv 失敗 ({e}); 現行プロセスで継続します"));
+                    locks = acquire_instance_locks(&exe_dir, &cfg.base_dir, Duration::from_secs(3))?;
+                } else {
+                    unreachable!();
+                }
+            }
+        } else {
+            let st = updater::load_state(&exe_path);
+            if st
+                .pending_update
+                .as_ref()
+                .map(|p| p.new_sha256.eq_ignore_ascii_case(&current_sha))
+                .unwrap_or(false)
+            {
+                pending_update_active = true;
+                boot_failure_counted = true;
+            }
+        }
+    }
+
+    sup_log(&format!(
+        "startup ok: {} sha={} config={} discord={} ps_accounts={}",
+        presence_label(),
+        &current_sha[..current_sha.len().min(12)],
+        cfg.config_path.display(),
+        if cfg.discord.is_some() { "on" } else { "off" },
+        cfg.ps.len(),
+    ));
+
+    // 4. Spawn background update checker thread (paused while pending_update_active or draining)
+    let check_interval = Duration::from_secs(env_u64(
+        "NC2000_UPDATE_CHECK_SECS",
+        DEFAULT_UPDATE_INTERVAL_SECS,
+    ));
+    let (upd_tx, upd_rx) = mpsc::sync_channel::<StagedUpdate>(1);
+    let updater_stop = Arc::new(AtomicBool::new(false));
+    let updater_paused = Arc::new(AtomicBool::new(pending_update_active));
+    let can_auto_update = !auto_update_disabled() && is_valid_sha256(&current_sha);
+    if can_auto_update {
+        let stop_flag = Arc::clone(&updater_stop);
+        let pause_flag = Arc::clone(&updater_paused);
+        let exe_for_upd = exe_path.clone();
+        let sha_for_upd = current_sha.clone();
+        let cfg_for_upd = cfg.config_path.clone();
+        let initial_delay = Duration::from_secs(env_u64(
+            "NC2000_UPDATE_INITIAL_DELAY_SECS",
+            DEFAULT_UPDATE_INITIAL_DELAY_SECS,
+        ));
+        let _ = std::thread::Builder::new()
+            .name("auto-updater".to_string())
+            .spawn(move || {
+                let sleep_until = |dur: Duration| -> bool {
+                    let dl = Instant::now() + dur;
+                    while Instant::now() < dl {
+                        if stop_flag.load(Ordering::SeqCst) || signal_stop_requested() {
+                            return false;
+                        }
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        std::thread::sleep(rem.min(Duration::from_millis(200)));
+                    }
+                    !stop_flag.load(Ordering::SeqCst) && !signal_stop_requested()
+                };
+
+                if !sleep_until(initial_delay) {
+                    return;
+                }
+                loop {
+                    // Wait while probation or drain/apply is in progress.
+                    while pause_flag.load(Ordering::SeqCst) {
+                        if !sleep_until(Duration::from_secs(1)) {
+                            return;
+                        }
+                    }
+
+                    match check_and_stage_update(&exe_for_upd, &sha_for_upd, &cfg_for_upd) {
+                        Ok(Some(staged)) => {
+                            // Pause further downloads until supervisor finishes or postpones this update.
+                            pause_flag.store(true, Ordering::SeqCst);
+                            if upd_tx.send(staged).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            sup_log(&format!("update check warning: {e}"));
+                        }
+                    }
+                    if !sleep_until(check_interval) {
+                        break;
+                    }
+                }
+            });
+    } else if auto_update_disabled() {
+        sup_log("auto-update disabled via NC2000_DISABLE_AUTO_UPDATE");
+    } else {
+        sup_log("auto-update disabled (cannot hash current executable)");
+    }
+
+    // 5. Main watchdog loop
+    let health_promote_dur = Duration::from_secs(env_u64(
+        "NC2000_HEALTH_PROMOTE_SECS",
+        DEFAULT_HEALTH_PROMOTE_SECS,
+    ));
+    let drain_timeout = Duration::from_secs(env_u64(
+        "NC2000_DRAIN_TIMEOUT_SECS",
+        DEFAULT_DRAIN_TIMEOUT_SECS,
+    ));
+
+    let Some(mut worker) = spawn_worker_with_retry(&exe_path, &cfg.config_path) else {
+        updater_stop.store(true, Ordering::SeqCst);
+        return Ok(());
+    };
+    let mut crash_backoff_secs: u64 = 2;
+    let mut rapid_pending_failures: u32 = 0;
+    let mut postpone_until: Option<Instant> = None;
+
+    loop {
+        if signal_stop_requested() {
+            sup_log("終了シグナルを受信しました。安全に停止します...");
+            updater_stop.store(true, Ordering::SeqCst);
+            worker.stop_gracefully(Duration::from_secs(10));
+            // Clean operator shutdown during probation is NOT a boot crash: undo our startup increment.
+            if pending_update_active && boot_failure_counted {
+                let sha_ref = current_sha.clone();
+                let _ = modify_state(&exe_path, |st| {
+                    if let Some(ref mut pending) = st.pending_update {
+                        if pending.new_sha256.eq_ignore_ascii_case(&sha_ref)
+                            && pending.boot_failures > 0
+                        {
+                            pending.boot_failures -= 1;
+                            return (true, ());
+                        }
+                    }
+                    (false, ())
+                });
+            }
+            break;
+        }
+
+        let _ = worker.poll_events();
+
+        // Resume updater after any postpone cooldown expires (and once probation finishes).
+        if let Some(until) = postpone_until {
+            if Instant::now() >= until {
+                postpone_until = None;
+                if !pending_update_active {
+                    updater_paused.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        // Promote pending update once worker has been ready & alive for `health_promote_dur`.
+        if pending_update_active && worker.ready {
+            if let Some(ready_at) = worker.ready_at {
+                if ready_at.elapsed() >= health_promote_dur {
+                    let promoted = modify_state(&exe_path, |st| {
+                        st.pending_update = None;
+                        (true, ())
+                    })
+                    .is_ok();
+                    if promoted {
+                        pending_update_active = false;
+                        boot_failure_counted = false;
+                        if postpone_until.is_none() {
+                            updater_paused.store(false, Ordering::SeqCst);
+                        }
+                        sup_log(&format!(
+                            "更新後の稼働確認が完了しました (sha={})",
+                            &current_sha[..current_sha.len().min(12)]
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Check if updater staged a verified new binary (never apply while probation or cooldown active)
+        if !pending_update_active && postpone_until.is_none() {
+            if let Ok(staged) = upd_rx.try_recv() {
+                sup_log(&format!(
+                    "新しいバージョン (sha={}) を適用するため、対戦終了を待機します...",
+                    &staged.sha256[..staged.sha256.len().min(12)]
+                ));
+                worker.send_cmd("drain");
+                let drain_deadline = Instant::now() + drain_timeout;
+                let mut drained = false;
+                let mut aborted_by_signal = false;
+
+                while Instant::now() < drain_deadline {
+                    if signal_stop_requested() {
+                        aborted_by_signal = true;
+                        break;
+                    }
+                    for ev in worker.poll_events() {
+                        if matches!(ev, WorkerEvent::Drained) {
+                            drained = true;
+                        }
+                    }
+                    if drained {
+                        break;
+                    }
+                    if worker.try_wait().is_some() {
+                        drained = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+
+                if aborted_by_signal {
+                    let _ = fs::remove_file(&staged.staging_path);
+                    updater_stop.store(true, Ordering::SeqCst);
+                    worker.stop_gracefully(Duration::from_secs(10));
+                    break;
+                }
+
+                if !drained {
+                    // Never interrupt a live human match: cancel drain, flush queue, and cool down.
+                    sup_log("対戦が継続中のため今回の更新適用を延期します。");
+                    worker.send_cmd("undrain");
+                    let _ = fs::remove_file(&staged.staging_path);
+                    while let Ok(extra) = upd_rx.try_recv() {
+                        let _ = fs::remove_file(&extra.staging_path);
+                    }
+                    postpone_until = Some(Instant::now() + check_interval);
+                    continue;
+                }
+
+                // Drained cleanly: stop current worker, swap atomically, release locks, execv!
+                worker.stop_gracefully(Duration::from_secs(10));
+
+                match apply_staged_update(&exe_path, &current_sha, &staged) {
+                    Ok(()) => {
+                        sup_log("バイナリの差し替え完了。インプレース再起動します...");
+                        locks.clear();
+                        if let Err(e) = exec_self(&exe_path, &passthrough_args) {
+                            sup_log(&format!(
+                                "execv 失敗 ({e}); 旧バージョンへ復旧し現行プロセスで継続します"
+                            ));
+                            let _ = rollback_to_prev(&exe_path, &staged.sha256);
+                            if let Ok(reacquired) = acquire_instance_locks(
+                                &exe_dir,
+                                &cfg.base_dir,
+                                Duration::from_secs(3),
+                            ) {
+                                locks = reacquired;
+                            }
+                            postpone_until = Some(Instant::now() + check_interval);
+                            match spawn_worker_with_retry(&exe_path, &cfg.config_path) {
+                                Some(w) => worker = w,
+                                None => break,
+                            }
+                        } else {
+                            unreachable!();
+                        }
+                    }
+                    Err(e) => {
+                        sup_log(&format!(
+                            "更新適用に失敗しました ({e}); 現行バージョンで続行します"
+                        ));
+                        let _ = fs::remove_file(&staged.staging_path);
+                        postpone_until = Some(Instant::now() + check_interval);
+                        match spawn_worker_with_retry(&exe_path, &cfg.config_path) {
+                            Some(w) => worker = w,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check if worker exited unexpectedly
+        if let Some(status) = worker.try_wait() {
+            worker.join_reader();
+            let lived = worker.spawned_at.elapsed();
+            sup_log(&format!(
+                "ワーカープロセスが終了しました (status={status}, uptime={}s)",
+                lived.as_secs()
+            ));
+
+            if pending_update_active && lived < health_promote_dur {
+                rapid_pending_failures += 1;
+                if !worker.ready || rapid_pending_failures >= 2 {
+                    sup_log(
+                        "更新直後のワーカー異常終了を検知したため、直前のバージョンへ自動ロールバックします。",
+                    );
+                    if let Err(e) = rollback_to_prev(&exe_path, &current_sha) {
+                        sup_log(&format!("ロールバック失敗: {e}"));
+                    } else {
+                        locks.clear();
+                        if let Err(e) = exec_self(&exe_path, &passthrough_args) {
+                            sup_log(&format!("ロールバック後の execv 失敗 ({e}); 継続します"));
+                            if let Ok(reacquired) = acquire_instance_locks(
+                                &exe_dir,
+                                &cfg.base_dir,
+                                Duration::from_secs(3),
+                            ) {
+                                locks = reacquired;
+                            }
+                        } else {
+                            unreachable!();
+                        }
+                    }
+                }
+            }
+
+            if lived >= Duration::from_secs(120) {
+                crash_backoff_secs = 2;
+            }
+            sup_log(&format!("{crash_backoff_secs}秒後にワーカーを再起動します..."));
+            let sleep_dl = Instant::now() + Duration::from_secs(crash_backoff_secs);
+            while Instant::now() < sleep_dl && !signal_stop_requested() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if signal_stop_requested() {
+                break;
+            }
+            // Cap at 120s so even an external crash loop cannot breach Discord's 1000 IDENTIFY/day limit.
+            crash_backoff_secs = (crash_backoff_secs * 2).min(120);
+            match spawn_worker_with_retry(&exe_path, &cfg.config_path) {
+                Some(w) => worker = w,
+                None => break,
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    updater_stop.store(true, Ordering::SeqCst);
+    // Do NOT block shutdown for a 180s in-flight HTTP download; release locks and exit promptly.
+    locks.clear();
+    sup_log("stopped cleanly");
+    Ok(())
+}
+
+/// Child worker entrypoint (`--internal-worker --config <path>`).
+pub fn run_worker(config_path: &Path) -> Result<(), String> {
+    install_signal_handlers();
+
+    // Cache binary hash early while binary is intact.
+    let _ = binary_sha256();
+
+    let cfg = config::load_config(config_path)?;
+    if !cfg.has_any_service() {
+        return Err("有効な Discord または PS 設定がありません".to_string());
+    }
+
+    verify_dir_writable(&cfg.log_dir)?;
+
+    // Warm up embedded assets upfront so any asset corruption fails before `ready`.
+    let _ = load_dex();
+    let _ = load_learnsets();
+
+    let control = ServiceControl::new();
+
+    // Stdin command listener: also detects parent Supervisor death (EOF) immediately.
+    {
+        let ctrl = control.clone();
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            let reader = BufReader::new(stdin.lock());
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                match line.trim() {
+                    "drain" => {
+                        ctrl.request_drain();
+                        let drain_ctrl = ctrl.clone();
+                        std::thread::spawn(move || {
+                            while drain_ctrl.is_draining() && !drain_ctrl.is_shutdown() {
+                                if drain_ctrl.active_matches() == 0 {
+                                    emit_ctrl("drained");
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                        });
+                    }
+                    "undrain" => {
+                        ctrl.cancel_drain();
+                    }
+                    "shutdown" => {
+                        ctrl.request_shutdown();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            // Parent closed stdin or died unexpectedly -> shut down cleanly (no orphan!).
+            ctrl.request_shutdown();
+        });
+    }
+
+    // Periodic log retention + `status.json` heartbeat thread
+    let mut threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    {
+        let log_dir = cfg.log_dir.clone();
+        let ctrl = control.clone();
+        let disc_on = cfg.discord.is_some();
+        let ps_names: Vec<String> = cfg.ps.iter().map(|a| a.name.clone()).collect();
+        let started_iso = utc_now_iso();
+        threads.push(std::thread::spawn(move || {
+            prune_logs(&log_dir);
+            let mut last_prune = Instant::now();
+            loop {
+                let status_val = json!({
+                    "ts": utc_now_iso(),
+                    "started_at": started_iso,
+                    "pid": std::process::id(),
+                    "version": version_info(),
+                    "discord_enabled": disc_on,
+                    "discord_connected": ctrl.is_discord_connected(),
+                    "discord_fatal": ctrl.is_discord_fatal(),
+                    "ps_accounts": ps_names,
+                    "ps_connected": ctrl.ps_connected_count(),
+                    "active_matches": ctrl.active_matches(),
+                    "draining": ctrl.is_draining(),
+                });
+                let status_path = log_dir.join("status.json");
+                if let Ok(pretty) = serde_json::to_string_pretty(&status_val) {
+                    let _ = write_text_atomic(&status_path, &format!("{pretty}\n"));
+                }
+                if last_prune.elapsed() >= LOG_PRUNE_INTERVAL {
+                    prune_logs(&log_dir);
+                    last_prune = Instant::now();
+                }
+                if !ctrl.sleep_interruptible(STATUS_HEARTBEAT_INTERVAL) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    // Discord + Castle service thread (panic-isolated with backoff)
+    if let Some(disc_cfg) = cfg.discord.clone() {
+        let log_dir = cfg.log_dir.clone();
+        let ctrl = control.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut backoff_secs: u64 = 5;
+            while !ctrl.is_shutdown() && !ctrl.is_discord_fatal() {
+                let started = Instant::now();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    discord::run_service(disc_cfg.clone(), log_dir.clone(), ctrl.clone());
+                }));
+                match res {
+                    Ok(()) => break,
+                    Err(_) => {
+                        safe_eprintln(&format!(
+                            "[discord] service panicked (isolated); restarting in {backoff_secs}s"
+                        ));
+                        ctrl.set_discord_connected(false);
+                        if started.elapsed() >= Duration::from_secs(120) {
+                            backoff_secs = 5;
+                        }
+                        if !ctrl.sleep_interruptible(Duration::from_secs(backoff_secs)) {
+                            break;
+                        }
+                        backoff_secs = (backoff_secs * 2).min(120);
+                    }
+                }
+            }
+        }));
+    }
+
+    // PS service threads (1 isolated thread per configured account)
+    for acct in cfg.ps.clone() {
+        let log_dir = cfg.log_dir.clone();
+        let ctrl = control.clone();
+        threads.push(std::thread::spawn(move || {
+            ps::run_service(acct, log_dir, ctrl);
+        }));
+    }
+
+    // Signal readiness to Supervisor
+    emit_ctrl("ready");
+
+    // Wait for shutdown signal
+    while !control.is_shutdown() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    for h in threads {
+        let _ = h.join();
+    }
+    Ok(())
+}

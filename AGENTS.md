@@ -5,7 +5,7 @@ Canonical invariants and codebase overview live in [`README.md`](README.md).
 ## 1. Fast Local Workflows
 
 - Use `cargo t` (`.cargo/config.toml` alias for `cargo test --workspace --lib --tests`) to test all crates (`nc2000-engine`, `conformance`, `nc2000-bot`, `nc2000-bot-cli`).
-- Run `cargo run --release -p nc2000-bot-cli -- self-test` for native binary smoke & throughput checks.
+- Run `cargo run --release -p nc2000-bot-cli -- --internal-selftest` for native binary smoke & throughput checks.
 
 ## 2. 2-Axis Epoch Discipline
 

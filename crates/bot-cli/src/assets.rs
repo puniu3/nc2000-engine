@@ -25,9 +25,14 @@ pub const EMBEDDED_LIVE_SEARCH_JSON: &str = include_str!("../../../data/live-sea
 pub const EMBEDDED_SEARCH_PROFILES_JSON: &str = include_str!("../../../data/search-profiles.json");
 
 pub const GIT_SHA: &str = env!("NC2000_GIT_SHA");
+pub const COMMIT_TS_STR: &str = env!("NC2000_COMMIT_TS");
 pub const BUILD_TARGET: &str = env!("NC2000_TARGET");
 pub const BUILD_TARGET_CPU: &str = env!("NC2000_TARGET_CPU");
 pub const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn commit_timestamp() -> u64 {
+    COMMIT_TS_STR.parse::<u64>().unwrap_or(0)
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct LiveSearchConfig {
@@ -132,6 +137,15 @@ pub fn version_info() -> Value {
         "target_cpu": BUILD_TARGET_CPU,
         "binary_sha256": binary_sha256(),
     })
+}
+
+pub fn short_git_sha() -> &'static str {
+    let n = GIT_SHA.len().min(7);
+    &GIT_SHA[..n]
+}
+
+pub fn presence_label() -> String {
+    format!("NC2000 {} ({})", compiled_preview::POLICY_EPOCH, short_git_sha())
 }
 
 pub fn provenance(client: &str, mode: &str, ruleset: &str) -> Value {

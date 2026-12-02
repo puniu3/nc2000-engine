@@ -42,6 +42,9 @@ data/team-selection-v2/stage-a-3000/
 /findings/
 /dist/
 pbs-bot.config.json
+nc2000-bot.json
+.nc2000-bot.lock
+.nc2000-bot.state.json
 data/pbs-opponent-db.json
 data/pbs-matches.jsonl
 data/pbs-traces/

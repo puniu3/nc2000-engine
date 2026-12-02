@@ -1,0 +1,122 @@
+name: Release nc2000-bot
+
+on:
+  push:
+    tags:
+      - 'bot-*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name to create/publish (e.g. bot-policy-v7-r2)'
+        required: true
+        type: string
+      ref:
+        description: 'Git ref/commit to build (defaults to current workflow ref)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-nc2000-bot-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Workspace Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace tests
+        run: cargo test --locked --workspace --lib --tests
+
+  release:
+    name: Build Static Musl Binary & Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static x86_64-unknown-linux-musl release
+        run: bash tools/build-bot-release.sh
+
+      - name: Verify live execution & self-test on Linux
+        run: |
+          BIN="dist/nc2000-bot-linux-x86_64-musl/nc2000-bot"
+          file "$BIN"
+          ldd "$BIN" 2>&1 || true
+          "$BIN" --version
+          "$BIN" --internal-selftest 256
+          (cd dist/nc2000-bot-linux-x86_64-musl && sha256sum -c SHA256SUMS)
+
+      - name: Publish atomic GitHub Release (draft -> upload -> latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [ -z "$TAG" ]; then
+            echo "error: empty release tag" >&2
+            exit 1
+          fi
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
+
+          OUT="dist/nc2000-bot-linux-x86_64-musl"
+          NOTES_FILE="docs/BOT-BINARY-BOUNDARY.md"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$OUT/nc2000-bot" \
+              "$OUT/SHA256SUMS" \
+              "$OUT/BOT-BINARY-BOUNDARY.md" \
+              --clobber
+            # Upload manifest.json LAST so polling bots never see a manifest pointing at an old binary.
+            gh release upload "$TAG" "$OUT/manifest.json" --clobber
+            gh release edit "$TAG" --draft=false --latest --notes-file "$NOTES_FILE"
+          else
+            # Create as draft first, upload all assets, then flip draft=false & latest atomically.
+            gh release create "$TAG" \
+              --draft \
+              --title "nc2000-bot (${TAG})" \
+              --notes-file "$NOTES_FILE" \
+              "$OUT/nc2000-bot" \
+              "$OUT/manifest.json" \
+              "$OUT/SHA256SUMS" \
+              "$OUT/BOT-BINARY-BOUNDARY.md"
+            gh release edit "$TAG" --draft=false --latest
+          fi

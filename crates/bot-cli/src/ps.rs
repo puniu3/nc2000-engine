@@ -9,6 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,9 @@ use crate::assets::{
     live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso, EMBEDDED_BELIEF_POOL_V3_JSON,
 };
-use crate::logger::append_jsonl;
+use crate::config::{PsAccountConfig, DEFAULT_PS_FORMAT};
+use crate::logger::{append_jsonl, safe_eprintln, safe_println};
+use crate::runtime::{ConnectedGuard, MatchGuard, ServiceControl};
 use crate::teams::{
     canonicalize_sets, embedded_v4_pool, load_pool_file, load_team_dir, pack_team, pick_team,
     unpack_team, ChosenTeam, TeamPool,
@@ -445,8 +448,16 @@ struct BattleDriver {
 }
 
 impl BattleDriver {
-    fn new(room: String, battle_idx: u64, own_team: ChosenTeam) -> Self {
-        let match_id = format!("{}-g{}", utc_now_file_stamp(), battle_idx + 1);
+    fn new(account_name: &str, room: String, battle_idx: u64, own_team: ChosenTeam) -> Self {
+        static GLOBAL_MATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = GLOBAL_MATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let acct_id = toid(account_name);
+        let acct_part = if acct_id.is_empty() { "ps" } else { &acct_id };
+        let match_id = format!(
+            "{}-{acct_part}-g{}-s{seq}",
+            utc_now_file_stamp(),
+            battle_idx + 1
+        );
         Self {
             room,
             match_id,
@@ -587,7 +598,7 @@ struct RuntimeCtx {
 impl RuntimeCtx {
     fn log(&self, msg: &str) {
         if !self.args.quiet {
-            eprintln!("[ps:{}] {msg}", self.args.name);
+            safe_eprintln(&format!("[ps:{}] {msg}", self.args.name));
         }
     }
 
@@ -638,6 +649,85 @@ impl RuntimeCtx {
 }
 
 pub fn run(args: PsArgs) -> Result<(), String> {
+    run_with_control(args, None)
+}
+
+/// Long-running self-healing PS service loop for consumer mode.
+/// Wraps `run_with_control` so transient errors (e.g., temporary missing `team_dir`
+/// or login server outage) retry cleanly with backoff without affecting other services.
+pub fn run_service(acct: PsAccountConfig, log_dir: PathBuf, control: ServiceControl) {
+    let args = PsArgs {
+        server: acct.server,
+        name: acct.name.clone(),
+        password: acct.password,
+        loginserver: "https://play.pokemonshowdown.com".to_string(),
+        format: DEFAULT_PS_FORMAT.to_string(),
+        team: "pool:random".to_string(),
+        pool: None,
+        team_dir: acct.team_dir.map(|p| p.to_string_lossy().into_owned()),
+        no_validate_pool: true,
+        challenge: String::new(),
+        accept: acct.accept,
+        games: 0,
+        mode: acct.mode,
+        opp_team_file: None,
+        dynamic_open_token: acct.dynamic_open_token,
+        iters: None,
+        preview_iters: None,
+        web_policy: None,
+        seed: None,
+        random: false,
+        timer: false,
+        lobby: acct.lobby,
+        no_lobby: false,
+        belief_prior: None,
+        pick_prior: None,
+        log_dir: Some(log_dir.to_string_lossy().into_owned()),
+        quiet: false,
+    };
+
+    let mut backoff_secs: u64 = 2;
+    while !control.is_shutdown() {
+        let started = Instant::now();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_control(args.clone(), Some(control.clone()))
+        }));
+        match res {
+            Ok(Ok(())) => {
+                if control.is_shutdown() {
+                    break;
+                }
+                backoff_secs = 2;
+            }
+            Ok(Err(err)) => {
+                safe_eprintln(&format!(
+                    "[ps:{}] service error: {err}; retrying in {backoff_secs}s",
+                    acct.name
+                ));
+                if started.elapsed() >= Duration::from_secs(60) {
+                    backoff_secs = 2;
+                }
+                if !control.sleep_interruptible(Duration::from_secs(backoff_secs)) {
+                    break;
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+            Err(_) => {
+                safe_eprintln(&format!(
+                    "[ps:{}] service panicked (isolated); restarting in {backoff_secs}s",
+                    acct.name
+                ));
+                if !control.sleep_interruptible(Duration::from_secs(backoff_secs)) {
+                    break;
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        }
+    }
+    safe_eprintln(&format!("[ps:{}] service stopped", acct.name));
+}
+
+pub fn run_with_control(args: PsArgs, control: Option<ServiceControl>) -> Result<(), String> {
     if !matches!(args.mode.as_str(), "blind" | "open") {
         return Err("--mode must be `blind` or `open`".to_string());
     }
@@ -773,19 +863,51 @@ pub fn run(args: PsArgs) -> Result<(), String> {
 
     let ws_url = normalize_ws_url(&ctx.args.server);
     let mut drivers: HashMap<String, BattleDriver> = HashMap::new();
+    let mut battle_guards: HashMap<String, MatchGuard> = HashMap::new();
     let mut battle_idx: u64 = 0;
     let mut current_team: Option<ChosenTeam> = Some(initial_team);
+    let mut reconnect_delay_ms: u64 = RECONNECT_MS;
+    let mut last_connect_err_log: Option<Instant> = None;
+
+    let is_shutdown = || control.as_ref().map(ServiceControl::is_shutdown).unwrap_or(false);
+    let is_draining = || control.as_ref().map(ServiceControl::is_draining).unwrap_or(false);
+    let sleep_ctrl = |dur: Duration| -> bool {
+        match control.as_ref() {
+            Some(c) => c.sleep_interruptible(dur),
+            None => {
+                std::thread::sleep(dur);
+                true
+            }
+        }
+    };
 
     loop {
-        if ctx.args.games > 0 && ctx.games_done >= ctx.args.games {
+        if is_shutdown() || (ctx.args.games > 0 && ctx.games_done >= ctx.args.games) {
             break;
         }
-        ctx.log(&format!("connecting to {ws_url}"));
+        if last_connect_err_log.is_none() {
+            ctx.log(&format!("connecting to {ws_url}"));
+        }
         let (mut ws, _) = match connect(&ws_url) {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                reconnect_delay_ms = RECONNECT_MS;
+                last_connect_err_log = None;
+                pair
+            }
             Err(e) => {
-                ctx.log(&format!("connect failed ({e}); retrying in {RECONNECT_MS}ms"));
-                std::thread::sleep(Duration::from_millis(RECONNECT_MS));
+                let should_log = last_connect_err_log
+                    .map(|t| t.elapsed() >= Duration::from_secs(60))
+                    .unwrap_or(true);
+                if should_log {
+                    ctx.log(&format!(
+                        "connect failed ({e}); retrying in {reconnect_delay_ms}ms"
+                    ));
+                    last_connect_err_log = Some(Instant::now());
+                }
+                if !sleep_ctrl(Duration::from_millis(reconnect_delay_ms)) {
+                    break;
+                }
+                reconnect_delay_ms = (reconnect_delay_ms * 2).min(30_000);
                 continue;
             }
         };
@@ -794,10 +916,12 @@ pub fn run(args: PsArgs) -> Result<(), String> {
 
         let mut challstr = String::new();
         let mut logged_in = false;
+        let mut _connected_guard: Option<ConnectedGuard> = None;
         let mut tried_assertion = false;
         let mut dynamic_open_authed = !ctx.dynamic_open;
         let mut dynamic_open_auth_deadline: Option<Instant> = None;
         let mut pending_challenges: HashMap<String, String> = HashMap::new();
+        let mut pending_accept_guard: Option<(MatchGuard, Instant)> = None;
         let mut outgoing_to = String::new();
         let mut last_challenge_at = Instant::now() - Duration::from_secs(60);
         let mut last_tick = Instant::now();
@@ -807,7 +931,7 @@ pub fn run(args: PsArgs) -> Result<(), String> {
         };
 
         'conn: loop {
-            if ctx.args.games > 0 && ctx.games_done >= ctx.args.games {
+            if is_shutdown() || (ctx.args.games > 0 && ctx.games_done >= ctx.args.games) {
                 let _ = ws.close(None);
                 break 'conn;
             }
@@ -846,12 +970,24 @@ pub fn run(args: PsArgs) -> Result<(), String> {
                                 .ok_or("no own team available for battle")?;
                             drivers.insert(
                                 room.to_string(),
-                                BattleDriver::new(room.to_string(), battle_idx, team),
+                                BattleDriver::new(
+                                    &ctx.args.name,
+                                    room.to_string(),
+                                    battle_idx,
+                                    team,
+                                ),
                             );
+                            if let Some(ctrl) = control.as_ref() {
+                                battle_guards.insert(room.to_string(), ctrl.enter_match());
+                            }
+                            pending_accept_guard = None;
                             battle_idx += 1;
                         }
                         if let Some(driver) = drivers.get_mut(room) {
                             handle_battle_frame(&mut ctx, driver, &lines, &mut ws)?;
+                            if driver.ended {
+                                battle_guards.remove(room);
+                            }
                         }
                     } else {
                         for line in lines {
@@ -878,6 +1014,9 @@ pub fn run(args: PsArgs) -> Result<(), String> {
                                         && !logged_in
                                     {
                                         logged_in = true;
+                                        if let Some(ctrl) = control.as_ref() {
+                                            _connected_guard = Some(ctrl.enter_ps_connected());
+                                        }
                                         ctx.log(&format!("logged in as {}", raw_name.trim()));
                                         if ctx.dynamic_open {
                                             dynamic_open_authed = false;
@@ -1023,16 +1162,27 @@ pub fn run(args: PsArgs) -> Result<(), String> {
             // 3. Periodic tick: cleanup finished rooms, accept/issue challenges
             if now.duration_since(last_tick) >= Duration::from_secs(1) {
                 last_tick = now;
-                drivers.retain(|_, d| {
-                    !(d.ended
+                drivers.retain(|r, d| {
+                    let drop_it = d.ended
                         && d.ended_at
                             .map(|t| now.duration_since(t) >= Duration::from_secs(5))
-                            .unwrap_or(false))
+                            .unwrap_or(false);
+                    if drop_it {
+                        battle_guards.remove(r);
+                    }
+                    !drop_it
                 });
+                if let Some((_, since)) = &pending_accept_guard {
+                    if now.duration_since(*since) >= Duration::from_secs(15) {
+                        pending_accept_guard = None;
+                    }
+                }
                 let active_battles = drivers.values().filter(|d| !d.ended).count();
                 if logged_in
                     && dynamic_open_authed
                     && active_battles == 0
+                    && pending_accept_guard.is_none()
+                    && !is_draining()
                     && (ctx.args.games == 0 || ctx.games_done < ctx.args.games)
                 {
                     if !ctx.args.challenge.is_empty() {
@@ -1071,24 +1221,40 @@ pub fn run(args: PsArgs) -> Result<(), String> {
                             })
                             .map(|(from, _)| from.clone());
                         if let Some(from) = candidate {
-                            let team = ctx.pick_next_team()?;
-                            let packed = pack_team(&team.sets);
-                            send_ws(&mut ws, &format!("|/utm {packed}"));
-                            send_ws(&mut ws, &format!("|/accept {from}"));
-                            ctx.log(&format!("accepting {from} (team {})", team.label));
-                            current_team = Some(team);
-                            pending_challenges.remove(&from);
+                            // Hold MatchGuard BEFORE re-checking drain & sending /accept so
+                            // drain cannot acknowledge zero active matches before |init|battle arrives.
+                            let guard = control.as_ref().map(ServiceControl::enter_match);
+                            if is_draining() {
+                                drop(guard);
+                            } else {
+                                let team = ctx.pick_next_team()?;
+                                let packed = pack_team(&team.sets);
+                                send_ws(&mut ws, &format!("|/utm {packed}"));
+                                send_ws(&mut ws, &format!("|/accept {from}"));
+                                ctx.log(&format!("accepting {from} (team {})", team.label));
+                                current_team = Some(team);
+                                pending_challenges.remove(&from);
+                                if let Some(g) = guard {
+                                    pending_accept_guard = Some((g, Instant::now()));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        if ctx.args.games > 0 && ctx.games_done >= ctx.args.games {
+        drop(pending_accept_guard);
+        drop(_connected_guard);
+        if is_shutdown() || (ctx.args.games > 0 && ctx.games_done >= ctx.args.games) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(RECONNECT_MS));
+        if !sleep_ctrl(Duration::from_millis(reconnect_delay_ms)) {
+            break;
+        }
+        reconnect_delay_ms = (reconnect_delay_ms * 2).min(30_000);
     }
+    drop(battle_guards);
 
     let summary = json!({
         "ok": ctx.rejections == 0 && ctx.desyncs == 0,
@@ -1102,7 +1268,7 @@ pub fn run(args: PsArgs) -> Result<(), String> {
         "rejections": ctx.rejections,
         "desyncs": ctx.desyncs,
     });
-    println!("{summary}");
+    safe_println(&summary.to_string());
     if ctx.rejections > 0 || ctx.desyncs > 0 {
         return Err(format!(
             "ps run completed with {} rejections and {} desyncs",
@@ -1368,6 +1534,15 @@ fn handle_battle_line(
                 }
             };
             driver.result = Some(res);
+        }
+        "noinit" | "deinit" | "expire" => {
+            if !driver.ended {
+                driver.ended = true;
+                driver.ended_at = Some(Instant::now());
+                driver.agent = None;
+                ctx.log(&format!("[{}] room ended ({cmd})", driver.room));
+            }
+            return Ok(());
         }
         _ => {}
     }

@@ -1,6 +1,11 @@
 pub mod assets;
 pub mod castle;
+pub mod config;
+pub mod discord;
 pub mod logger;
 pub mod ps;
+pub mod runtime;
 pub mod selftest;
+pub mod supervisor;
 pub mod teams;
+pub mod updater;

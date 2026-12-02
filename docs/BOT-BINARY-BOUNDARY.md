@@ -1,82 +1,91 @@
-# NC2000 Bot Binary Boundary & Operator Contract
+# NC2000 Bot — Consumer Single-Binary Appliance Contract
 
-This document defines the CLI/NDJSON interface, plaintext logging layout, and target build specification for `nc2000-bot` and the minimal Discord adapter (`tools/pbs-discord-bot.thin.js`).
+`nc2000-bot` is a **single, 100% statically linked native binary** embedding the battle engine, search core, NN weights, team/belief pools, native Discord Gateway v10 client, Gym Leader's Castle runner, Pokémon Showdown client, watchdog supervisor, and autonomous self-updater.
 
----
-
-## 1. Single Self-Contained Native Binary (`nc2000-bot`)
-
-All runtime data (`gen2stadium2.json`, `learnsets-gen2.json`, `i18n-ja.json`, `team-pool-v4/team-pool.json`, `belief-pool-v3/belief-pool.json`, `live-search.json`, `search-profiles.json`, and NN weights) is embedded directly into the `nc2000-bot` binary.
-
-### Target Host Contract (Debian 12 / Haswell)
-- Target triple: `x86_64-unknown-linux-gnu` (max glibc symbol `<= GLIBC_2.36`, dynamic linker `/lib64/ld-linux-x86-64.so.2`)
-- CPU tuning: `-C target-cpu=haswell` (`CFLAGS="-O3 -march=haswell -mtune=haswell"`, AVX2/FMA/BMI2, no AVX-512)
-- Optimization: `--release`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`
-- Dynamic library dependencies (`DT_NEEDED`): `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` only (pure-Rust TLS via `rustls` + `webpki-roots`).
+No Node.js, no `npm`, no `tar`, no `PS_ROOT`, no git fork sync, and no operator subcommands are required.
 
 ---
 
-## 2. Subcommands & CLI Contract
+## 1. Quick Install & Run (One Line)
 
-### `nc2000-bot version`
-Prints one JSON line with `binary_version`, `engine_git_sha`, `policy_epoch`, `castle_policy_epoch`, `target`, `target_cpu`, `binary_sha256`.
-
-### `nc2000-bot self-test [--bench-iters N]`
-Offline smoke verification (team codec/canonicalizer, `PD0` encoding, Castle `LLOG` transpiler, `castle-free` `ProtocolAgent` preview search & throughput). Emits one compact JSON summary line; exits `0` on pass.
-
-### `nc2000-bot castle [OPTIONS]`
-Plays Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`) games using strict EUC-JP HTTP/1.0, stateless HTML/PDAT parsing, stateless `LLOG` → canonical protocol transpilation into a single persistent `ProtocolAgent` (`castle-free` default), authoritative `<select>` + `PDAT` request/`ActionTable` binding, and plaintext logging.
-
-| Flag | Default | Notes |
-|---|---|---|
-| `--room ROOM` | `K` | Room letter `C`..`O`, Castle alias `第1`..`第6`, or full `PS.cgi` URL |
-| `--name NAME` | `nc2000bot` | Trainer name in `PS.cgi` |
-| `--pass PASS` | `nc2pass` | Entry password (never logged) |
-| `--msg MSG` | `よろしくおねがいします` | Host entry comment |
-| `--mode MODE` | `host` | `host` \| `join` \| `auto` |
-| `--team SPEC` | `pool:random` | `pool:random` \| `pool:ID` \| `pool:IDX` \| `FILE.json` \| `FILE.txt` |
-| `--pool FILE` | embedded v4 catalog | Custom JSON team pool override |
-| `--team-dir DIR` | *(none)* | Optional Showdown `.txt` team directory override |
-| `--iters N` / `--preview-iters N` | adaptive / live preview | Optional budget overrides |
-| `--games N` | `1` | Number of games (`0` = unlimited) |
-| `--host-timeout-sec S` | `240` | Wait timeout before leaving empty room (`0` = none) |
-| `--poll-ms MS` | `2500` | Polling interval while waiting |
-| `--tlimit SEC` / `--lturn N` | `0` / `0` | Host room parameters (`0` = unlimited -> `castle-free`) |
-| `--no-human-delay` | `false` | Disable minimum human-like pacing delay |
-| `--random` | `false` | Uniform legal driver for smoke testing |
-| `--events-stdout` | `false` | Emit NDJSON lifecycle events to `stdout` (diagnostic logs go to `stderr`) |
-| `--log-dir DIR` | *(none)* | Write plaintext decision/match/anomaly/raw-HTML logs under `DIR/castle/` |
-| `--belief-prior FILE` / `--pick-prior FILE` | *(none)* | Optional opt-in priors |
-
-### `nc2000-bot ps [OPTIONS]`
-Low-priority Pokémon Showdown WebSocket client (`--server`, `--name`, `--team`, `--team-dir`, `--challenge`, `--accept`, `--games`, `--mode`, `--log-dir`, etc.).
-
----
-
-## 3. Minimal Discord Bot ↔ `nc2000-bot castle` NDJSON Contract
-
-When `--events-stdout` is set, `stdout` emits UTF-8 NDJSON lines (`entry_status`, `match_start`, `match_end`):
-
-```json
-{"event":"entry_status","status":"success","room":"K","room_url":"http://psense.lib.net/PBS/_/K/PS.cgi"}
-{"event":"entry_status","status":"failed","reason":"room_occupied","room":"K","room_url":"http://psense.lib.net/PBS/_/K/PS.cgi"}
-{"event":"match_start","match_id":"...","side":0,"foe":"...","team_id":"..."}
-{"event":"match_end","match_id":"...","outcome":"WIN","decisions":19,"turns":15,"timed_out":false,"foe":"...","log_file":"decisions/....jsonl"}
+```bash
+curl -fLo nc2000-bot https://github.com/puniu3/nc2000-engine/releases/latest/download/nc2000-bot && chmod +x nc2000-bot && ./nc2000-bot
 ```
 
-`tools/pbs-discord-bot.thin.js` has a single job:
-1. Listen to Discord Gateway v10 on `approvedChannelId`.
-2. On `@mention`, spawn `nc2000-bot castle --room <room> --mode host --games 1 --events-stdout ...`.
-3. On `entry_status`: reply room link (`success`) or unavailable notice (`failed`).
-4. On `SIGINT` / `SIGTERM`: cleanly terminate any active child process.
+- On first launch without a config file, `./nc2000-bot` automatically creates a clean `nc2000-bot.json` template next to itself and exits with instructions.
+- Fill in your local secrets/paths (`discord.token`, `ps`, `log_dir`, etc.) and run `./nc2000-bot` again.
+- Once running, **all future updates apply automatically** (zero manual `curl`, zero `update` command, zero fork merges).
+- Optional `--config <PATH>` overrides auto-discovery; `--version` prints build metadata as JSON. Legacy subcommands (`castle`, `ps`, `update`) are abolished.
 
 ---
 
-## 4. Plaintext Logging (`--log-dir`)
+## 2. Target Build Contract (Universal Static Linux x86_64)
 
-Logs are written directly in plaintext (no pseudonymization, no salt) for full post-mortem reproducibility:
+- Target triple: `x86_64-unknown-linux-musl` (**100% statically linked** — zero `PT_INTERP`, zero `DT_NEEDED`, zero `GLIBC_*` dependency)
+- CPU baseline: portable `x86-64` (no AVX2/AVX-512 assumptions; zero `SIGILL` risk on older CPUs/VMs/containers)
+- Allocator: `mimalloc`
+- TLS: pure-Rust `rustls` + embedded `webpki-roots` (immune to missing/outdated host CA bundles)
+- Optimization: `--release`, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"` (for per-service thread panic isolation), stripped symbols
 
-- `<log-dir>/castle/decisions/<match_id>.jsonl`: every decision with `protocol_delta`, `request`, `legal_options`, `root_policy`, `belief_info`, `submitted`, `resolution`, `iterations`, `think_ms`, `fallback`, `unrecognized_llog_lines`.
-- `<log-dir>/castle/matches.jsonl`: per-game summary (`outcome`, `turns`, `decisions`, `foe`, `own_team`, `seed`, `llog_file`, `ruleset`, `provenance`).
-- `<log-dir>/castle/llog/<match_id>.html`: final raw `LLOG` HTML snapshot.
-- `<log-dir>/castle/anomalies.jsonl` + `<log-dir>/castle/html/*.html`: raw HTML/LLOG dumps whenever a fallback, server error, or unrecognized LLOG line occurs.
+---
+
+## 3. Minimal Local Configuration (`nc2000-bot.json`)
+
+Only host-local secrets, identities, and paths live in `nc2000-bot.json`. All search policies, budgets, RNG seeding, retry/reconnect rules, Discord behavior, and log retention are controlled upstream inside the binary.
+
+```json
+{
+  "log_dir": "./logs",
+  "discord": {
+    "token": "",
+    "channel_id": "989231786288611388",
+    "room": "K",
+    "name": "NC2000Bot",
+    "pass": "nc2000pass",
+    "msg": "よろしくお願いします",
+    "greet_text": "よろしくお願いします",
+    "team_dir": ""
+  },
+  "ps": [
+    {
+      "name": "puniu3gati",
+      "server": "ws://127.0.0.1:8000/showdown/websocket"
+    },
+    {
+      "name": "puniu3mazi",
+      "server": "ws://127.0.0.1:8000/showdown/websocket",
+      "team_dir": "./teams-nc2000"
+    }
+  ]
+}
+```
+
+- Auto-discovery checks `nc2000-bot.json` and legacy `pbs-bot.config.json` (both next to the binary, in CWD, and under `private/`).
+- Forgiving parser ignores unknown keys, `//` / `/* */` comments, and trailing commas. Relative paths resolve from the config file's directory.
+- Discord and PS accounts run in isolated threads; an unconfigured or disconnected service never crashes the others.
+
+---
+
+## 4. Autonomous Self-Update & No-Brick Safeguards
+
+Inside the single binary, a lightweight **Parent Supervisor** manages the **Child Worker** (`--internal-worker`):
+
+1. **Single-instance lock (`flock`)**: Prevents accidental double-launches from colliding on Room K or PS accounts (auto-released by kernel even on `SIGKILL`).
+2. **Release polling**: Checks `https://github.com/puniu3/nc2000-engine/releases/latest/download/manifest.json` on startup and every 15 minutes (direct release redirect; no GitHub REST API rate limit).
+3. **Strict verification before touching disk**:
+   - Validates `target`, safe asset filename, size bounds, and exact streaming **SHA-256**.
+   - Runs candidate `--internal-selftest` AND `--internal-check-config` against the host's live config file (zero network side effects).
+4. **Match-safe drain**: Pauses new PS challenge acceptance and replies "アップデート準備中です..." to Discord `@mention`s until all active matches complete (never drops a live game).
+5. **Atomic swap + `execv`**: Backs up current binary to `nc2000-bot.prev`, writes pending-update state, atomically renames candidate in place, and `execv`s in place (same PID; works seamlessly under `systemd`, `tmux`, or bare shell).
+6. **Automatic rollback & quarantine**: If the new binary fails to stay healthy for 30 seconds after restart, the supervisor automatically restores `nc2000-bot.prev`, quarantines the bad SHA-256 in `.nc2000-bot.state.json`, and re-execs the known-good binary.
+7. **Live external observability**: Sets Discord Bot Presence to `NC2000 <policy_epoch> (<short_sha>)` so live deployed version is visible without host SSH access.
+
+---
+
+## 5. Plaintext Logging & Unattended Retention (`log_dir`)
+
+Logs are written in plaintext for full post-mortem reproducibility and automatically bounded so unattended operation never fills disk (30-day retention, 512 MiB cap, 20 MiB JSONL rotation):
+
+- `<log_dir>/status.json`: live version, git SHA, PID, enabled services, active matches (refreshed every 60s).
+- `<log_dir>/castle/decisions/<match_id>.jsonl`, `matches.jsonl`, `llog/<match_id>.html`, `anomalies.jsonl`, `html/*.html`.
+- `<log_dir>/ps/decisions/<match_id>.jsonl`, `matches.jsonl`.

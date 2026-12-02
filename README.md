@@ -7,13 +7,12 @@ Rust battle engine, imperfect-information search bot, and native Gym Leader's Ca
 - **`crates/engine`**: Gen 2 Stadium 2 & Gym Leader's Castle battle engine, `CompactBattle`, team validator/canonicalizer, and compact `NC2-…` replay codec.
 - **`crates/conformance`**: Bit-for-bit PS reference conformance harness (`fixtures/corpus-v1/`).
 - **`crates/bot`**: Imperfect-information search core (`BlindSearch`, `ProtocolAgent`, `ProtocolTracker`, `Observer`, `Belief`, endgame solvers, `CF-V_net` / `P_net`). Single source of truth for all Gen 2 & Castle observation rules.
-- **`crates/bot-cli`** (`nc2000-bot`): Self-contained native binary embedding all runtime data and NN weights.
+- **`crates/bot-cli`** (`nc2000-bot`): Self-contained, 100% static consumer appliance binary embedding all runtime data, NN weights, native Discord Gateway v10 + Castle runner, PS client, watchdog supervisor, log retention, and no-brick auto-updater.
   - **Castle (`castle/`)**: 4-layer stateless boundary (`http.rs` → `page.rs` → `transpile.rs` → `session.rs` + thin `mod.rs`). Transpiles Castle `LLOG` directly into canonical protocol lines fed incrementally to a single persistent `ProtocolAgent` per match, with authoritative `<select>` + `PDAT` request / `ActionTable` binding and plaintext logs.
-  - **PS (`ps.rs`)**: Low-priority WebSocket client sharing `ProtocolAgent`.
+  - **Discord (`discord.rs`) & PS (`ps.rs`)**: Native Rust `tungstenite`/`ureq` clients sharing `ProtocolAgent`, orchestrated by `supervisor.rs` + `updater.rs` + forgiving `config.rs` (`./nc2000-bot` with zero operator subcommands).
 - **`tools/`**:
-  - [`tools/pbs-discord-bot.thin.js`](tools/pbs-discord-bot.thin.js): Minimal Discord Gateway v10 adapter (`@mention` → spawn `nc2000-bot castle` → reply room link; clean `SIGTERM` shutdown).
   - [`tools/pbs-shadow-replay.py`](tools/pbs-shadow-replay.py): Gate B 711-real-Castle-log reference oracle.
-  - [`tools/build-bot-release.sh`](tools/build-bot-release.sh): Debian 12 / Haswell (`x86_64-unknown-linux-gnu.2.36`) release builder.
+  - [`tools/build-bot-release.sh`](tools/build-bot-release.sh): Portable 100% static `x86_64-unknown-linux-musl` release builder (also automated via [`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
 ## Invariants
 
@@ -30,13 +29,10 @@ Rust battle engine, imperfect-information search bot, and native Gym Leader's Ca
 # Full Rust workspace tests (engine, conformance, bot, bot-cli)
 cargo t
 
-# Minimal Discord adapter tests
-node --test tools/pbs-discord-adapter.test.cjs
-
 # Offline native binary smoke & throughput check
-cargo run --release -p nc2000-bot-cli -- self-test --bench-iters 256
+cargo run --release -p nc2000-bot-cli -- --internal-selftest 256
 
-# Haswell Linux release bundle
+# Universal static Linux x86_64 release binary (`x86_64-unknown-linux-musl`)
 tools/build-bot-release.sh
 ```
 

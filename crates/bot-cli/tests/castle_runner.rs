@@ -2,7 +2,7 @@
 //! the HTTP client is replaced. No listeners, live rooms, credentials or logs.
 use clap::Parser;
 use nc2000_bot_cli::{assets, logger, teams};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 #[allow(dead_code)]
@@ -31,6 +31,7 @@ struct Exchange {
     url: &'static str,
     required_fields: &'static [(&'static str, &'static str)],
     reply: HttpResponse,
+    shutdown_on_reply: bool,
 }
 
 fn exchange(method: &'static str, url: &'static str, reply: HttpResponse) -> Exchange {
@@ -39,6 +40,7 @@ fn exchange(method: &'static str, url: &'static str, reply: HttpResponse) -> Exc
         url,
         required_fields: &[],
         reply,
+        shutdown_on_reply: false,
     }
 }
 
@@ -60,6 +62,7 @@ fn redirect(location: &str) -> HttpResponse {
 
 thread_local! {
     static SCRIPT: RefCell<VecDeque<Exchange>> = RefCell::default();
+    static STOP: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct ScriptedClient;
@@ -94,6 +97,9 @@ impl ScriptedClient {
                     fields.iter().map(|(k, _)| k).collect::<Vec<_>>()
                 );
             }
+            if step.shutdown_on_reply {
+                STOP.set(true);
+            }
             Ok(step.reply)
         })
     }
@@ -125,6 +131,24 @@ struct Options {
 }
 
 fn play(steps: Vec<Exchange>) -> Result<(), String> {
+    play_using(steps, runner::run)
+}
+
+fn play_with_hooks(
+    steps: Vec<Exchange>,
+    initially_stopped: bool,
+    on_entry: impl FnMut(&str, Option<&str>, &str),
+) -> Result<(), String> {
+    STOP.set(initially_stopped);
+    play_using(steps, |args| {
+        runner::run_with_hooks(args, || STOP.get(), on_entry)
+    })
+}
+
+fn play_using(
+    steps: Vec<Exchange>,
+    run: impl FnOnce(runner::CastleArgs) -> Result<(), String>,
+) -> Result<(), String> {
     SCRIPT.with(|script| *script.borrow_mut() = steps.into());
     let opts = Options::parse_from([
         "test",
@@ -139,11 +163,15 @@ fn play(steps: Vec<Exchange>) -> Result<(), String> {
         "--quiet",
         "--no-human-delay",
     ]);
-    let result = runner::run(opts.args);
+    let result = run(opts.args);
     SCRIPT.with(|script| {
         assert!(
             script.borrow().is_empty(),
-            "runner stopped early: {result:?}"
+            "runner stopped early with {result:?}, next expected request: {:?}",
+            script
+                .borrow()
+                .front()
+                .map(|e| (e.method, e.url, e.required_fields))
         )
     });
     result
@@ -157,6 +185,45 @@ fn reach_registration() -> Vec<Exchange> {
             ..exchange("POST", ROOM, redirect("/_/PDINPUT.cgi?sim=K%2Btest"))
         },
     ]
+}
+
+fn withdrawal() -> Exchange {
+    Exchange {
+        required_fields: &[("ACTION", "TAIJOU")],
+        ..exchange("POST", ROOM, html("ok"))
+    }
+}
+
+#[test]
+fn cancelled_castle_launch_performs_no_room_request() {
+    play_with_hooks(vec![], true, |_, _, _| panic!("unexpected entry")).unwrap();
+}
+
+#[test]
+fn waiting_host_withdraws_once_when_entry_callback_requests_shutdown() {
+    let mut steps = reach_registration();
+    steps.push(exchange("POST", PDINPUT, html("ok")));
+    steps.push(exchange("GET", ROOM, html("エントリー完了しました")));
+    steps.push(withdrawal());
+    let mut entries = Vec::new();
+    play_with_hooks(steps, false, |status, reason, url| {
+        entries.push((status.to_owned(), reason.map(str::to_owned), url.to_owned()));
+        STOP.set(true);
+    })
+    .unwrap();
+    assert_eq!(entries, [("success".to_owned(), None, ROOM.to_owned())]);
+}
+
+#[test]
+fn cancelled_registration_withdraws_when_server_has_confirmed_entry() {
+    let mut steps = reach_registration();
+    steps.push(exchange("POST", PDINPUT, html("ok")));
+    steps.push(Exchange {
+        shutdown_on_reply: true,
+        ..exchange("GET", ROOM, html("エントリー完了しました"))
+    });
+    steps.push(withdrawal());
+    play_with_hooks(steps, false, |_, _, _| {}).unwrap();
 }
 
 #[test]

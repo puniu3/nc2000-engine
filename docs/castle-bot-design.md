@@ -4,10 +4,10 @@
 
 ---
 
-## Decision 1: Ownership Boundary (Upstream vs. Operational Fork)
+## Decision 1: Ownership Boundary (Upstream Single Binary vs. Operator Host)
 
-- **Downstream operational fork (`hm0615g/nc2000-engine`)**: Owns live Gym Leader's Castle (`PS.cgi`) transport, room management, Discord bot integration, and operational log conversion.
-- **Upstream (`nc2000-engine`)**: Owns Castle ruleset engine correctness (`Battle`, `CompactBattle`, `Validator`, compact replay), the Core Engine SDK / WASM API, and **playing-strength optimization of the bot itself under Castle rules** (search, evaluation, belief/observation, endgame solvers, NN fine-tuning, and team/mixture tuning).
+- **Upstream (`puniu3/nc2000-engine`)**: Owns the entire self-contained static `nc2000-bot` binary — Gen 2 / Castle engine correctness (`Battle`, `CompactBattle`, `Validator`, compact replay), search/belief/NN/team-pool strength, live Castle (`PS.cgi`) transport & LLOG transpilation, Pokémon Showdown client, native Discord Gateway v10 integration, watchdog supervision, log retention, and automated GitHub Releases delivery.
+- **Operator host**: Runs the single auto-updating `./nc2000-bot` binary with a minimal host-local `nc2000-bot.json` (secrets, room/account identities, `log_dir`, optional custom `teams-nc2000/`). No git fork sync, no Node.js runtime, and no local builds are required.
 
 ---
 

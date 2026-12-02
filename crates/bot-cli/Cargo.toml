@@ -19,6 +19,7 @@ nc2000-engine = { path = "../engine" }
 nc2000-bot = { path = "../bot" }
 clap = { version = "4", features = ["derive", "env"] }
 encoding_rs = "0.8"
+libc = "0.2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
