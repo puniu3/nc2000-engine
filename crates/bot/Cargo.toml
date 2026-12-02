@@ -2,7 +2,7 @@
 name = "nc2000-bot"
 version = "0.1.0"
 edition = "2021"
-description = "Search bots for nc2000-engine: MCTS/DUCT, state-keyed skuct, RM mixed strategies, imperfect-info blind agent, baked preview tables"
+description = "Imperfect-information search core for nc2000-engine: Bayesian Root Double-Oracle, CF-V_net/P_net PUCT, live Team Preview, Belief/Observer, and endgame solvers"
 license.workspace = true
 repository.workspace = true
 
@@ -24,5 +24,3 @@ mi = ["dep:mimalloc"]
 
 [dev-dependencies]
 conformance = { path = "../conformance" }
-pprof = { version = "0.15.0", features = ["flamegraph"] }
-sha2 = "0.10"

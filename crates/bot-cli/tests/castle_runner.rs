@@ -1,6 +1,5 @@
 //! Exercise the production polling loop against a finite CGI transcript. Only
 //! the HTTP client is replaced. No listeners, live rooms, credentials or logs.
-use clap::Parser;
 use nc2000_bot_cli::{assets, logger, teams};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -124,12 +123,6 @@ impl ScriptedClient {
     }
 }
 
-#[derive(Parser)]
-struct Options {
-    #[command(flatten)]
-    args: runner::CastleArgs,
-}
-
 fn play(steps: Vec<Exchange>) -> Result<(), String> {
     play_using(steps, runner::run)
 }
@@ -150,20 +143,16 @@ fn play_using(
     run: impl FnOnce(runner::CastleArgs) -> Result<(), String>,
 ) -> Result<(), String> {
     SCRIPT.with(|script| *script.borrow_mut() = steps.into());
-    let opts = Options::parse_from([
-        "test",
-        "--room",
-        ROOM,
-        "--mode",
-        "host",
-        "--poll-ms",
-        "500",
-        "--seed",
-        "1",
-        "--quiet",
-        "--no-human-delay",
-    ]);
-    let result = run(opts.args);
+    let args = runner::CastleArgs {
+        room: ROOM.to_string(),
+        mode: "host".to_string(),
+        poll_ms: 500,
+        seed: Some(1),
+        quiet: true,
+        no_human_delay: true,
+        ..Default::default()
+    };
+    let result = run(args);
     SCRIPT.with(|script| {
         assert!(
             script.borrow().is_empty(),

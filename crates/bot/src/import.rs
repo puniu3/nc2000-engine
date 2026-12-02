@@ -52,7 +52,7 @@ use nc2000_engine::state::{
 use crate::belief::Belief;
 use crate::blind::BlindSearch;
 use crate::observe::{move_matches, MonObs, Observer};
-use crate::preview::{MetaPool, TableSet};
+use crate::preview::MetaPool;
 use crate::rng::SplitMix64;
 use crate::smmcts::RmConfig;
 
@@ -2726,7 +2726,6 @@ pub struct ProtocolAgent {
     side: usize,
     cfg: RmConfig,
     pool: MetaPool,
-    tables: TableSet,
     own_sets: Vec<PokemonSet>,
     pinned_sets: Option<Vec<PokemonSet>>,
     /// M18 community belief prior for the hidden-team fallback imputation.
@@ -2742,7 +2741,6 @@ pub struct ProtocolAgent {
     battle: Option<Battle>,
     search: Option<BlindSearch>,
     adaptive_budget: Option<crate::adaptive_budget::AdaptiveBattleBudget>,
-    baked: Option<SearchChoice>,
     forced: Option<String>,
     request: Option<Request>,
     /// Decision points where the synthesized own-side legal set differed
@@ -2765,19 +2763,17 @@ impl ProtocolAgent {
     }
 
     pub fn new_with_ruleset(
-        dex: &Dex,
+        _dex: &Dex,
         side: usize,
         pool: MetaPool,
         cfg: RmConfig,
         seed: u64,
         ruleset: Ruleset,
     ) -> ProtocolAgent {
-        let tables = TableSet::from_pool(dex, &pool);
         ProtocolAgent {
             side,
             cfg,
             pool,
-            tables,
             own_sets: Vec::new(),
             pinned_sets: None,
             prior: None,
@@ -2791,7 +2787,6 @@ impl ProtocolAgent {
             battle: None,
             search: None,
             adaptive_budget: None,
-            baked: None,
             forced: None,
             request: None,
             legality_drift: 0,
@@ -2812,10 +2807,6 @@ impl ProtocolAgent {
 
     pub fn set_own_team(&mut self, sets: Vec<PokemonSet>) {
         self.own_sets = sets;
-    }
-
-    pub fn set_fallback_policy(&mut self, policy: crate::belief::FallbackPolicy) {
-        self.fallback_policy = policy;
     }
 
     /// Open-team-sheet mode: the opponent's true sets are public.
@@ -2869,10 +2860,6 @@ impl ProtocolAgent {
         self.pinned_sets.is_none() && self.pick_prior.is_some()
     }
 
-    pub fn add_pair_json(&mut self, json: &str) -> Result<(), String> {
-        self.tables.add_pair_json(json)
-    }
-
     pub fn side(&self) -> usize {
         self.side
     }
@@ -2916,7 +2903,6 @@ impl ProtocolAgent {
         let req = Request::parse(dex, request_json)?;
         if req.wait {
             self.search = None;
-            self.baked = None;
             self.forced = None;
             self.request = None;
             return Ok(false);
@@ -2990,7 +2976,6 @@ impl ProtocolAgent {
         // search + preview policy
         let mut search =
             BlindSearch::from_observation(&pos, dex, self.cfg.clone(), self.side, self.rng.next());
-        self.baked = None;
         self.forced = None;
         let mut adaptive_budget = Some(Default::default());
         if search.is_preview() {
@@ -3012,31 +2997,7 @@ impl ProtocolAgent {
             if allowed.iter().any(|&a| a) {
                 search.mask_actions(&allowed);
             }
-            // baked pair tables, restricted to the legal picks (skipped on Castle
-            // where PS baked tables do not apply, and when an active PickPrior
-            // conditions the opponent's Team Preview)
-            if !battle.is_castle() && !belief.has_active_pick_draws(obs) {
-                let pick = if self.pinned_sets.is_some() {
-                    filtered_open_preview(&self.tables, &battle, self.side, &levels, &mut self.rng)
-                } else {
-                    filtered_baked_preview(
-                        &self.tables,
-                        belief,
-                        &battle,
-                        self.side,
-                        &levels,
-                        &mut self.rng,
-                    )
-                };
-                if let Some(c) = pick {
-                    if search.actions().contains(&c) {
-                        self.baked = Some(c);
-                    }
-                }
-            }
-            if self.baked.is_none() {
-                search.prune_preview_aliases(dex);
-            }
+            search.prune_preview_aliases(dex);
             if belief.has_preview_prior(obs) {
                 search.set_opponent_preview_prior(true);
             }
@@ -3071,14 +3032,9 @@ impl ProtocolAgent {
         Ok(true)
     }
 
-    /// Baked preview pick when one applies (ready-to-submit input string).
-    pub fn baked_preview(&self, dex: &Dex) -> Option<String> {
-        self.baked.map(|c| c.to_input(dex))
-    }
-
     pub fn step(&mut self, dex: &Dex, n: u32) -> Result<u32, String> {
         let search = self.search.as_mut().ok_or("step before on_request")?;
-        if self.baked.is_some() || self.forced.is_some() {
+        if self.forced.is_some() {
             return Ok(search.iterations());
         }
         let belief = self.belief.as_ref().ok_or("no belief")?;
@@ -3086,12 +3042,12 @@ impl ProtocolAgent {
         Ok(search.step(dex, belief, obs, n))
     }
 
-    /// Legacy battle policy with deterministic early stopping. An ordinary
-    /// step() can still extend the same tree for a fixed-budget comparison.
-    /// Preview keeps its own caller-supplied budget.
+    /// Adaptive battle policy (`SteppedRootDo` + `LegacyAdaptive` handoff) with
+    /// deterministic early stopping. An ordinary `step()` can still extend the
+    /// same tree for a fixed-budget comparison.
     pub fn step_adaptive_battle(&mut self, dex: &Dex, n: u32) -> Result<u32, String> {
         let search = self.search.as_mut().ok_or("adaptive step before request")?;
-        if self.baked.is_some() || self.forced.is_some() {
+        if self.forced.is_some() {
             return Ok(search.iterations());
         }
         let belief = self.belief.as_ref().ok_or("no belief")?;
@@ -3116,25 +3072,10 @@ impl ProtocolAgent {
         clock: &mut impl FnMut() -> f64,
     ) -> Result<u32, String> {
         let search = self.search.as_mut().ok_or("step before on_request")?;
-        if self.baked.is_some() || self.forced.is_some() { return Ok(search.iterations()); }
+        if self.forced.is_some() { return Ok(search.iterations()); }
         let belief = self.belief.as_ref().ok_or("no belief")?;
         let obs = self.observer.as_ref().ok_or("no observer")?;
         Ok(search.step_with_endgame(dex, belief, obs, n, session, clock))
-    }
-
-    pub fn step_observed(
-        &mut self,
-        dex: &Dex,
-        n: u32,
-        trace: &mut impl FnMut(crate::smmcts::SearchTrace<'_>),
-    ) -> Result<u32, String> {
-        let search = self.search.as_mut().ok_or("step before on_request")?;
-        if self.baked.is_some() || self.forced.is_some() {
-            return Ok(search.iterations());
-        }
-        let belief = self.belief.as_ref().ok_or("no belief")?;
-        let obs = self.observer.as_ref().ok_or("no observer")?;
-        Ok(search.step_observed(dex, belief, obs, n, trace))
     }
 
     /// The callback returns a side-0 reward in [0, 1]; the flag marks a newly expanded leaf.
@@ -3145,7 +3086,7 @@ impl ProtocolAgent {
         leaf: &mut impl FnMut(&mut Battle, &mut SplitMix64, bool) -> f64,
     ) -> Result<u32, String> {
         let search = self.search.as_mut().ok_or("step before on_request")?;
-        if self.baked.is_some() || self.forced.is_some() {
+        if self.forced.is_some() {
             return Ok(search.iterations());
         }
         let belief = self.belief.as_ref().ok_or("no belief")?;
@@ -3158,9 +3099,6 @@ impl ProtocolAgent {
     pub fn best(&mut self, dex: &Dex) -> Option<String> {
         if let Some(f) = &self.forced {
             return Some(f.clone());
-        }
-        if let Some(c) = self.baked {
-            return Some(c.to_input(dex));
         }
         let search = self.search.as_ref()?;
         let best = ps_input(dex, search.best()?);
@@ -3184,7 +3122,6 @@ impl ProtocolAgent {
     pub fn decision_policy(&self, dex: &Dex, mode: crate::decision::PolicyMode) -> Option<crate::decision::DecisionPolicy<String>> {
         use crate::decision::DecisionPolicy;
         if let Some(input) = &self.forced { return Some(DecisionPolicy::pure("forced", input.clone())); }
-        if let Some(action) = self.baked { return Some(DecisionPolicy::pure("preview-sampled", action.to_input(dex))); }
         let search = self.search.as_ref()?;
         let policy = search.decision_policy(mode)?.map(|&action| ps_input(dex, action));
         let req = self.request.as_ref()?;
@@ -3228,12 +3165,6 @@ impl ProtocolAgent {
         use crate::decision::DecisionPolicy;
         if let Some(input) = &self.forced {
             return Some(DecisionPolicy::pure("forced", input.clone()));
-        }
-        if let Some(action) = self.baked {
-            return Some(DecisionPolicy::pure(
-                "preview-sampled",
-                action.to_input(dex),
-            ));
         }
         let search = self.search.as_ref()?;
         let req = self.request.as_ref()?;
@@ -3291,7 +3222,7 @@ impl ProtocolAgent {
         };
         serde_json::json!({
             "iterations": iterations,
-            "baked": self.baked.is_some(),
+            "baked": false,
             "forced": self.forced,
             "actions": rows,
         })
@@ -3369,77 +3300,6 @@ fn team_total_level(levels: &[i32], slots: &[u8; 3]) -> i32 {
         .filter(|&&s| s != 0)
         .map(|&s| levels.get(s as usize - 1).copied().unwrap_or(0))
         .sum()
-}
-
-/// `open_preview_pick` restricted to Max-Total-Level-legal actions.
-fn filtered_open_preview(
-    tables: &TableSet,
-    battle: &Battle,
-    side: usize,
-    levels: &[i32],
-    rng: &mut SplitMix64,
-) -> Option<SearchChoice> {
-    let (tab, i_am_a) = tables.lookup(battle, side)?;
-    let p = if i_am_a { &tab.sol.p_a } else { &tab.sol.p_b };
-    sample_filtered(tables, p, levels, battle.preview_level_caps[side], rng)
-}
-
-/// `baked_preview_pick` restricted to Max-Total-Level-legal actions.
-fn filtered_baked_preview(
-    tables: &TableSet,
-    belief: &Belief,
-    battle: &Battle,
-    side: usize,
-    levels: &[i32],
-    rng: &mut SplitMix64,
-) -> Option<SearchChoice> {
-    if belief.candidate_count() != 1 {
-        return None;
-    }
-    let opp = belief.alive()[0];
-    let me = tables.side_index(battle, side)?;
-    let (tab, i_am_a) = tables.pair_by_idx(me, opp)?;
-    let p = if i_am_a { &tab.sol.p_a } else { &tab.sol.p_b };
-    sample_filtered(tables, p, levels, battle.preview_level_caps[side], rng)
-}
-
-/// Sample a mixed preview policy conditioned on the PS-legal action subset
-/// (renormalized; degenerate rows fall back to the legal argmax).
-fn sample_filtered(
-    tables: &TableSet,
-    p: &[f64],
-    levels: &[i32],
-    cap: Option<u32>,
-    rng: &mut SplitMix64,
-) -> Option<SearchChoice> {
-    let actions = tables.actions();
-    let legal: Vec<usize> = (0..p.len())
-        .filter(|&i| cap.is_none_or(|c| team_total_level(levels, &actions[i]) <= c as i32))
-        .collect();
-    if legal.is_empty() {
-        return None;
-    }
-    let mass: f64 = legal.iter().map(|&i| p[i]).sum();
-    let pick = if mass <= 0.0 {
-        legal
-            .iter()
-            .copied()
-            .max_by(|&a, &b| p[a].total_cmp(&p[b]))
-            .unwrap()
-    } else {
-        let u = rng.next_f64() * mass;
-        let mut acc = 0.0;
-        let mut pick = legal[legal.len() - 1];
-        for &i in &legal {
-            acc += p[i];
-            if u < acc {
-                pick = i;
-                break;
-            }
-        }
-        pick
-    };
-    Some(SearchChoice::Team(actions[pick]))
 }
 
 #[cfg(test)]

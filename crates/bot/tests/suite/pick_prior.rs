@@ -1,6 +1,4 @@
-use conformance::fixture::repo_root;
 use nc2000_bot::pick_prior::{PickPrior, PreviewMon};
-use nc2000_bot::preview::load_meta_pool;
 use nc2000_bot::{Belief, Observer, SplitMix64};
 use nc2000_engine::battle::SearchChoice;
 use nc2000_engine::state::Battle;

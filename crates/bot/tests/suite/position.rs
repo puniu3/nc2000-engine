@@ -8,7 +8,6 @@
 //! reason, and analyzed as the thing they described.
 
 use conformance::fixture::repo_root;
-use nc2000_bot::analysis;
 use nc2000_bot::import::ProtocolAgent;
 use nc2000_bot::position::{synthesize_spec, PositionSpec};
 use nc2000_bot::preview::{load_meta_pool, MetaPool};
@@ -170,7 +169,7 @@ fn a_position_is_analyzed_and_every_legal_action_is_scored() {
     let mut agent = ProtocolAgent::new(&dex, 0, pool(), cfg, 11);
     agent.set_position(&dex, &spec).unwrap();
     agent.step(&dex, 600).unwrap();
-    let r = analysis::report(&agent, &dex, 4, 11);
+    let r: Value = serde_json::from_str(&agent.root_policy(&dex)).unwrap();
 
     let actions = r["actions"].as_array().unwrap();
     // four moves + two live benched mons
@@ -182,94 +181,13 @@ fn a_position_is_analyzed_and_every_legal_action_is_scored() {
     let total: f64 = actions.iter().map(|a| a["frac"].as_f64().unwrap()).sum();
     assert!((total - 1.0).abs() < 1e-6, "visit shares must sum to 1, got {total}");
     for a in actions {
-        for key in ["mean", "equity"] {
-            let v = a[key].as_f64().unwrap();
-            assert!((0.0..=1.0).contains(&v), "{key} out of range: {a}");
-        }
-        // The floor cannot be above the value against a mixture that
-        // includes it — that ordering is what makes the pair readable.
-        if let Some(worst) = a["worst"].as_f64() {
-            assert!(
-                worst <= a["equity"].as_f64().unwrap() + 1e-9,
-                "worst reply beats the equilibrium answer: {a}"
-            );
-        }
+        let v = a["mean"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&v), "mean out of range: {a}");
     }
-    // the equilibrium is a distribution, and its value is one of the rows'
-    let mix: f64 = actions.iter().map(|a| a["mix"].as_f64().unwrap()).sum();
-    assert!((mix - 1.0).abs() < 1e-6, "our equilibrium mixture must sum to 1, got {mix}");
-    let theirs: f64 = r["equilibrium"]["theirs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_f64().unwrap())
-        .sum();
-    assert!((theirs - 1.0).abs() < 1e-6, "their mixture must sum to 1, got {theirs}");
-    let value = r["equilibrium"]["value"].as_f64().unwrap();
-    assert!((0.0..=1.0).contains(&value), "position value out of range: {value}");
     // sorted by visits, descending
     let visits: Vec<u64> = actions.iter().map(|a| a["visits"].as_u64().unwrap()).collect();
     assert!(visits.windows(2).all(|w| w[0] >= w[1]), "not sorted by visits: {visits:?}");
-
-    // the matrix is the joint the marginals hide: every sampled cell is a
-    // real (ours, theirs) pair, and the row totals cannot exceed the visits
-    let cols = r["matrix"]["cols"].as_array().unwrap();
-    assert!(!cols.is_empty(), "no opponent replies were sampled");
-    for (i, row) in r["matrix"]["cells"].as_array().unwrap().iter().enumerate() {
-        let n: u64 = row
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|c| c.get("n").and_then(|x| x.as_u64()))
-            .sum();
-        assert!(n <= visits[i], "row {i} has {n} joint samples but only {} visits", visits[i]);
-    }
-
-    // damage is engine truth: Earthquake cannot touch a Flying-type
-    let eq = r["damage"]["mine"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["move"] == "earthquake")
-        .expect("Earthquake is on this Snorlax");
-    assert_eq!(eq["max"].as_i64(), Some(0), "Ground move vs Zapdos");
-    let bs = r["damage"]["mine"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["move"] == "bodyslam")
-        .unwrap();
-    assert!(bs["min"].as_i64().unwrap() > 0);
-    assert!(bs["min"].as_i64() <= bs["max"].as_i64());
-
-    // their damage rows say which moves were actually shown
-    let theirs = r["damage"]["theirs"].as_array().unwrap();
-    assert!(
-        theirs.iter().any(|d| d["move"] == "thunderbolt" && d["revealed"] == json!(true)),
-        "Thunderbolt was revealed and must be marked so"
-    );
-
-    // the line is searched, not sampled: every step names an action, carries
-    // the probability of the outcome it shows, and reports what changed
-    for step in r["line"]["steps"].as_array().unwrap() {
-        assert!(step["mine"].is_string() || step["mine"].is_null());
-        let p = step["prob"].as_f64().unwrap();
-        assert!(p > 0.0 && p <= 1.0, "chance-branch probability out of range: {p}");
-        assert!(step["iterations"].as_u64().unwrap() > 0, "a step was not searched");
-        for e in step["effects"].as_array().unwrap() {
-            let (before, after, maxhp) = (
-                e["hpBefore"].as_i64().unwrap(),
-                e["hpAfter"].as_i64().unwrap(),
-                e["maxhp"].as_i64().unwrap(),
-            );
-            assert!(after >= 0 && after <= maxhp && before <= maxhp, "hp out of range: {e}");
-            // a mon that was already down and stayed down is not an event
-            assert!(
-                before > 0 || after > 0 || e["switchedIn"].as_bool() == Some(true),
-                "a corpse was reported as a board change: {e}"
-            );
-        }
-    }
+    assert!(!agent.search().unwrap().root_replies().is_empty(), "no opponent replies were sampled");
 }
 
 #[test]
@@ -312,7 +230,7 @@ fn a_forced_switch_position_offers_only_switches() {
     let mut agent = ProtocolAgent::new(&dex, 0, pool(), cfg, 5);
     agent.set_position(&dex, &spec).unwrap();
     agent.step(&dex, 200).unwrap();
-    let r = analysis::report(&agent, &dex, 0, 5);
+    let r: Value = serde_json::from_str(&agent.root_policy(&dex)).unwrap();
     let inputs: Vec<&str> =
         r["actions"].as_array().unwrap().iter().map(|a| a["input"].as_str().unwrap()).collect();
     assert!(!inputs.is_empty());
@@ -347,14 +265,14 @@ fn team_preview_is_a_position_too() {
     let mut agent = ProtocolAgent::new(&dex, 0, pool(), cfg, 3);
     agent.set_position(&dex, &spec).unwrap();
     agent.step(&dex, 200).unwrap();
-    let r = analysis::report(&agent, &dex, 0, 3);
+    let r: Value = serde_json::from_str(&agent.root_policy(&dex)).unwrap();
     let actions = r["actions"].as_array().unwrap();
     assert!(!actions.is_empty(), "team preview must offer picks");
     assert!(
-        actions.iter().all(|a| a["kind"] == "team"),
+        actions.iter().all(|a| a["input"].as_str().unwrap().starts_with("team ")),
         "preview actions are picks: {actions:#?}"
     );
-    assert_eq!(r["preview"], json!(true));
+    assert!(agent.search().unwrap().is_preview());
 }
 
 
@@ -385,12 +303,12 @@ fn a_dead_opponent_bench_stays_dead() {
     let mut agent = ProtocolAgent::new(&dex, 0, pool(), cfg, 9);
     agent.set_position(&dex, &spec).unwrap();
     agent.step(&dex, 800).unwrap();
-    let r = analysis::report(&agent, &dex, 0, 9);
-    let replies: Vec<&str> = r["matrix"]["cols"]
-        .as_array()
+    let replies: Vec<String> = agent
+        .search()
         .unwrap()
+        .root_replies()
         .iter()
-        .map(|c| c["input"].as_str().unwrap())
+        .map(|(c, _)| c.to_input(&dex))
         .collect();
     assert!(
         replies.iter().all(|i| !i.starts_with("switch")),
@@ -476,7 +394,7 @@ fn hand_entered_recharge_and_struggle_positions_analyze_without_drift() {
     agent.set_position(&dex, &spec).unwrap();
     agent.step(&dex, 60).unwrap();
     assert_eq!(agent.legality_drift, 0);
-    let r = analysis::report(&agent, &dex, 0, 21);
+    let r: Value = serde_json::from_str(&agent.root_policy(&dex)).unwrap();
     let inputs: Vec<&str> =
         r["actions"].as_array().unwrap().iter().map(|a| a["input"].as_str().unwrap()).collect();
     assert_eq!(inputs, vec!["move recharge"]);
@@ -494,7 +412,7 @@ fn hand_entered_recharge_and_struggle_positions_analyze_without_drift() {
     s_agent.set_position(&dex, &s_spec).unwrap();
     s_agent.step(&dex, 60).unwrap();
     assert_eq!(s_agent.legality_drift, 0);
-    let s_r = analysis::report(&s_agent, &dex, 0, 22);
+    let s_r: Value = serde_json::from_str(&s_agent.root_policy(&dex)).unwrap();
     let s_inputs: Vec<&str> =
         s_r["actions"].as_array().unwrap().iter().map(|a| a["input"].as_str().unwrap()).collect();
     assert!(s_inputs.contains(&"move struggle"), "{s_inputs:?}");

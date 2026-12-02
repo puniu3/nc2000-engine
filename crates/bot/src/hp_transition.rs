@@ -105,10 +105,6 @@ impl HpTransition {
 
     pub fn key(&self) -> &HpTransitionKey { &self.key }
 
-    pub fn input_hp(&self) -> [i32;2] {
-        [0,1].map(|side|self.result.poke(self.active[side]).hp+self.damage[side])
-    }
-
     pub fn run(dex: &Dex, base: &Battle, choices: [Option<SearchChoice>; 2], script: &[usize]) -> (Battle,Vec<Draw>,Option<Self>) {
         let (result,trace)=run_scripted(dex,base,choices,script);
         let entry=Self::new(dex,base,choices,script,&result,&trace);

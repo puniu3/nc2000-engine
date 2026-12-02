@@ -4,16 +4,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
-static SIGNAL_CODE: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
-extern "C" fn handle_unix_signal(sig: libc::c_int) {
-    SIGNAL_CODE.store(sig, Ordering::SeqCst);
+extern "C" fn handle_unix_signal(_sig: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::SeqCst);
 }
 
@@ -32,17 +30,6 @@ pub fn install_signal_handlers() {
 /// Returns true if SIGINT, SIGTERM, or SIGHUP has been received by this process.
 pub fn signal_stop_requested() -> bool {
     SIGNAL_STOP.load(Ordering::SeqCst)
-}
-
-/// Returns the received signal number (or 0 if none).
-pub fn received_signal() -> i32 {
-    SIGNAL_CODE.load(Ordering::SeqCst)
-}
-
-/// Reset signal flags (useful in tests or clean re-init).
-pub fn reset_signal_flags() {
-    SIGNAL_STOP.store(false, Ordering::SeqCst);
-    SIGNAL_CODE.store(0, Ordering::SeqCst);
 }
 
 /// Shared lifecycle state for worker threads (PS bots + Discord/Castle).

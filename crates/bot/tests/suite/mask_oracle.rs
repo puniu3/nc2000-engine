@@ -11,8 +11,8 @@ use nc2000_bot::{
     player::PlayerChannel,
     player_state::LocalPlayer,
     preview::{MetaPool, MetaTeam},
-    Agent, Belief, BlindAgent, BlindSearch, MaxDamageAgent, OpenAgent, ProtocolAgent, RmAgent,
-    RmConfig, SkuctSearch, SplitMix64,
+    Agent, Belief, BlindAgent, BlindSearch, MaxDamageAgent, ProtocolAgent, RmConfig, SkuctSearch,
+    SplitMix64,
 };
 use nc2000_engine::{
     battle::{Outcome, PokemonSet, SearchChoice},
@@ -433,92 +433,7 @@ fn decoupled_modules_preserve_deterministic_search_and_reexports() {
     assert_eq!(sk1.visits(0), sk2.visits(0));
     assert_eq!(sk1.best(0), sk2.best(0));
 
-    let legal = b.legal_choices(&dex, 0);
-    let mut rm1 = RmAgent::new(cfg.clone(), 777);
-    let mut rm2 = RmAgent::new(cfg.clone(), 777);
-    assert_eq!(rm1.choose(&b, &dex, 0, &legal), rm2.choose(&b, &dex, 0, &legal));
-
     let _ = ProtocolAgent::new(&dex, 0, pool, cfg, 777);
-}
-
-#[test]
-fn analysis_report_dominated_reasons_never_contradict_public_mask_or_leak_imputation() {
-    let dex = conformance::load_dex();
-    let own = vec![mk_set("Starmie", "Leftovers", &["Recover", "Reflect", "Surf"], 50)];
-    let lax_lefties = mk_set("Snorlax", "Leftovers", &["Body Slam", "Splash"], 50);
-    let lax_claw = mk_set("Snorlax", "Quick Claw", &["Body Slam", "Splash"], 50);
-    let mut b = Battle::from_fixture(&dex, "1,2,3,4", &own, std::slice::from_ref(&lax_claw)).unwrap();
-    b.choose(&dex, 0, "team 1").unwrap();
-    b.choose(&dex, 1, "team 1").unwrap();
-    let mut ch = PlayerChannel::new(0);
-    let f_init = ch.frame(&mut b, &dex).unwrap();
-    // Put Reflect up while staying at full HP against Splash so `Reflect` becomes
-    // publicly dominated (`screen already up`) while `Recover` at full HP remains
-    // publicly UNMASKED (opponent item could be Quick Claw, or opponent could attack
-    // if faster/Quick Claw triggers) even though full-world `dominated_actions` on a
-    // Leftovers imputation would call `Recover` `"recover at full HP before foe"`.
-    b.choose(&dex, 0, "move reflect").unwrap();
-    b.choose(&dex, 1, "move splash").unwrap();
-    let f_turn2 = ch.frame(&mut b, &dex).unwrap();
-
-    let pool = MetaPool {
-        teams: vec![
-            MetaTeam {
-                id: "lax-lefties".into(),
-                sets: vec![lax_lefties],
-                weight: Some(0.9),
-            },
-            MetaTeam {
-                id: "lax-claw".into(),
-                sets: vec![lax_claw],
-                weight: Some(0.1),
-            },
-        ],
-    };
-    let cfg = RmConfig {
-        iterations: 64,
-        c: 0.4,
-        ..Default::default()
-    };
-    let mut agent = ProtocolAgent::new(&dex, 0, pool, cfg, 123);
-    agent.set_own_team(own);
-    for line in f_init.lines.iter().chain(&f_turn2.lines) {
-        agent.push_line(&dex, line);
-    }
-    agent.on_request(&dex, &f_turn2.request.to_string()).unwrap();
-    agent.step(&dex, 64).unwrap();
-
-    let rep = nc2000_bot::analysis::report(&agent, &dex, 0, 1);
-    let rows = rep["actions"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
-    let mut saw_reflect = false;
-    let mut saw_recover = false;
-    for row in rows {
-        let dom = row["dominated"].as_bool().unwrap();
-        let has_reason = row["reason"].is_string();
-        assert_eq!(
-            dom, has_reason,
-            "analysis::report row contradicted dominated vs reason: {row}"
-        );
-        match row["input"].as_str().unwrap() {
-            "move reflect" => {
-                saw_reflect = true;
-                assert!(dom);
-                assert_eq!(row["reason"].as_str(), Some("that side condition is already up"));
-            }
-            "move recover" => {
-                saw_recover = true;
-                assert!(!dom);
-                assert!(row["reason"].is_null());
-            }
-            "move surf" => {
-                assert!(!dom);
-                assert!(row["reason"].is_null());
-            }
-            other => panic!("unexpected action row: {other}"),
-        }
-    }
-    assert!(saw_reflect && saw_recover);
 }
 
 #[test]
@@ -546,12 +461,10 @@ fn all_blind_entrypoints_prune_public_dominated_actions_before_ucb_and_compose_w
         ..Default::default()
     };
 
-    // Advance BlindAgent and OpenAgent through Team Preview so they hold live game state.
-    let mut blind_agent = BlindAgent::new(cfg.clone(), pool_arc, None, 314);
-    let mut open_agent = OpenAgent::new(cfg.clone(), None, 314);
+    // Advance BlindAgent through Team Preview so it holds live game state.
+    let mut blind_agent = BlindAgent::new(cfg.clone(), pool_arc, 314);
     let prev_choices = b.legal_choices(&dex, 0);
     let _ = blind_agent.choose(&b, &dex, 0, &prev_choices);
-    let _ = open_agent.choose(&b, &dex, 0, &prev_choices);
 
     b.choose(&dex, 0, "team 1").unwrap();
     b.choose(&dex, 1, "team 1").unwrap();
@@ -576,10 +489,9 @@ fn all_blind_entrypoints_prune_public_dominated_actions_before_ucb_and_compose_w
     let mut obs_search = BlindSearch::from_observation(&pos, &dex, cfg.clone(), 0, 999);
     obs_search.step(&dex, &bel, &obs, 128);
 
-    // 3. BlindAgent & OpenAgent root_policy (which reflects visit / decision support)
+    // 3. BlindAgent root_policy (which reflects visit / decision support)
     let legal = b.legal_choices(&dex, 0);
     let blind_pol = blind_agent.root_policy(&b, &dex, 0, &legal);
-    let open_pol = open_agent.root_policy(&b, &dex, 0, &legal);
 
     let perish = SearchChoice::Move(dex.moves.id("perishsong").unwrap());
     let dbond = SearchChoice::Move(dex.moves.id("destinybond").unwrap());
@@ -599,7 +511,6 @@ fn all_blind_entrypoints_prune_public_dominated_actions_before_ucb_and_compose_w
                 "BlindSearch::from_observation must allocate 0 visits to publicly dominated {act:?}"
             );
             assert_eq!(blind_pol[i], 0.0);
-            assert_eq!(open_pol[i], 0.0);
         }
     }
     assert_eq!(proto_search.visits().iter().sum::<u32>(), 128);
@@ -620,56 +531,6 @@ fn all_blind_entrypoints_prune_public_dominated_actions_before_ucb_and_compose_w
     only_dom_allowed.step(&dex, &bel, &obs, 16);
     assert_eq!(only_dom_allowed.visits(), &[0, 0, 16, 0]);
     assert_eq!(only_dom_allowed.best(), Some(perish));
-
-    // 5. In a losing (< 0.5) position with publicly dominated 0-visit moves,
-    //    `analysis::report` (`MatrixSummary`) must NEVER assign equilibrium `mix`
-    //    or fake `0.5` `equity` to the 0-visit dominated rows!
-    let low_own = vec![mk_set(
-        "Pikachu",
-        "",
-        &["Quick Attack", "Reflect", "Baton Pass"],
-        40,
-    )];
-    let boss_foe = vec![mk_set("Snorlax", "Leftovers", &["Earthquake", "Body Slam"], 55)];
-    let boss_splash = vec![mk_set("Snorlax", "Leftovers", &["Earthquake", "Splash"], 55)];
-    let mut b_lose = Battle::from_fixture(&dex, "1,2,3,4", &low_own, &boss_splash).unwrap();
-    b_lose.choose(&dex, 0, "team 1").unwrap();
-    b_lose.choose(&dex, 1, "team 1").unwrap();
-    let mut ch_lose = PlayerChannel::new(0);
-    let f_l1 = ch_lose.frame(&mut b_lose, &dex).unwrap();
-    b_lose.choose(&dex, 0, "move reflect").unwrap();
-    b_lose.choose(&dex, 1, "move splash").unwrap();
-    let f_l2 = ch_lose.frame(&mut b_lose, &dex).unwrap();
-    let lose_pool = MetaPool {
-        teams: vec![MetaTeam {
-            id: "boss".into(),
-            sets: boss_foe,
-            weight: Some(1.0),
-        }],
-    };
-    let mut lose_agent = ProtocolAgent::new(&dex, 0, lose_pool, RmConfig::default(), 77);
-    lose_agent.set_own_team(low_own);
-    for line in f_l1.lines.iter().chain(&f_l2.lines) {
-        lose_agent.push_line(&dex, line);
-    }
-    lose_agent.on_request(&dex, &f_l2.request.to_string()).unwrap();
-    lose_agent.step(&dex, 128).unwrap();
-    let lose_rep = nc2000_bot::analysis::report(&lose_agent, &dex, 0, 1);
-    let eq_val = lose_rep["equilibrium"]["value"].as_f64().unwrap();
-    assert!(
-        eq_val < 0.20,
-        "losing position equilibrium value was inflated by 0-visit dominated rows: {lose_rep}"
-    );
-    for row in lose_rep["actions"].as_array().unwrap() {
-        if row["dominated"].as_bool().unwrap() {
-            assert_eq!(row["visits"].as_u64(), Some(0));
-            assert_eq!(row["mix"].as_f64(), Some(0.0));
-            assert_eq!(row["equity"].as_f64(), Some(0.0));
-        } else {
-            assert_eq!(row["input"].as_str(), Some("move quickattack"));
-            assert!((row["mix"].as_f64().unwrap() - 1.0).abs() < 1e-9);
-        }
-    }
 }
 
 #[test]

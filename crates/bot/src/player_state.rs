@@ -216,12 +216,6 @@ impl LocalPlayer {
             rng,
         )
     }
-
-    /// Install only the observed opponent HP buckets; no own hidden set or
-    /// runtime state is exported to an opponent-policy model.
-    pub fn condition_belief(&self, belief: &mut Belief, observer: &Observer) {
-        self.tracker.set_hp_observations(belief, observer.opp());
-    }
 }
 
 /// Convert a clean Turn-0 roster (as captured at team preview) into `PokemonSet`s

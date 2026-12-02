@@ -1184,16 +1184,6 @@ impl Battle {
         total
     }
 
-    // ------------------------------------------------------------ weather
-
-    /// field.effectiveWeather (no suppression in gen2).
-    pub fn field_effective_weather<'d>(&self, dex: &'d Dex) -> &'d str {
-        match self.field.weather {
-            Some(w) => dex.conds_key(w),
-            None => "",
-        }
-    }
-
     // ------------------------------------------------------------- items
 
     /// pokemon.useItem(source?, sourceEffect?).

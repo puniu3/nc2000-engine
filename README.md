@@ -41,6 +41,5 @@ tools/build-bot-release.sh
 - Bot playing-strength architecture & measured-null ledger: [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md)
 - Native binary & Discord contract: [`docs/BOT-BINARY-BOUNDARY.md`](docs/BOT-BINARY-BOUNDARY.md)
 - Castle ruleset design (`L_TURN = 0` / `castle-free`): [`docs/castle-bot-design.md`](docs/castle-bot-design.md)
-- Team catalog & prior roles: [`docs/TEAM-POOL-REBUILD-PLAN.md`](docs/TEAM-POOL-REBUILD-PLAN.md)
 - Opt-in ladder priors: [`docs/community-belief-prior-design.md`](docs/community-belief-prior-design.md)
 - Compact replay (`NC2-…`): [`docs/replay.md`](docs/replay.md)

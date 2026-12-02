@@ -83,18 +83,6 @@ pub(crate) struct PickDistribution {
 }
 
 impl PickPrior {
-    pub fn row_count(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn team_count(&self) -> usize {
-        self.rows
-            .keys()
-            .map(|(team, _, _)| team.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-    }
-
     pub fn smoothing(&self) -> f64 {
         self.smoothing
     }

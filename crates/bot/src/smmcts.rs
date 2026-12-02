@@ -67,7 +67,6 @@ use nc2000_engine::dex::Dex;
 use nc2000_engine::fxhash::FxHashMap;
 use nc2000_engine::state::Battle;
 
-use crate::agent::Agent;
 use crate::mcts::{outcome_reward, Playout, RolloutRules};
 use crate::rng::SplitMix64;
 
@@ -303,7 +302,7 @@ impl CompactNode {
         if self.priors_ready {
             return;
         }
-        let ((p0, m0), (p1, m1)) = crate::compact_az::policy_priors_both_mode(
+        let ((p0, m0), (p1, m1)) = crate::compact_az::policy_priors_both(
             cb,
             table,
             Some(tempo_cache),
@@ -312,7 +311,6 @@ impl CompactNode {
             &self.acts[1],
             self.len[1] as usize,
             eps_p,
-            false,
         );
         for i in 0..6 {
             self.priors_q[0][i] = (p0[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
@@ -488,33 +486,6 @@ pub fn collapse_sleep_choices(b: &Battle, dex: &Dex, side: usize, choices: &mut 
     });
 }
 
-struct ProbeStats {
-    /// Per-side probed action indices (into the root's action lists).
-    support: [Vec<usize>; 2],
-    n: Vec<u32>,
-    v: Vec<f64>,
-}
-
-impl ProbeStats {
-    fn new(support: [Vec<usize>; 2]) -> ProbeStats {
-        let cells = support[0].len().max(1) * support[1].len().max(1);
-        ProbeStats {
-            support,
-            n: vec![0; cells],
-            v: vec![0.5; cells],
-        }
-    }
-
-    fn dims(&self) -> [usize; 2] {
-        [self.support[0].len().max(1), self.support[1].len().max(1)]
-    }
-
-    fn record(&mut self, cell: usize, reward0: f64) {
-        self.n[cell] += 1;
-        self.v[cell] += (reward0 - self.v[cell]) / self.n[cell] as f64;
-    }
-}
-
 // ------------------------------------------------- search core (free fns)
 //
 // The iteration machinery lives in free functions so `RmAgent` (one-shot
@@ -545,13 +516,6 @@ pub(crate) fn build_search_cache_with_template(
     nc2000_engine::battle::BattleSearchCache::new_with_own_side_template(
         b, dex, buckets, false, own_side, template,
     )
-}
-
-/// Public shim so the `key_shape` probe can hash a state the way the search
-/// does without exposing the descent internals.
-#[inline]
-pub fn key_for_test(cfg: &RmConfig, dex: &Dex, b: &mut Battle) -> u64 {
-    key_of(cfg, dex, b)
 }
 
 /// Node search key over canonicalized HP buckets.
@@ -993,10 +957,8 @@ pub(crate) fn leaf_eval_cached(
     match &cfg.playout {
         Playout::Uniform => crate::mcts::hp_eval(sim),
         Playout::Heavy { weights, .. } => {
-            if cfg.settlement.uses_relay_bellman() {
+            if cfg.settlement.uses_blindspot_leaf() {
                 crate::eval::eval_leaf_blindspot_cached(sim, dex, weights, rc)
-            } else if cfg.settlement.uses_blindspot_leaf() {
-                crate::eval::eval_leaf_blindspot_norelay_cached(sim, dex, weights, rc)
             } else {
                 crate::eval::eval_leaf_cached(sim, dex, weights, rc)
             }
@@ -1024,10 +986,8 @@ pub(crate) fn compact_leaf_eval(
     match &cfg.playout {
         Playout::Uniform => crate::mcts::compact_hp_eval(cb, table),
         Playout::Heavy { weights, .. } => {
-            if cfg.settlement.uses_relay_bellman() {
+            if cfg.settlement.uses_blindspot_leaf() {
                 crate::eval::compact_eval_leaf_blindspot(cb, table, weights)
-            } else if cfg.settlement.uses_blindspot_leaf() {
-                crate::eval::compact_eval_leaf_blindspot_norelay(cb, table, weights)
             } else {
                 crate::eval::compact_eval_leaf(cb, table, weights)
             }
@@ -2296,7 +2256,6 @@ impl SkuctSearch {
         ) && matches!(
             cfg.settlement,
             crate::accounting::LeafSettlementMode::BlindSpotLeaf
-                | crate::accounting::LeafSettlementMode::BlindSpotLeafNoRelay
                 | crate::accounting::LeafSettlementMode::CfValuePuct
         ) {
             cfg.settlement = crate::accounting::LeafSettlementMode::LegacyRollout;
@@ -2545,87 +2504,6 @@ impl SkuctSearch {
         (r, joint)
     }
 
-    /// One probe iteration with the root joint forced (`RmAgent`'s matrix
-    /// estimation phase).
-    fn step_forced(&mut self, dex: &Dex, force: [usize; 2]) -> f64 {
-        if let Some(c) = self.compact.as_deref_mut() {
-            let mut joint = [0usize; 2];
-            let mut depth = 0u32;
-            let r = match c {
-                SkuctCompact::Battle(c) => {
-                    let mut cb = c.root_cb;
-                    cb.prng_seed = self.rng.next();
-                    run_compact_iteration(
-                        &self.cfg,
-                        &mut self.rng,
-                        &mut c.nodes,
-                        &mut c.table,
-                        &mut cb,
-                        &c.match_table,
-                        None,
-                        self.turn_cap,
-                        0,
-                        [Some(force[0]), Some(force[1])],
-                        &mut joint,
-                        &mut depth,
-                    )
-                }
-                SkuctCompact::Preview(c) => {
-                    let seed = self.rng.next();
-                    run_compact_preview_iteration(
-                        &self.cfg,
-                        &mut self.rng,
-                        &mut self.nodes[0],
-                        &mut c.nodes,
-                        &mut c.table,
-                        &c.roster,
-                        seed,
-                        self.turn_cap,
-                        [Some(force[0]), Some(force[1])],
-                        &mut joint,
-                        &mut depth,
-                    )
-                }
-            };
-            self.sync_compact_root_stats();
-            self.depth_sum += depth as u64;
-            self.done += 1;
-            self.record_root_endgame(r, joint);
-            return r;
-        }
-        let mut sim = match self.scratch.take() {
-            Some(mut sim) => {
-                sim.reset_search_sim(&self.root, [true, true]);
-                sim
-            }
-            None => Box::new(self.root.clone()),
-        };
-        std::mem::swap(&mut sim.listener_pool, &mut self.root.listener_pool);
-        sim.reseed(self.rng.next());
-        let mut joint = [0usize; 2];
-        let mut depth = 0u32;
-        let r = run_iteration_cached(
-            &self.cfg,
-            &mut self.rng,
-            &mut self.nodes,
-            &mut self.table,
-            &mut sim,
-            dex,
-            self.turn_cap,
-            0,
-            [Some(force[0]), Some(force[1])],
-            &mut joint,
-            &mut depth,
-            Some(&self.cache),
-        );
-        std::mem::swap(&mut sim.listener_pool, &mut self.root.listener_pool);
-        self.scratch = Some(sim);
-        self.depth_sum += depth as u64;
-        self.done += 1;
-        self.record_root_endgame(r, joint);
-        r
-    }
-
     /// `step` with a caller-supplied value at every expansion and horizon
     /// cutoff in place of the rollout/eval (`value::NetSearchAgent`).
     pub fn step_with_leaf(
@@ -2835,279 +2713,6 @@ impl SkuctSearch {
     /// Whether the root decision is a team preview.
     pub fn is_preview(&self) -> bool {
         self.nodes[0].preview
-    }
-}
-
-// -------------------------------------------------------------- the agent
-
-pub struct RmAgent {
-    pub cfg: RmConfig,
-    rng: SplitMix64,
-}
-
-impl RmAgent {
-    pub fn new(cfg: RmConfig, seed: u64) -> Self {
-        RmAgent {
-            cfg,
-            rng: SplitMix64::new(seed),
-        }
-    }
-
-    /// Run the search and return the root play distribution for `side`
-    /// (probabilities aligned with the root's legal actions, which equal the
-    /// caller's `choices`).
-    fn search(&mut self, battle: &Battle, dex: &Dex, side: usize) -> (Vec<SearchChoice>, Vec<f64>) {
-        let mut ts = SkuctSearch::with_rng(battle, dex, self.cfg.clone(), self.rng.clone());
-
-        let mixed_root = !ts.nodes[0].preview && self.cfg.rule == SelRule::Rm;
-        let probes = if mixed_root {
-            (self.cfg.iterations as f64 * self.cfg.probe).round() as u32
-        } else {
-            0
-        };
-
-        // ---- tree phase: pure UCB. The late half's root joints are kept:
-        // they are on-policy samples from a tree mature enough to trust, and
-        // they concentrate exactly on the cells the equilibrium cares about
-        // most (each side's best replies).
-        let tree_iters = self.cfg.iterations - probes;
-        let k1_full = ts.nodes[0].acts[1].len().max(1);
-        let cells_full = ts.nodes[0].acts[0].len().max(1) * k1_full;
-        let mut late_n = vec![0u32; cells_full];
-        let mut late_w = vec![0.0f64; cells_full];
-        for i in 0..tree_iters {
-            let (r, joint) = ts.step_one(dex);
-            if mixed_root && i >= tree_iters / 2 {
-                let cell = joint[0] * k1_full + joint[1];
-                late_n[cell] += 1;
-                late_w[cell] += r;
-            }
-        }
-
-        let acts = ts.nodes[0].acts[side].to_vec();
-
-        // preview root (or argmax ablation): most-visited action, point mass
-        if !mixed_root {
-            let n = &ts.nodes[0].n[side];
-            let w = &ts.nodes[0].w[side];
-            let best = if !ts.is_preview() {
-                ts.best(side)
-                    .and_then(|c| acts.iter().position(|&a| a == c))
-                    .unwrap_or_else(|| {
-                        (0..acts.len())
-                            .max_by(|&a, &b| cmp_visits_then_mean(n, n, w, a, b))
-                            .unwrap()
-                    })
-            } else {
-                (0..acts.len())
-                    .max_by(|&a, &b| cmp_visits_then_mean(n, n, w, a, b))
-                    .unwrap()
-            };
-            let mut probs = vec![0.0; acts.len()];
-            probs[best] = 1.0;
-            self.rng = ts.rng;
-            return (acts, probs);
-        }
-
-        // ---- probe phase: round-robin the top-m×top-m root joint cells,
-        // seeded with the late-tree on-policy samples
-        let support = [0, 1].map(|s| top_actions(&ts.nodes[0], s, self.cfg.mix_actions));
-        let mut stats = ProbeStats::new(support);
-        let [m0, m1] = stats.dims();
-        for cell in 0..m0 * m1 {
-            let a0 = stats.support[0].get(cell / m1).copied().unwrap_or(0);
-            let a1 = stats.support[1].get(cell % m1).copied().unwrap_or(0);
-            let full = a0 * k1_full + a1;
-            if late_n[full] > 0 {
-                stats.n[cell] = late_n[full];
-                stats.v[cell] = late_w[full] / late_n[full] as f64;
-            }
-        }
-        for i in 0..probes {
-            let cell = (i as usize) % (m0 * m1);
-            let force = [
-                stats.support[0].get(cell / m1).copied().unwrap_or(0),
-                stats.support[1].get(cell % m1).copied().unwrap_or(0),
-            ];
-            let r = ts.step_forced(dex, force);
-            stats.record(cell, r);
-        }
-        self.rng = ts.rng.clone();
-
-        // ---- solve the probed stage game, embed into the full action list
-        let (s0, s1) = solve_rm_plus(&stats.v, stats.dims(), self.cfg.solve_sweeps);
-        let mixed = if side == 0 { s0 } else { s1 };
-        let mut probs = vec![0.0; acts.len()];
-        for (j, &a) in stats.support[side].iter().enumerate() {
-            probs[a] = mixed[j];
-        }
-
-        // purification: drop solver dust relative to the modal action
-        // (the modal action itself always survives)
-        let imax = (0..probs.len())
-            .max_by(|&a, &b| probs[a].total_cmp(&probs[b]).then_with(|| b.cmp(&a)))
-            .unwrap();
-        let pmax = probs[imax];
-        for (i, p) in probs.iter_mut().enumerate() {
-            if i != imax && *p < self.cfg.threshold * pmax {
-                *p = 0.0;
-            }
-        }
-        let z: f64 = probs.iter().sum();
-        for p in probs.iter_mut() {
-            *p /= z;
-        }
-
-        // solver-pure spot: the matrix's job is deciding where to mix and
-        // with what weights; a point prediction is better estimated by the
-        // visit statistics (hundreds of samples vs ~tens per matrix cell),
-        // so a purified point mass defers to argmax-visits.
-        if probs.iter().filter(|&&p| p > 0.0).count() == 1 {
-            let n = &ts.nodes[0].n[side];
-            let w = &ts.nodes[0].w[side];
-            let best = (0..acts.len())
-                .max_by(|&a, &b| cmp_visits_then_mean(n, n, w, a, b))
-                .unwrap();
-            probs.iter_mut().for_each(|p| *p = 0.0);
-            probs[best] = 1.0;
-        }
-        (acts, probs)
-    }
-
-    fn sample(&mut self, acts: &[SearchChoice], probs: &[f64]) -> SearchChoice {
-        let u = self.rng.next_f64();
-        let mut acc = 0.0;
-        for (a, p) in acts.iter().zip(probs) {
-            acc += p;
-            if u < acc {
-                return *a;
-            }
-        }
-        acts[acts.len() - 1]
-    }
-}
-
-/// The side's top-`m` root actions by visit count (all of them when the
-/// side owes ≤ m actions; empty when it owes none).
-fn top_actions(root: &Node, side: usize, m: usize) -> Vec<usize> {
-    let k = root.acts[side].len();
-    let mut idx: Vec<usize> = (0..k).collect();
-    idx.sort_by(|&a, &b| root.n[side][b].cmp(&root.n[side][a]).then_with(|| a.cmp(&b)));
-    idx.truncate(m.max(1));
-    idx
-}
-
-/// Full-width RM+ with linear averaging on the zero-sum stage game
-/// `matrix` (side-0 payoff, side-1 payoff = 1 − u). Returns both sides'
-/// average strategies. Public since M8: the preview baker solves the
-/// offline meta matchup matrices with the same solver.
-pub fn solve_rm_plus(matrix: &[f64], k: [usize; 2], sweeps: u32) -> (Vec<f64>, Vec<f64>) {
-    let (k0, k1) = (k[0], k[1]);
-    let mut r0 = vec![0.0f64; k0];
-    let mut r1 = vec![0.0f64; k1];
-    let mut s0 = vec![0.0f64; k0];
-    let mut s1 = vec![0.0f64; k1];
-    let strategy = |r: &[f64]| -> Vec<f64> {
-        let total: f64 = r.iter().map(|v| v.max(0.0)).sum();
-        if total > 1e-12 {
-            r.iter().map(|v| v.max(0.0) / total).collect()
-        } else {
-            vec![1.0 / r.len() as f64; r.len()]
-        }
-    };
-    for t in 1..=sweeps {
-        let sig0 = strategy(&r0);
-        let sig1 = strategy(&r1);
-        let tw = t as f64;
-        for a in 0..k0 {
-            s0[a] += tw * sig0[a];
-        }
-        for b in 0..k1 {
-            s1[b] += tw * sig1[b];
-        }
-        // side 0: expected payoff of each row vs σ1, and of σ0 itself
-        let mut u0 = vec![0.0f64; k0];
-        for a in 0..k0 {
-            for b in 0..k1 {
-                u0[a] += matrix[a * k1 + b] * sig1[b];
-            }
-        }
-        let v0: f64 = (0..k0).map(|a| u0[a] * sig0[a]).sum();
-        for a in 0..k0 {
-            r0[a] = (r0[a] + u0[a] - v0).max(0.0); // RM+
-        }
-        // side 1: payoff 1 − u ⇒ minimizing u; regrets on (v0 − column value)
-        let mut u1 = vec![0.0f64; k1];
-        for b in 0..k1 {
-            for a in 0..k0 {
-                u1[b] += (1.0 - matrix[a * k1 + b]) * sig0[a];
-            }
-        }
-        let v1: f64 = (0..k1).map(|b| u1[b] * sig1[b]).sum();
-        for b in 0..k1 {
-            r1[b] = (r1[b] + u1[b] - v1).max(0.0);
-        }
-    }
-    let norm = |s: Vec<f64>| -> Vec<f64> {
-        let z: f64 = s.iter().sum();
-        s.into_iter().map(|v| v / z).collect()
-    };
-    (norm(s0), norm(s1))
-}
-
-impl Agent for RmAgent {
-    fn name(&self) -> String {
-        match self.cfg.rule {
-            SelRule::Rm => format!(
-                "rm:{}:{}:{}:{}",
-                self.cfg.iterations, self.cfg.probe, self.cfg.threshold, self.cfg.hp_buckets
-            ),
-            SelRule::Ucb => {
-                format!(
-                    "skuct:{}:{}:{}",
-                    self.cfg.iterations, self.cfg.c, self.cfg.hp_buckets
-                )
-            }
-        }
-    }
-
-    fn choose(
-        &mut self,
-        battle: &Battle,
-        dex: &Dex,
-        side: usize,
-        choices: &[SearchChoice],
-    ) -> SearchChoice {
-        if choices.len() == 1 {
-            return choices[0];
-        }
-        let (acts, probs) = self.search(battle, dex, side);
-        debug_assert_eq!(
-            acts.as_slice(),
-            choices,
-            "root action set drifted from caller's choices"
-        );
-        self.sample(&acts, &probs)
-    }
-
-    /// The true play distribution (RM+-solved average strategy, thresholded)
-    /// — the mixed policy the exploitability gate probes.
-    fn root_policy(
-        &mut self,
-        battle: &Battle,
-        dex: &Dex,
-        side: usize,
-        choices: &[SearchChoice],
-    ) -> Vec<f64> {
-        if choices.len() == 1 {
-            return vec![1.0];
-        }
-        let (acts, probs) = self.search(battle, dex, side);
-        // align defensively even though acts == choices in practice
-        choices
-            .iter()
-            .map(|c| acts.iter().position(|a| a == c).map_or(0.0, |i| probs[i]))
-            .collect()
     }
 }
 

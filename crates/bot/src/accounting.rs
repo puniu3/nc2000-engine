@@ -6,13 +6,10 @@ pub enum LeafSettlementMode {
     /// Legacy 8-turn `eps = 0.2` rollout + `eval::compact_eval_leaf` (used at TeamPreview & M6 callers).
     #[default]
     LegacyRollout,
-    /// Shipped in-battle default: Setup-Relay simultaneous-move Bellman leaf lift +
+    /// Shipped in-battle leaf evaluator: Setup-Relay simultaneous-move Bellman lift +
     /// equilibrium-gated rollout continuation on top of `eval::compact_eval_leaf_blindspot`.
     BlindSpotLeaf,
-    /// Ablation baseline without the Setup-Relay Bellman solver (`-relay`): 8-turn
-    /// `eps = 0.2` rollout + static `eval::compact_eval_leaf_blindspot_norelay`.
-    BlindSpotLeafNoRelay,
-    /// Certified production default: 144-dim Siamese `CF-V_net` v2 0-rollout value leaf
+    /// Certified production default: 192-dim Siamese `CF-V_net` v3 0-rollout value leaf
     /// + `P_net` PUCT interior selection + pure MC (`lam = 0`) backup + `n0+n1 <= 3`
     /// `8r` `BlindSpotLeaf` Hybrid Endgame Guard (plus `SteppedCfPreview` at Team Preview).
     CfValuePuct,
@@ -21,10 +18,7 @@ pub enum LeafSettlementMode {
 impl LeafSettlementMode {
     #[inline]
     pub const fn uses_blindspot_leaf(self) -> bool {
-        matches!(
-            self,
-            Self::BlindSpotLeaf | Self::BlindSpotLeafNoRelay | Self::CfValuePuct
-        )
+        matches!(self, Self::BlindSpotLeaf | Self::CfValuePuct)
     }
 
     #[inline]

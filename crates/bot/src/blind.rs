@@ -63,56 +63,23 @@
 
 use std::sync::Arc;
 
-use nc2000_engine::battle::enumerate::enumerate_step_with_damage_mode;
-use nc2000_engine::battle::{PokemonSet, SearchChoice};
-use nc2000_engine::dex::{Dex, SpeciesId};
+#[cfg(test)]
+use nc2000_engine::battle::PokemonSet;
+use nc2000_engine::battle::SearchChoice;
+use nc2000_engine::dex::Dex;
 use nc2000_engine::fxhash::FxHashMap;
-use nc2000_engine::prng::DamageRollMode;
 use nc2000_engine::state::{Battle, PokeId, Pokemon, Status, DK};
 
 use crate::agent::{Agent, RootSearchStats};
 use crate::belief::{Belief, FallbackPolicy, TeamPlanPick};
 use crate::observe::Observer;
-use crate::player_state::{clean_sets_from_roster, submitted_team, LocalPlayer, ObservedPosition};
-use crate::preview::{MetaPool, TableSet};
+use crate::player_state::{submitted_team, LocalPlayer, ObservedPosition};
+use crate::preview::MetaPool;
 use crate::prior::BeliefPrior;
 use crate::rng::SplitMix64;
 #[cfg(test)]
 use crate::smmcts::key_of;
 use crate::smmcts::{key_of_cached, run_iteration_cached, Node, RmConfig, SkuctSearch};
-
-enum BeliefSource {
-    Pool {
-        pool: Arc<MetaPool>,
-        fallback_policy: FallbackPolicy,
-    },
-    OpenSheet {
-        explicit_sets: Option<Vec<PokemonSet>>,
-    },
-}
-
-struct PendingPreview {
-    side: usize,
-    rosters: [Vec<Pokemon>; 2],
-}
-
-impl PendingPreview {
-    fn matches(&self, battle: &Battle, side: usize) -> bool {
-        if self.side != side {
-            return false;
-        }
-        (0..2).all(|s| {
-            let cur = &battle.sides[s].roster;
-            let saved = &self.rosters[s];
-            cur.len() == saved.len()
-                && cur.iter().zip(saved.iter()).all(|(a, b)| {
-                    a.base_species == b.base_species
-                        && a.level == b.level
-                        && a.name == b.name
-                })
-        })
-    }
-}
 
 struct PlayerGameState {
     local: LocalPlayer,
@@ -130,52 +97,43 @@ struct AdaptiveMixture {
 struct ImperfectInfoCore {
     cfg: RmConfig,
     rng: SplitMix64,
-    tables: Option<Arc<TableSet>>,
-    source: BeliefSource,
-    /// M18 community belief prior (inert when `source` is `OpenSheet`).
+    pool: Arc<MetaPool>,
+    fallback_policy: FallbackPolicy,
+    /// M18 community belief prior.
     prior: Option<Arc<BeliefPrior>>,
     pick_prior: Option<Arc<crate::pick_prior::PickPrior>>,
     own_preview_policy: Option<Vec<f64>>,
     opp_pick_policy: Option<(Vec<f64>, f64)>,
     preview_iterations: Option<u32>,
     game: Option<PlayerGameState>,
-    pending_preview: Option<PendingPreview>,
     adaptive_mixture: Option<AdaptiveMixture>,
     adaptive_battle_budget: bool,
     decision_policy: Option<Vec<f64>>,
     root_stats: RootSearchStats,
-    track_move_telemetry: bool,
-    move_marginals: [[f64; 4]; 6],
-    move_turns: [u32; 6],
 }
 
 impl ImperfectInfoCore {
     fn new(
         cfg: RmConfig,
-        source: BeliefSource,
-        tables: Option<Arc<TableSet>>,
+        pool: Arc<MetaPool>,
+        fallback_policy: FallbackPolicy,
         seed: u64,
-        track_move_telemetry: bool,
     ) -> Self {
         Self {
             cfg,
             rng: SplitMix64::new(seed),
-            tables,
-            source,
+            pool,
+            fallback_policy,
             prior: None,
             pick_prior: None,
             own_preview_policy: None,
             opp_pick_policy: None,
             preview_iterations: None,
             game: None,
-            pending_preview: None,
             adaptive_mixture: None,
             adaptive_battle_budget: false,
             decision_policy: None,
             root_stats: RootSearchStats::default(),
-            track_move_telemetry,
-            move_marginals: [[0.0; 4]; 6],
-            move_turns: [0; 6],
         }
     }
 
@@ -213,65 +171,6 @@ impl ImperfectInfoCore {
             name.push_str(&format!(":mix-probes={}", mixture.probe_iterations));
         }
         name
-    }
-
-    fn record_move_telemetry(
-        &mut self,
-        model: &Battle,
-        side: usize,
-        choices: &[SearchChoice],
-        picked: SearchChoice,
-        search: &BlindSearch,
-    ) {
-        if !self.track_move_telemetry {
-            return;
-        }
-        if let Some(active_u8) = model.sides[side].active {
-            let slot = (active_u8 as usize).min(5);
-            if slot < model.sides[side].roster.len()
-                && choices.iter().any(|c| matches!(c, SearchChoice::Move(_)))
-            {
-                self.move_turns[slot] += 1;
-                if let SearchChoice::Move(chosen_mid) = picked {
-                    let means = search.means();
-                    let visits = search.visits();
-                    let actions = search.actions();
-                    if let Some(chosen_idx) = actions.iter().position(|&c| c == picked) {
-                        let q_best = means[chosen_idx];
-                        let q_alt = (0..actions.len())
-                            .filter(|&i| i != chosen_idx && visits[i] > 0)
-                            .map(|i| means[i])
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        if q_alt.is_finite() {
-                            let dq = (q_best - q_alt).max(0.0);
-                            let mon = &model.sides[side].roster[slot];
-                            for (m_idx, ms) in mon.base_move_slots.iter().enumerate().take(4) {
-                                if ms.id == chosen_mid {
-                                    self.move_marginals[slot][m_idx] += dq;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn preview_table_pick(&mut self, dex: &Dex) -> Option<SearchChoice> {
-        let tables = self.tables.as_ref()?;
-        let g = self
-            .game
-            .as_ref()
-            .expect("preview_table_pick after lifecycle setup");
-        match &self.source {
-            BeliefSource::Pool { .. } => {
-                baked_preview_pick_sets(tables, &g.belief, dex, g.local.own_sets(), &mut self.rng)
-            }
-            BeliefSource::OpenSheet { .. } => g.belief.pinned_sets().and_then(|opp_sets| {
-                open_preview_pick_sets(tables, dex, g.local.own_sets(), opp_sets, &mut self.rng)
-            }),
-        }
     }
 
     fn search(
@@ -328,7 +227,6 @@ impl ImperfectInfoCore {
                         .best()
                         .expect("search called with a non-empty choice list")
                 };
-                self.record_move_telemetry(position.model(), side, choices, picked, &search);
                 return picked;
             }
         }
@@ -366,9 +264,6 @@ impl ImperfectInfoCore {
                 .expect("search called with a non-empty choice list")
         };
         self.rng = bs.rng.clone();
-        if !is_preview {
-            self.record_move_telemetry(position.model(), side, choices, picked, &bs);
-        }
         picked
     }
 
@@ -391,45 +286,19 @@ impl ImperfectInfoCore {
             }
         };
         if stale {
-            let pending = self
-                .pending_preview
-                .take()
-                .filter(|p| p.matches(battle, side));
-            let (own_sets, preview_opp_sets) = match pending {
-                Some(p) => (
-                    clean_sets_from_roster(&p.rosters[side], dex),
-                    Some(clean_sets_from_roster(&p.rosters[1 - side], dex)),
-                ),
-                None => (submitted_team(battle, dex, side), None),
-            };
+            let own_sets = submitted_team(battle, dex, side);
             let (local, observer) =
                 LocalPlayer::new_with_own_sets(battle, dex, side, own_sets)
                     .expect("player observation failed");
-            let belief = match &self.source {
-                BeliefSource::Pool {
-                    pool,
-                    fallback_policy,
-                } => {
-                    let mut b = Belief::with_fallback_policy(
-                        dex,
-                        pool,
-                        &observer,
-                        *fallback_policy,
-                    );
-                    if let Some(prior) = self.prior.clone() {
-                        b.set_prior(prior);
-                    }
-                    b
-                }
-                BeliefSource::OpenSheet { explicit_sets } => {
-                    let opp_sets = explicit_sets
-                        .clone()
-                        .or(preview_opp_sets)
-                        .unwrap_or_else(|| submitted_team(battle, dex, 1 - side));
-                    Belief::pinned_from_sets(dex, "opponent", &opp_sets, &observer)
-                        .expect("pinned opponent team must match public preview")
-                }
-            };
+            let mut belief = Belief::with_fallback_policy(
+                dex,
+                &self.pool,
+                &observer,
+                self.fallback_policy,
+            );
+            if let Some(prior) = self.prior.clone() {
+                belief.set_prior(prior);
+            }
             self.game = Some(PlayerGameState {
                 local,
                 side,
@@ -482,19 +351,6 @@ impl ImperfectInfoCore {
                     }
                 }
             }
-            if !battle.is_castle()
-                && !self
-                    .game
-                    .as_ref()
-                    .is_some_and(|g| g.belief.has_active_pick_draws(&g.observer))
-            {
-                if let Some(c) = self.preview_table_pick(dex) {
-                    debug_assert!(choices.contains(&c), "preview pick outside legal set");
-                    if choices.contains(&c) {
-                        return c;
-                    }
-                }
-            }
         }
         self.search(dex, side, choices)
     }
@@ -509,52 +365,6 @@ impl ImperfectInfoCore {
         let picked = self.choose(battle, dex, side, choices);
         if let Some(policy) = &self.decision_policy {
             return policy.clone();
-        }
-        if matches!(choices[0], SearchChoice::Team(_))
-            && !battle.is_castle()
-            && !self
-                .game
-                .as_ref()
-                .is_some_and(|g| g.belief.has_active_pick_draws(&g.observer))
-        {
-            if let (Some(tables), Some(game)) = (&self.tables, &self.game) {
-                if let Some(me) = tables.set_index(dex, game.local.own_sets()) {
-                    let opp_idx = match &self.source {
-                        BeliefSource::Pool { .. } => (game.belief.candidate_count() == 1)
-                            .then(|| {
-                                let cid = game.belief.candidate_id(game.belief.alive()[0]);
-                                tables.ids.iter().position(|id| id == cid)
-                            })
-                            .flatten(),
-                        BeliefSource::OpenSheet { .. } => game
-                            .belief
-                            .pinned_sets()
-                            .and_then(|opp_sets| tables.set_index(dex, opp_sets)),
-                    };
-                    if let Some(opp) = opp_idx {
-                        if let Some((table, first)) = tables.pair_by_idx(me, opp) {
-                            let policy = if first {
-                                &table.sol.p_a
-                            } else {
-                                &table.sol.p_b
-                            };
-                            let aligned: Vec<f64> = choices
-                                .iter()
-                                .map(|action| {
-                                    tables
-                                        .actions()
-                                        .iter()
-                                        .position(|t| SearchChoice::Team(*t) == *action)
-                                        .map_or(0., |i| policy[i])
-                                })
-                                .collect();
-                            if (aligned.iter().sum::<f64>() - 1.).abs() < 1e-8 {
-                                return aligned;
-                            }
-                        }
-                    }
-                }
-            }
         }
         choices
             .iter()
@@ -574,29 +384,23 @@ impl BlindAgent {
     pub fn new(
         cfg: RmConfig,
         pool: Arc<MetaPool>,
-        tables: Option<Arc<TableSet>>,
         seed: u64,
     ) -> Self {
-        Self::new_with_fallback_policy(cfg, pool, tables, seed, FallbackPolicy::default())
+        Self::new_with_fallback_policy(cfg, pool, seed, FallbackPolicy::default())
     }
 
     pub fn new_with_fallback_policy(
         cfg: RmConfig,
         pool: Arc<MetaPool>,
-        tables: Option<Arc<TableSet>>,
         seed: u64,
         fallback_policy: FallbackPolicy,
     ) -> Self {
         BlindAgent {
             core: ImperfectInfoCore::new(
                 cfg,
-                BeliefSource::Pool {
-                    pool,
-                    fallback_policy,
-                },
-                tables,
+                pool,
+                fallback_policy,
                 seed,
-                false,
             ),
         }
     }
@@ -677,83 +481,6 @@ impl BlindAgent {
     pub fn observer(&self) -> Option<&Observer> {
         self.core.game.as_ref().map(|g| &g.observer)
     }
-}
-
-/// Belief-mediated M8 table lookup at team preview: own side by signature
-/// (public to us), opponent by the single consistent pool candidate —
-/// never by reading the opponent's hidden set signature. Samples the mixed
-/// equilibrium (same rule as `BakedPreviewAgent`). `None` ⇔ collision pair
-/// / fallback / unbaked matchup: play the determinized preview search.
-pub fn baked_preview_pick(
-    tables: &TableSet,
-    belief: &Belief,
-    battle: &Battle,
-    side: usize,
-    rng: &mut SplitMix64,
-) -> Option<SearchChoice> {
-    if belief.candidate_count() != 1 {
-        return None; // collision pair (or fallback): identity unresolved
-    }
-    let opp = belief.alive()[0];
-    debug_assert_eq!(
-        tables.ids[opp],
-        belief.candidate_id(opp),
-        "TableSet/MetaPool pool-order drift"
-    );
-    let me = tables.side_index(battle, side)?;
-    let (tab, i_am_a) = tables.pair_by_idx(me, opp)?;
-    // sample the mixed equilibrium (same rule as BakedPreviewAgent)
-    let p = if i_am_a { &tab.sol.p_a } else { &tab.sol.p_b };
-    Some(SearchChoice::Team(tables.actions()[sample_mixed(p, rng)]))
-}
-
-pub(crate) fn baked_preview_pick_sets(
-    tables: &TableSet,
-    belief: &Belief,
-    dex: &Dex,
-    own_sets: &[PokemonSet],
-    rng: &mut SplitMix64,
-) -> Option<SearchChoice> {
-    if belief.candidate_count() != 1 {
-        return None;
-    }
-    let cand_id = belief.candidate_id(belief.alive()[0]);
-    let opp = tables.ids.iter().position(|id| id == cand_id)?;
-    let me = tables.set_index(dex, own_sets)?;
-    let (tab, i_am_a) = tables.pair_by_idx(me, opp)?;
-    let p = if i_am_a { &tab.sol.p_a } else { &tab.sol.p_b };
-    Some(SearchChoice::Team(tables.actions()[sample_mixed(p, rng)]))
-}
-
-/// Open-team-sheet M8 table lookup at team preview (the M12 product
-/// policy): BOTH sides resolved by full-set signature — legitimate because
-/// both sheets are public — so the collision pair resolves exactly and no
-/// identification condition applies. Samples the mixed equilibrium. `None`
-/// ⇔ either team off-pool or the pair not baked: play the (pinned-belief)
-/// preview search instead.
-pub fn open_preview_pick(
-    tables: &TableSet,
-    battle: &Battle,
-    side: usize,
-    rng: &mut SplitMix64,
-) -> Option<SearchChoice> {
-    let (tab, i_am_a) = tables.lookup(battle, side)?;
-    let p = if i_am_a { &tab.sol.p_a } else { &tab.sol.p_b };
-    Some(SearchChoice::Team(tables.actions()[sample_mixed(p, rng)]))
-}
-
-pub(crate) fn open_preview_pick_sets(
-    tables: &TableSet,
-    dex: &Dex,
-    own_sets: &[PokemonSet],
-    opp_sets: &[PokemonSet],
-    rng: &mut SplitMix64,
-) -> Option<SearchChoice> {
-    let me = tables.set_index(dex, own_sets)?;
-    let opp = tables.set_index(dex, opp_sets)?;
-    let (tab, i_am_a) = tables.pair_by_idx(me, opp)?;
-    let p = if i_am_a { &tab.sol.p_a } else { &tab.sol.p_b };
-    Some(SearchChoice::Team(tables.actions()[sample_mixed(p, rng)]))
 }
 
 pub(crate) fn draw_policy(actions: &[SearchChoice], policy: &[f64], draw: f64) -> Option<SearchChoice> {
@@ -1233,7 +960,6 @@ impl BlindSearch {
         ) && matches!(
             cfg.settlement,
             crate::accounting::LeafSettlementMode::BlindSpotLeaf
-                | crate::accounting::LeafSettlementMode::BlindSpotLeafNoRelay
         ) {
             cfg.settlement = crate::accounting::LeafSettlementMode::LegacyRollout;
         }
@@ -2587,112 +2313,6 @@ impl BlindSearch {
     /// - **It stops rather than guess.** No leaves under the cap, nothing
     ///   left to choose, or the game over — the line ends there.
     ///
-    /// One assumption remains, and it is stated rather than hidden: the whole
-    /// continuation runs inside ONE determinization, so `assumed` reports the
-    /// opponent set it was played against, and both sides play as if that set
-    /// were common knowledge.
-    pub fn principal_line(
-        &self,
-        dex: &Dex,
-        belief: &Belief,
-        obs: &Observer,
-        seed: u64,
-        plies: usize,
-        iters: u32,
-        from: Option<SearchChoice>,
-    ) -> PrincipalLine {
-        let mut rng = SplitMix64::new(seed);
-        let mut sim = belief.determinize(dex, &self.base, obs, &mut rng);
-        sim.set_log_enabled(false);
-        let assumed = sim.sides[1 - self.side]
-            .roster
-            .iter()
-            .map(|p| {
-                (
-                    p.species,
-                    p.base_move_slots.iter().map(|m| m.id).collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        let mut steps = Vec::new();
-        for ply in 0..plies {
-            if sim.outcome().is_some() {
-                break;
-            }
-            let mut search = SkuctSearch::new(
-                &sim,
-                dex,
-                self.cfg.clone(),
-                seed ^ (0x9E37_79B9 * (ply as u64 + 1)),
-            );
-            search.step(dex, iters);
-            let mut joint = [search.best(0), search.best(1)];
-            // The line exists to explain the move the analysis recommends, so
-            // that move opens it. Without this the first ply comes from a
-            // different search than the score above it — full information
-            // instead of the blind root, a tenth of the playouts — and the
-            // two can disagree, leaving the screen recommending one move and
-            // illustrating another.
-            if ply == 0 {
-                if let Some(c) = from {
-                    if search.actions(self.side).contains(&c) {
-                        joint[self.side] = Some(c);
-                    }
-                }
-            }
-            if joint == [None, None] {
-                break;
-            }
-            let Some(step) = enumerate_step_with_damage_mode(
-                dex,
-                &sim,
-                joint,
-                LINE_ENUM_CAP,
-                DamageRollMode::Mean,
-            ) else {
-                break;
-            };
-            let Some(leaf) = step.leaves.into_iter().max_by(|a, b| {
-                a.prob
-                    .partial_cmp(&b.prob)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }) else {
-                break;
-            };
-            // Resolve switch targets before the step, while the party that
-            // `switch N` indexes into is still the one the choice was made
-            // against. A bare "switch 3" is not a reading of the line.
-            let target = |side: usize, c: Option<SearchChoice>| -> Option<SpeciesId> {
-                match c {
-                    Some(SearchChoice::Switch(pos)) => sim.sides[side]
-                        .party
-                        .get(pos as usize - 1)
-                        .map(|&slot| sim.sides[side].roster[slot as usize].species),
-                    _ => None,
-                }
-            };
-            let mine_target = target(self.side, joint[self.side]);
-            let theirs_target = target(1 - self.side, joint[1 - self.side]);
-            let effects = diff_actives(&sim, &leaf.battle);
-            let mut next = leaf.battle;
-            // The enumerator hands back a spent Oracle; the next ply's search
-            // plays seeded rollouts off this state.
-            next.reseed(rng.next());
-            steps.push(LineStep {
-                mine: joint[self.side],
-                theirs: joint[1 - self.side],
-                mine_target,
-                theirs_target,
-                iterations: iters,
-                prob: leaf.prob,
-                effects,
-                outcome: next.outcome(),
-            });
-            sim = next;
-        }
-        PrincipalLine { assumed, steps }
-    }
-
     /// Per opponent action, the number of iterations in which it was legal.
     /// Read next to `root_matrix`: a reply available in a third of the
     /// determinizations is a statement about a third of the candidate teams.
@@ -3752,128 +3372,6 @@ fn select_global_with_prior(
 /// lead) and the mid-turn pending-move scrub. Team preview mirrors the
 /// wasm worker's pinned path: `open_preview_pick` (both sides resolved by
 /// public signature — baked pair tables answer when the matchup is baked),
-/// else the pinned determinized preview search. This is exactly what the
-/// shipped web bot plays; `skuct` (perfect info incl. picks) is its
-/// upper-bound opponent.
-pub struct OpenAgent {
-    core: ImperfectInfoCore,
-}
-
-impl OpenAgent {
-    /// Same config surface as `BlindAgent` (the RM root layer fields are
-    /// ignored — the blind/open play rule is argmax over the global root).
-    pub fn new(cfg: RmConfig, tables: Option<Arc<TableSet>>, seed: u64) -> Self {
-        OpenAgent {
-            core: ImperfectInfoCore::new(
-                cfg,
-                BeliefSource::OpenSheet { explicit_sets: None },
-                tables,
-                seed,
-                true,
-            ),
-        }
-    }
-
-    pub fn with_opponent_sets(mut self, sets: Vec<PokemonSet>) -> Self {
-        self.core.source = BeliefSource::OpenSheet {
-            explicit_sets: Some(sets),
-        };
-        self
-    }
-
-    pub fn with_own_preview_policy(mut self, policy: Vec<f64>) -> Self {
-        self.core.own_preview_policy = Some(policy);
-        self
-    }
-
-    /// Condition hidden opponent bench sampling during battle on a 60-action
-    /// canonical preview distribution `policy` (e.g., solved Nash equilibrium),
-    /// mixed with `smoothing` over all 3-mon subsets containing already-revealed mons.
-    pub fn with_opponent_pick_policy(mut self, policy: Vec<f64>, smoothing: f64) -> Self {
-        self.core.opp_pick_policy = Some((policy, smoothing));
-        self
-    }
-
-    pub fn with_preview_iterations(mut self, preview_iterations: u32) -> Self {
-        self.core.set_preview_iterations(preview_iterations);
-        self
-    }
-
-    pub fn with_adaptive_mixture(mut self, probe_iterations: u32) -> Self {
-        self.core.set_adaptive_mixture(probe_iterations);
-        self
-    }
-
-    pub fn set_iterations(&mut self, iterations: u32) {
-        self.core.set_iterations(iterations);
-    }
-
-    pub fn search_rng_state(&self) -> u64 {
-        self.core.rng.0
-    }
-
-    /// Per-slot, per-move counterfactual root marginal values `\Delta Q_{-m_k}`
-    /// accumulated over mid-battle move decisions, along with active move-decision
-    /// turn counts per roster slot.
-    pub fn move_telemetry(&self) -> ([[f64; 4]; 6], [u32; 6]) {
-        (self.core.move_marginals, self.core.move_turns)
-    }
-
-    /// Explicitly reset per-game state and capture clean Turn-0 rosters at
-    /// Team Preview before an external forced preview choice advances `battle`
-    /// to Turn 1.
-    pub fn init_at_preview(&mut self, battle: &Battle, side: usize) {
-        self.core.game = None;
-        self.core.pending_preview = Some(PendingPreview {
-            side,
-            rosters: [battle.sides[0].roster.clone(), battle.sides[1].roster.clone()],
-        });
-    }
-
-    /// The live belief (None before the first decision) — test surface.
-    pub fn belief(&self) -> Option<&Belief> {
-        self.core.game.as_ref().map(|g| &g.belief)
-    }
-
-    pub fn observer(&self) -> Option<&Observer> {
-        self.core.game.as_ref().map(|g| &g.observer)
-    }
-}
-
-impl Agent for OpenAgent {
-    fn root_search_stats(&self) -> Option<RootSearchStats> {
-        Some(self.core.root_stats)
-    }
-
-    fn requires_player_log(&self) -> bool {
-        true
-    }
-
-    fn root_policy(
-        &mut self,
-        battle: &Battle,
-        dex: &Dex,
-        side: usize,
-        choices: &[SearchChoice],
-    ) -> Vec<f64> {
-        self.core.root_policy(battle, dex, side, choices)
-    }
-
-    fn name(&self) -> String {
-        self.core.format_name("open")
-    }
-
-    fn choose(
-        &mut self,
-        battle: &Battle,
-        dex: &Dex,
-        side: usize,
-        choices: &[SearchChoice],
-    ) -> SearchChoice {
-        self.core.choose(battle, dex, side, choices)
-    }
-}
-
 impl Agent for BlindAgent {
     fn root_search_stats(&self) -> Option<RootSearchStats> {
         Some(self.core.root_stats)
@@ -3906,102 +3404,6 @@ impl Agent for BlindAgent {
     ) -> SearchChoice {
         self.core.choose(battle, dex, side, choices)
     }
-}
-
-/// One turn of a [`PrincipalLine`].
-#[derive(Clone, Debug)]
-pub struct LineStep {
-    /// The analyzing side's action (`None` = it owed nothing).
-    pub mine: Option<SearchChoice>,
-    pub theirs: Option<SearchChoice>,
-    /// Species a `Switch` action brings in, resolved against the party as it
-    /// stood when the choice was made.
-    pub mine_target: Option<SpeciesId>,
-    pub theirs_target: Option<SpeciesId>,
-    /// Playouts behind this step's two choices.
-    pub iterations: u32,
-    /// Probability of the outcome shown, over this step's chance events
-    /// (1.0 when the step had none). The line follows the likeliest branch;
-    /// this is how likely that was.
-    pub prob: f64,
-    /// What changed on the board — the line's content, in place of a
-    /// protocol log the enumerator never produces.
-    pub effects: Vec<LineEffect>,
-    pub outcome: Option<nc2000_engine::battle::Outcome>,
-}
-
-/// One Pokémon the step moved. Only the mons that actually changed appear,
-/// so a step reads as its consequences rather than as a board dump.
-#[derive(Clone, Debug)]
-pub struct LineEffect {
-    pub side: usize,
-    pub slot: u8,
-    pub species: nc2000_engine::dex::SpeciesId,
-    pub hp_before: i32,
-    pub hp_after: i32,
-    pub maxhp: i32,
-    pub status_before: nc2000_engine::state::Status,
-    pub status_after: nc2000_engine::state::Status,
-    /// It is the one standing on the field after the step.
-    pub active: bool,
-    /// It came in during the step (a switch, or a replacement after a faint).
-    pub switched_in: bool,
-}
-
-/// Engine runs one line step may spend on exact chance enumeration. Damage
-/// is already collapsed to its mean, so a normal step resolves in a handful;
-/// the cap only bounds the pathological ones (multi-hit into a Substitute
-/// into a berry), which end the line instead of being approximated.
-const LINE_ENUM_CAP: usize = 256;
-
-/// Per-mon board diff across one step.
-fn diff_actives(before: &Battle, after: &Battle) -> Vec<LineEffect> {
-    let mut out = Vec::new();
-    for side in 0..2 {
-        for slot in 0..after.sides[side].roster.len() {
-            let (b, a) = (
-                &before.sides[side].roster[slot],
-                &after.sides[side].roster[slot],
-            );
-            let active = after.sides[side].active == Some(slot as u8);
-            let switched_in = active && before.sides[side].active != Some(slot as u8);
-            if b.hp == a.hp && b.status == a.status && !switched_in {
-                continue;
-            }
-            // A mon that was already down and stayed down did not do
-            // anything this step; the faint bookkeeping around its status is
-            // not a board event and reads as one.
-            if b.hp == 0 && a.hp == 0 && !switched_in {
-                continue;
-            }
-            out.push(LineEffect {
-                side,
-                slot: slot as u8,
-                species: a.species,
-                hp_before: b.hp,
-                hp_after: a.hp,
-                maxhp: a.maxhp,
-                status_before: b.status,
-                status_after: a.status,
-                active,
-                switched_in,
-            });
-        }
-    }
-    out
-}
-
-/// A searched continuation under one assumed opponent team.
-#[derive(Clone, Debug)]
-pub struct PrincipalLine {
-    /// The opponent roster the line assumed: `(species, the four moves the
-    /// determinizer gave it)` per roster slot. Meaningful for the mons whose
-    /// set is still hidden; for a revealed one it is just the truth.
-    pub assumed: Vec<(
-        nc2000_engine::dex::SpeciesId,
-        Vec<nc2000_engine::dex::MoveId>,
-    )>,
-    pub steps: Vec<LineStep>,
 }
 
 #[inline]
@@ -4320,8 +3722,8 @@ mod mixed_selection_tests {
             &[set("Wobbuffet",&["Counter","Mirror Coat","Safeguard"])]).unwrap();
         battle.choose(&dex,0,"team 1").unwrap();battle.choose(&dex,1,"team 1").unwrap();
         let cfg=RmConfig{iterations:1000,c:0.4,..Default::default()};
-        let mut chooser=BlindAgent::new(cfg.clone(),Arc::new(MetaPool{teams:vec![]}),None,7).with_adaptive_mixture(400);
-        let mut exporter=BlindAgent::new(cfg,Arc::new(MetaPool{teams:vec![]}),None,7).with_adaptive_mixture(400);
+        let mut chooser=BlindAgent::new(cfg.clone(),Arc::new(MetaPool{teams:vec![]}),7).with_adaptive_mixture(400);
+        let mut exporter=BlindAgent::new(cfg,Arc::new(MetaPool{teams:vec![]}),7).with_adaptive_mixture(400);
         let before=chooser.core.adaptive_mixture.as_ref().unwrap().rng.0;
         let mut draw=SplitMix64::new(before);draw.next_f64();
         let choices=battle.legal_choices(&dex,0);

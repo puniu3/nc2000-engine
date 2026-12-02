@@ -361,18 +361,6 @@ pub struct RootEquilibrium {
     pub mix: [Vec<f64>; 2],
 }
 
-impl RootEquilibrium {
-    /// Equilibrium probability mass this side puts on switching.
-    pub fn switch_mass(&self, side: usize) -> f64 {
-        self.actions[side]
-            .iter()
-            .zip(&self.mix[side])
-            .filter(|(a, _)| a.as_deref().is_some_and(|s| s.starts_with("switch")))
-            .map(|(_, p)| *p)
-            .sum()
-    }
-}
-
 /// Full matrix-game solution: certified value bracket plus both players'
 /// strategies (the e-5 frontier scheduler steers by LP supports).
 pub struct MatrixSolution {

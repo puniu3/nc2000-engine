@@ -426,7 +426,7 @@ impl Observer {
     /// are learned from switch lines by the caller (`set_name`) — subject
     /// resolution needs them before the mon's first `|move|` line, and
     /// switch lines always precede them.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn from_mons(side: usize, mons: Vec<MonObs>) -> Observer {
         Self::from_mons_with_ruleset(side, mons, Ruleset::PsStadium2)
     }

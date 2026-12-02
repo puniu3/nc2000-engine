@@ -25,10 +25,8 @@ use std::cell::Cell;
 
 use nc2000_engine::battle::{Outcome, SearchChoice};
 use nc2000_engine::dex::Dex;
-use nc2000_engine::fxhash::FxHashMap;
 use nc2000_engine::state::Battle;
 
-use crate::agent::Agent;
 use crate::eval::{self, EvalWeights};
 use crate::rng::SplitMix64;
 
@@ -106,143 +104,6 @@ pub enum Playout {
 impl Playout {
     pub fn heavy() -> Playout {
         Playout::Heavy { eps: 0.2, turns: 8, weights: EvalWeights::default() }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct MctsConfig {
-    /// Simulations per decision.
-    pub iterations: u32,
-    /// UCB1 exploration constant.
-    pub c: f64,
-    /// Tree horizon: turns beyond the current one before a simulation is cut
-    /// off and scored statically even inside the selection phase.
-    pub horizon: u16,
-    /// Rollout policy + leaf eval.
-    pub playout: Playout,
-}
-
-impl Default for MctsConfig {
-    fn default() -> Self {
-        MctsConfig { iterations: 1000, c: 1.0, horizon: 100, playout: Playout::heavy() }
-    }
-}
-
-impl MctsConfig {
-    /// The M5 agent (uniform full rollouts, HP-fraction eval).
-    pub fn uniform(iterations: u32, c: f64) -> Self {
-        MctsConfig { iterations, c, horizon: 100, playout: Playout::Uniform }
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct ActStats {
-    pub(crate) n: u32,
-    pub(crate) w: f64,
-}
-
-pub(crate) type Joint = (Option<SearchChoice>, Option<SearchChoice>);
-
-pub(crate) struct Node {
-    // FxHash maps (behavior-identical to SipHash ones: these are only ever
-    // get/entry'd, never iterated, so the hasher cannot affect decisions).
-    pub(crate) stats: [FxHashMap<SearchChoice, ActStats>; 2],
-    pub(crate) children: FxHashMap<Joint, usize>,
-}
-
-impl Node {
-    pub(crate) fn new() -> Self {
-        Node { stats: Default::default(), children: Default::default() }
-    }
-}
-
-pub struct MctsAgent {
-    pub cfg: MctsConfig,
-    rng: SplitMix64,
-}
-
-impl MctsAgent {
-    pub fn new(cfg: MctsConfig, seed: u64) -> Self {
-        MctsAgent { cfg, rng: SplitMix64::new(seed) }
-    }
-
-    fn run_iteration(
-        &mut self,
-        nodes: &mut Vec<Node>,
-        sim: &mut Battle,
-        dex: &Dex,
-        turn_cap: u16,
-    ) {
-        let mut path: Vec<(usize, Joint)> = Vec::new();
-        let mut node_idx = 0usize;
-
-        // ---- selection / expansion
-        let reward0 = loop {
-            if let Some(v) = eval::turn_limit_outcome_value(sim) {
-                break v;
-            }
-            if sim.turn > turn_cap {
-                break self.leaf_eval(sim, dex);
-            }
-            let mut joint: Joint = (None, None);
-            for s in 0..2 {
-                let legal = sim.legal_choices(dex, s);
-                if legal.is_empty() {
-                    continue;
-                }
-                let a = select_ucb(&nodes[node_idx], s, &legal, self.cfg.c, &mut self.rng);
-                if s == 0 {
-                    joint.0 = Some(a);
-                } else {
-                    joint.1 = Some(a);
-                }
-            }
-            sim.apply_choices(dex, [joint.0, joint.1])
-                .expect("legal_choices produced an illegal choice");
-            path.push((node_idx, joint));
-            match nodes[node_idx].children.get(&joint) {
-                Some(&child) => node_idx = child,
-                None => {
-                    let child = nodes.len();
-                    nodes.push(Node::new());
-                    nodes[node_idx].children.insert(joint, child);
-                    break self.rollout(sim, dex, turn_cap);
-                }
-            }
-        };
-
-        // ---- backprop (decoupled: each side's chosen action, own reward)
-        for (ni, joint) in path {
-            let node = &mut nodes[ni];
-            if let Some(a) = joint.0 {
-                let e = node.stats[0].entry(a).or_default();
-                e.n += 1;
-                e.w += reward0;
-            }
-            if let Some(a) = joint.1 {
-                let e = node.stats[1].entry(a).or_default();
-                e.n += 1;
-                e.w += 1.0 - reward0;
-            }
-        }
-    }
-
-    fn rollout(&mut self, sim: &mut Battle, dex: &Dex, turn_cap: u16) -> f64 {
-        playout_value(
-            sim,
-            dex,
-            &self.cfg.playout,
-            turn_cap,
-            &mut self.rng,
-            RolloutRules::default(),
-        )
-    }
-
-    fn leaf_eval(&self, sim: &Battle, dex: &Dex) -> f64 {
-        match &self.cfg.playout {
-            Playout::Uniform => hp_eval(sim),
-            Playout::Heavy { weights, .. } => eval::eval_leaf(sim, dex, weights),
-        }
     }
 }
 
@@ -330,10 +191,8 @@ pub fn playout_value_cached(
             return match playout {
                 Playout::Uniform => hp_eval(sim),
                 Playout::Heavy { weights, .. } => {
-                    if rules.settlement.uses_relay_bellman() {
+                    if rules.settlement.uses_blindspot_leaf() {
                         eval::eval_leaf_blindspot_cached(sim, dex, weights, roster_cache)
-                    } else if rules.settlement.uses_blindspot_leaf() {
-                        eval::eval_leaf_blindspot_norelay_cached(sim, dex, weights, roster_cache)
                     } else {
                         eval::eval_leaf_cached(sim, dex, weights, roster_cache)
                     }
@@ -361,10 +220,8 @@ pub fn playout_value_cached(
         return match playout {
             Playout::Uniform => hp_eval(sim),
             Playout::Heavy { weights, .. } => {
-                if rules.settlement.uses_relay_bellman() {
+                if rules.settlement.uses_blindspot_leaf() {
                     eval::eval_leaf_blindspot_cached(sim, dex, weights, roster_cache)
-                } else if rules.settlement.uses_blindspot_leaf() {
-                    eval::eval_leaf_blindspot_norelay_cached(sim, dex, weights, roster_cache)
                 } else {
                     eval::eval_leaf_cached(sim, dex, weights, roster_cache)
                 }
@@ -421,10 +278,8 @@ pub fn compact_playout_value(
             return match playout {
                 Playout::Uniform => compact_hp_eval(cb, table),
                 Playout::Heavy { weights, .. } => {
-                    if rules.settlement.uses_relay_bellman() {
+                    if rules.settlement.uses_blindspot_leaf() {
                         eval::compact_eval_leaf_blindspot(cb, table, weights)
-                    } else if rules.settlement.uses_blindspot_leaf() {
-                        eval::compact_eval_leaf_blindspot_norelay(cb, table, weights)
                     } else {
                         eval::compact_eval_leaf(cb, table, weights)
                     }
@@ -1135,21 +990,6 @@ pub fn playout_pick(
     decode_compact_choice(&table, &cb, side, act)
 }
 
-/// The switch a side makes when its active faints to Perish Song at the end
-/// of this turn (counter 1) and a switch is legal: the bench mon expected to
-/// keep the most HP through the foe active's best hit. `None` otherwise.
-pub fn perish_escape(
-    sim: &Battle,
-    dex: &Dex,
-    side: usize,
-    cs: &[SearchChoice],
-) -> Option<SearchChoice> {
-    let (table, cb) = nc2000_engine::compact::CompactBattle::from_battle(sim, dex);
-    let (compact_cs, n) = encode_choices_to_compact(&table, &cb, side, cs);
-    let act = compact_perish_escape(&cb, &table, side, &compact_cs[..n])?;
-    Some(decode_compact_choice(&table, &cb, side, act))
-}
-
 /// The Perish trap as a rollout side plays it, and the standard answer to it.
 pub fn perish_combo(
     sim: &Battle,
@@ -1161,50 +1001,6 @@ pub fn perish_combo(
     let (compact_cs, n) = encode_choices_to_compact(&table, &cb, side, cs);
     let act = compact_perish_combo(&cb, &table, side, &compact_cs[..n])?;
     Some(decode_compact_choice(&table, &cb, side, act))
-}
-
-impl Agent for MctsAgent {
-    fn name(&self) -> String {
-        match &self.cfg.playout {
-            Playout::Uniform => format!("mcts5:{}:{}", self.cfg.iterations, self.cfg.c),
-            Playout::Heavy { eps, turns, .. } => {
-                format!("mcts:{}:{}:{}:{}", self.cfg.iterations, self.cfg.c, eps, turns)
-            }
-        }
-    }
-
-    fn choose(
-        &mut self,
-        battle: &Battle,
-        dex: &Dex,
-        side: usize,
-        choices: &[SearchChoice],
-    ) -> SearchChoice {
-        if choices.len() == 1 {
-            return choices[0];
-        }
-        let mut root = battle.clone();
-        root.set_log_enabled(false);
-        let raw_cap = root.turn.saturating_add(self.cfg.horizon);
-        let turn_cap = root
-            .ruleset
-            .turn_limit()
-            .map_or(raw_cap, |lim| raw_cap.min(lim));
-
-        let mut nodes = vec![Node::new()];
-        for _ in 0..self.cfg.iterations {
-            let mut sim = root.clone();
-            sim.reseed(self.rng.next());
-            self.run_iteration(&mut nodes, &mut sim, dex, turn_cap);
-        }
-
-        // robust child: most-visited root action for our side
-        choices
-            .iter()
-            .copied()
-            .max_by_key(|c| nodes[0].stats[side].get(c).map(|s| s.n).unwrap_or(0))
-            .unwrap()
-    }
 }
 
 pub(crate) fn outcome_reward(o: Outcome) -> f64 {
@@ -1234,39 +1030,6 @@ pub(crate) fn hp_eval(b: &Battle) -> f64 {
         }
     };
     0.5 + (f(0) - f(1)) * 0.25
-}
-
-/// UCB1 over the actions legal *now*; unvisited legal actions first
-/// (uniformly at random among them).
-pub(crate) fn select_ucb(
-    node: &Node,
-    side: usize,
-    legal: &[SearchChoice],
-    c: f64,
-    rng: &mut SplitMix64,
-) -> SearchChoice {
-    let stats = &node.stats[side];
-    let untried: Vec<SearchChoice> = legal
-        .iter()
-        .copied()
-        .filter(|a| stats.get(a).map(|s| s.n).unwrap_or(0) == 0)
-        .collect();
-    if !untried.is_empty() {
-        return untried[rng.below(untried.len())];
-    }
-    let total: u32 = legal.iter().map(|a| stats[a].n).sum();
-    let ln_total = (total as f64).ln();
-    let mut best = legal[0];
-    let mut best_v = f64::NEG_INFINITY;
-    for &a in legal {
-        let s = &stats[&a];
-        let v = s.w / s.n as f64 + c * (ln_total / s.n as f64).sqrt();
-        if v > best_v {
-            best_v = v;
-            best = a;
-        }
-    }
-    best
 }
 
 #[cfg(test)]
@@ -1324,7 +1087,10 @@ mod perish_rollout_tests {
 
     fn escape(dex: &Dex, b: &mut Battle, side: usize) -> Option<SearchChoice> {
         let cs = b.legal_choices(dex, side);
-        perish_escape(b, dex, side, &cs)
+        let (table, cb) = nc2000_engine::compact::CompactBattle::from_battle(b, dex);
+        let (compact_cs, n) = encode_choices_to_compact(&table, &cb, side, &cs);
+        let act = compact_perish_escape(&cb, &table, side, &compact_cs[..n])?;
+        Some(decode_compact_choice(&table, &cb, side, act))
     }
 
     #[test]

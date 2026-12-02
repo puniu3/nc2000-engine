@@ -109,10 +109,6 @@ impl BeliefPrior {
         self.species.get(id)
     }
 
-    pub fn species_ids(&self) -> impl Iterator<Item = &str> {
-        self.species.keys().map(String::as_str)
-    }
-
     /// Everything the reader did not understand. Never an error — a caller
     /// may print these, and must not treat them as a load failure.
     pub fn warnings(&self) -> &[String] {

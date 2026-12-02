@@ -24,7 +24,7 @@ Four key empirical conclusions emerged:
 3. **Final frozen zero-leakage LIVE certification (`1,568` games) rigorously rejected `aya-m-hera50`**:
    - Across `368` independent CRN pairs (`736g/arm`) on `P_strong10` (`240g`) + `p_clean7` (`240g`) + `environment-pool-32` (`256g`), `aya-m-hera50` scored **`+0.82 ± 2.47 pp` (`z = +0.33`)**, **`-2.08 ± 4.09 pp`** on `P_strong10` (`-4.63 ± 4.31 pp` non-self 9 shells), **`+0.47 ± 4.24 pp`** on `p_clean7`, **`+3.91 ± 4.49 pp`** on `env32`, and **`45.83% ± 5.54%`** (`96g` standalone) / **`47.66% ± 4.65%`** (`128g` pooled) direct H2H vs `ayagen-m-zap50`.
    - Zero-Hitchhiker decomposition revealed **Link-4 over-pick cannibalization**: `s6 Heracross50` was picked `26.1%` (leading `11.5%`), yet lost **`InΔ = -12.9 pp`** on `P_strong10` (`-15.0 pp` non-self) and **`-7.5 pp`** on `p_clean7` (`InWR 46.9%` vs `OutWR 52.2%` overall), displacing `Suicune50` (`39.3% → 21.5%`) in Tier-1 matchups while `ayagen-m-zap50` itself already posted `55.56%` non-self vs `P_strong10` and `51.43%` vs `p_clean7`.
-4. **Conclusion**: Like `policy-v2` before it ([`cf-party-ab-v4-exploration.md`](./cf-party-ab-v4-exploration.md)), **`team-pool-v4`'s 10 shipped shells are locally saturated against single-slot relative-hitchhiker replacement under `policy-v5`**.
+4. **Conclusion**: Like the earlier `policy-v2` single-slot exploration before it, **`team-pool-v4`'s 10 shipped shells are locally saturated against single-slot relative-hitchhiker replacement under `policy-v5`**.
 
 ---
 
@@ -127,6 +127,6 @@ Before any promotion into `data/team-pool-v4/`, `aya-m-hera50` (`ayagen-m-zap50`
 
 ## 6. Takeaways for Future Party Evolution
 
-1. **Do not repeat single-slot okimono sweeps on `team-pool-v4`**: Both `policy-v2` ([`cf-party-ab-v4-exploration.md`](./cf-party-ab-v4-exploration.md), `0/30` promoted) and `policy-v5` (this study, `0/639` promoted across `11,224` battles) confirm that single-slot hitchhiker mutations on the curated 10-shell pool are locally saturated within `~±2.5 pp`.
+1. **Do not repeat single-slot okimono sweeps on `team-pool-v4`**: Both the earlier `policy-v2` exploration (`0/30` promoted) and `policy-v5` (this study, `0/639` promoted across `11,224` battles) confirm that single-slot hitchhiker mutations on the curated 10-shell pool are locally saturated within `~±2.5 pp`.
 2. **Always gate screening campaigns with (a) knockout Link-2/3 validation, (b) 3-stratum `Term 3` estimation, and (c) frozen zero-leakage `NASH_PREVIEW_CACHE=0` confirmation**: Skipping any single gate would have falsely promoted a `-2.08 pp` `P_strong10` / `-12.9 pp` `InΔ` candidate into production.
 3. **If pursuing future party-strength gains**, target **multi-slot structural redesigns / new shells** (e.g., co-evolving synergy cores + level splits + items together) or **metagame-targeted counter shells**, rather than isolated single-slot swaps on already-mature shells.

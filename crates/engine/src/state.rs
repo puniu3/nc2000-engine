@@ -1750,10 +1750,6 @@ impl Side {
         (request, choice).hash(h);
     }
 
-    pub fn pokemon_at(&self, position: usize) -> Option<u8> {
-        self.party.get(position).copied()
-    }
-
     pub fn side_condition(&self, id: CondId) -> Option<&EffectState> {
         self.side_conditions
             .iter()
@@ -1980,11 +1976,6 @@ impl ActiveMove {
     #[inline]
     pub fn hit_data_mut_side(&mut self, side: u8) -> &mut (bool, i32) {
         &mut self.move_hit_data[(side & 1) as usize]
-    }
-
-    pub fn hit_data_mut(&mut self, slot: impl AsRef<str>) -> &mut (bool, i32) {
-        let idx = usize::from(slot.as_ref().as_bytes().get(1).copied() == Some(b'2'));
-        &mut self.move_hit_data[idx]
     }
 
     pub fn hit_data(&self, slot: &str) -> (bool, i32) {

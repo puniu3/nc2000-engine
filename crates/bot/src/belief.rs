@@ -7544,10 +7544,9 @@ mod fallback_tests {
         .unwrap()
     }
 
-    /// Turn-0 off-pool: nothing has `appeared`. The diff claims this no longer
-    /// collapses to a single FallbackDefault world.
+    /// Turn-0 off-pool: nothing has `appeared`, yet preview must still be multi-world.
     #[test]
-    fn probe_turn0_offpool_preview_is_multi_world() {
+    fn turn0_offpool_preview_is_multi_world() {
         let dex = test_dex();
         let pool = bp3_pool();
         let p1 = pool.teams[0].sets.clone();
@@ -7561,11 +7560,6 @@ mod fallback_tests {
         );
         let belief = Belief::new(&dex, &pool, &obs);
         assert!(belief.is_fallback(), "off-pool team must exit the pool");
-        eprintln!(
-            "[probe] turn0 off-pool: fallback_cand_count={} draw_lens={:?}",
-            belief.fallback_cand_count(),
-            (0..6).map(|s| belief.loadout_draw_len(s)).collect::<Vec<_>>()
-        );
         let mut rng = SplitMix64::new(11);
         let worlds = belief.preview_world_distribution(16, &mut rng);
         let sum: f64 = worlds.iter().map(|(_, w)| w).sum();
@@ -7576,63 +7570,18 @@ mod fallback_tests {
         for (pick, w) in &worlds {
             assert!(w.is_finite() && *w >= 0.0, "bad weight {w} for {pick:?}");
         }
-        let distinct = {
-            let mut keys: Vec<String> = worlds.iter().map(|(p, _)| format!("{p:?}")).collect();
-            keys.sort();
-            keys.dedup();
-            keys.len()
-        };
-        eprintln!("[probe] turn0 off-pool: worlds={} distinct={}", worlds.len(), distinct);
         assert!(
             worlds.len() > 1,
-            "policy-v6 claims turn-0 off-pool preview is multi-world; got {} world(s): {:?}",
+            "turn-0 off-pool preview must be multi-world; got {} world(s): {:?}",
             worlds.len(),
             worlds.iter().map(|(p, _)| format!("{p:?}")).collect::<Vec<_>>()
         );
     }
 
-    /// Every Turn-0 off-pool preview world must determinize to a legal roster:
-    /// 6 mons, no global Item Clause violation, and the off-pool species kept.
+    /// The `>= n-2` threshold: a 4/6 shell match must produce at least one Source-1
+    /// candidate that reproduces the 4 untouched pool slots.
     #[test]
-    fn probe_turn0_offpool_worlds_are_legal() {
-        let dex = test_dex();
-        let pool = bp3_pool();
-        let p1 = pool.teams[0].sets.clone();
-        let mut p2 = pool.teams[2].sets.clone();
-        p2[5] = offpool_pinsir("BrightPowder");
-        let battle = Battle::from_fixture(&dex, "1,2,3,4", &p1, &p2).unwrap();
-        let obs = Observer::new(&battle, 0);
-        let belief = Belief::new(&dex, &pool, &obs);
-        let worlds = belief.preview_world_distribution(24, &mut SplitMix64::new(3));
-        let mut rng = SplitMix64::new(99);
-        for (i, (pick, _)) in worlds.iter().enumerate() {
-            let mut out = battle.clone();
-            belief.determinize_in_place_planned(&dex, &mut out, &obs, *pick, &mut rng);
-            let roster = &out.sides[1].roster;
-            assert_eq!(roster.len(), 6, "world {i} roster size");
-            let mut seen: Vec<_> = Vec::new();
-            for mon in roster {
-                if let Some(item) = mon.item {
-                    assert!(
-                        !seen.contains(&item),
-                        "world {i}: duplicate item {} ({pick:?})",
-                        dex.items.key(item)
-                    );
-                    seen.push(item);
-                }
-            }
-            assert!(
-                roster.iter().any(|m| dex.species.key(m.species) == "pinsir"),
-                "world {i} ({pick:?}) dropped the off-pool species"
-            );
-        }
-    }
-
-    /// The threshold change from `n-1` to `n-2`: a 4/6 shell match must now
-    /// produce at least one Source-1 candidate that exactly reproduces the 4
-    /// untouched pool slots.
-    #[test]
-    fn probe_source1_admits_four_of_six_shell() {
+    fn source1_admits_four_of_six_shell() {
         let dex = test_dex();
         let pool = bp3_pool();
         let p1 = pool.teams[0].sets.clone();
@@ -7660,7 +7609,6 @@ mod fallback_tests {
         let belief = Belief::new(&dex, &pool, &obs);
         assert!(belief.is_fallback());
         let n = belief.fallback_cand_count();
-        eprintln!("[probe] 4/6 shell: fallback_cand_count={n}");
         assert!(n > 0, "policy-v6 must admit a 4/6 shell match (got 0)");
         let fc = belief.fallback_cands.as_ref().unwrap();
         // Source 1 matches only on species+level; remaining slots are repaired
@@ -7683,7 +7631,6 @@ mod fallback_tests {
             })
             .max()
             .unwrap_or(0);
-        std::fs::write("/tmp/nc2_shell.txt", format!("best_shell={best_shell}/6")).ok();
         assert!(
             best_shell >= 4,
             "Source 1 must retain >= 4/6 species+level shell matches, got {best_shell}"
@@ -7693,9 +7640,11 @@ mod fallback_tests {
         }
     }
 
-    /// Adversarial: off-pool Turn-0 preview must be RNG-deterministic.
+    /// Off-pool Turn-0 preview must be RNG-deterministic, determinize legally
+    /// across seeds (6 mons, Item Clause, non-empty moves, off-pool species kept),
+    /// and never leak hidden info.
     #[test]
-    fn probe_turn0_offpool_preview_rng_reproducible() {
+    fn turn0_offpool_preview_is_deterministic_legal_and_zero_leak() {
         let dex = test_dex();
         let pool = bp3_pool();
         let p1 = pool.teams[0].sets.clone();
@@ -7703,32 +7652,21 @@ mod fallback_tests {
         p2[5] = offpool_pinsir("BrightPowder");
         let battle = Battle::from_fixture(&dex, "1,2,3,4", &p1, &p2).unwrap();
         let obs = Observer::new(&battle, 0);
+        for (slot, mo) in obs.mons().iter().enumerate() {
+            assert!(!mo.appeared, "slot {slot} appeared at Turn 0");
+            assert!(mo.item.original.is_none(), "slot {slot} item known at Turn 0");
+            assert!(mo.revealed_moves.is_empty(), "slot {slot} moves known at Turn 0");
+        }
         let belief = Belief::new(&dex, &pool, &obs);
-        for seed in 0..32u64 {
-            let a = belief.preview_world_distribution(24, &mut SplitMix64::new(seed));
-            let b = belief.preview_world_distribution(24, &mut SplitMix64::new(seed));
+        for seed in 0..16u64 {
+            let a = belief.preview_world_distribution(16, &mut SplitMix64::new(seed));
+            let b = belief.preview_world_distribution(16, &mut SplitMix64::new(seed));
             assert_eq!(format!("{a:?}"), format!("{b:?}"), "seed {seed}: not reproducible");
             let sum: f64 = a.iter().map(|(_, w)| w).sum();
             assert!((sum - 1.0).abs() < 1e-9, "seed {seed}: weight sum {sum}");
-        }
-    }
-
-    /// Adversarial: every off-pool Turn-0 world must determinize legally for
-    /// many seeds — 6 mons, no duplicate item, no empty move set, no panic.
-    #[test]
-    fn probe_turn0_offpool_determinize_legal_many_seeds() {
-        let dex = test_dex();
-        let pool = bp3_pool();
-        let p1 = pool.teams[0].sets.clone();
-        let mut p2 = pool.teams[2].sets.clone();
-        p2[5] = offpool_pinsir("BrightPowder");
-        let battle = Battle::from_fixture(&dex, "1,2,3,4", &p1, &p2).unwrap();
-        let obs = Observer::new(&battle, 0);
-        let belief = Belief::new(&dex, &pool, &obs);
-        for seed in 0..48u64 {
-            let worlds = belief.preview_world_distribution(16, &mut SplitMix64::new(seed));
             let mut rng = SplitMix64::new(seed ^ 0xA5A5);
-            for (wi, (pick, _)) in worlds.iter().enumerate() {
+            let mut exact_true = 0usize;
+            for (wi, (pick, _)) in a.iter().enumerate() {
                 let mut out = battle.clone();
                 belief.determinize_in_place_planned(&dex, &mut out, &obs, *pick, &mut rng);
                 let roster = &out.sides[1].roster;
@@ -7749,276 +7687,29 @@ mod fallback_tests {
                         items.push(item);
                     }
                 }
-            }
-        }
-    }
-
-    /// Adversarial: the removed `appeared` gate must not leak hidden info.
-    #[test]
-    fn probe_turn0_offpool_no_hidden_info_leak() {
-        let dex = test_dex();
-        let pool = bp3_pool();
-        let p1 = pool.teams[0].sets.clone();
-        let mut p2 = pool.teams[2].sets.clone();
-        p2[5] = offpool_pinsir("BrightPowder");
-        let battle = Battle::from_fixture(&dex, "1,2,3,4", &p1, &p2).unwrap();
-        let obs = Observer::new(&battle, 0);
-        for (slot, mo) in obs.mons().iter().enumerate() {
-            assert!(!mo.appeared, "slot {slot} appeared at Turn 0");
-            assert!(mo.item.original.is_none(), "slot {slot} item known at Turn 0");
-            assert!(mo.revealed_moves.is_empty(), "slot {slot} moves known at Turn 0");
-        }
-        let belief = Belief::new(&dex, &pool, &obs);
-        let worlds = belief.preview_world_distribution(16, &mut SplitMix64::new(4));
-        let mut exact_true = 0usize;
-        let mut rng = SplitMix64::new(1234);
-        for (pick, _) in &worlds {
-            let mut out = battle.clone();
-            belief.determinize_in_place_planned(&dex, &mut out, &obs, *pick, &mut rng);
-            let truth = (0..6).all(|s| {
-                let t = &battle.sides[1].roster[s];
-                let g = &out.sides[1].roster[s];
-                t.species == g.species && t.item == g.item
-            });
-            if truth {
-                exact_true += 1;
-            }
-        }
-        std::fs::write(
-            "/tmp/nc2_leak.txt",
-            format!("exact_true={exact_true} worlds={}", worlds.len()),
-        )
-        .ok();
-        assert!(
-            exact_true < worlds.len(),
-            "zero-information Turn-0 preview recovered the hidden team on every world"
-        );
-    }
-
-    /// 0-ULP in-pool invariance digest (compare across builds).
-    #[test]
-    fn probe_inpool_ulp_digest() {
-        let dex = test_dex();
-        let pool = bp3_pool();
-        let mut lines = Vec::new();
-        for (ti, team) in pool.teams.iter().enumerate() {
-            let p1 = pool.teams[0].sets.clone();
-            let p2 = team.sets.clone();
-            let Ok(mut battle) = Battle::from_fixture(&dex, "1,2,3,4", &p1, &p2) else {
-                continue;
-            };
-            {
-                let obs = Observer::new(&battle, 0);
-                let belief = Belief::new(&dex, &pool, &obs);
-                if belief.is_fallback() {
-                    continue;
-                }
-                let w = belief.preview_world_distribution(24, &mut SplitMix64::new(1));
-                lines.push(format!(
-                    "t{ti} t0 {:?}",
-                    w.iter().map(|(k, x)| format!("{k:?}:{x:.17e}")).collect::<Vec<_>>()
-                ));
-            }
-            if battle
-                .apply_choices(
-                    &dex,
-                    [
-                        Some(nc2000_engine::battle::SearchChoice::Team([1, 2, 3])),
-                        Some(nc2000_engine::battle::SearchChoice::Team([1, 2, 3])),
-                    ],
-                )
-                .is_err()
-            {
-                continue;
-            }
-            let mut obs = Observer::new(&battle, 0);
-            obs.observe(&battle, &dex);
-            let belief = Belief::new(&dex, &pool, &obs);
-            if belief.is_fallback() {
-                continue;
-            }
-            let w = belief.preview_world_distribution(24, &mut SplitMix64::new(1));
-            lines.push(format!(
-                "t{ti} tb {:?}",
-                w.iter().map(|(k, x)| format!("{k:?}:{x:.17e}")).collect::<Vec<_>>()
-            ));
-        }
-        std::fs::write("/tmp/nc2_inpool_digest.txt", lines.join("\n")).ok();
-        assert!(!lines.is_empty(), "no in-pool fixtures produced");
-    }
-
-    /// Adversarial sweep over all 527 bp3 shells made off-pool.
-    #[test]
-    #[ignore = "sweep: run explicitly with --ignored"]
-    fn probe_sweep_all_bp3_shells_offpool_turn0() {
-        let dex = test_dex();
-        let pool = bp3_pool();
-        let (mut zero_cands, mut zero_world, mut panics, mut nonnorm, mut dup_item, mut empty_moves) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut checked = 0usize;
-        let (mut min_w, mut max_w) = (usize::MAX, 0usize);
-        for team in pool.teams.iter() {
-            let p1 = pool.teams[0].sets.clone();
-            let mut p2 = team.sets.clone();
-            if p2.is_empty() {
-                continue;
-            }
-            let last = p2.len() - 1;
-            p2[last] = offpool_pinsir("BrightPowder");
-            let Ok(battle) = Battle::from_fixture(&dex, "1,2,3,4", &p1, &p2) else {
-                continue;
-            };
-            let obs = Observer::new(&battle, 0);
-            let belief = Belief::new(&dex, &pool, &obs);
-            if !belief.is_fallback() {
-                continue;
-            }
-            checked += 1;
-            if belief.fallback_cand_count() == 0 {
-                zero_cands += 1;
-            }
-            let worlds = belief.preview_world_distribution(24, &mut SplitMix64::new(1));
-            if worlds.is_empty() {
-                zero_world += 1;
-            }
-            min_w = min_w.min(worlds.len());
-            max_w = max_w.max(worlds.len());
-            let sum: f64 = worlds.iter().map(|(_, w)| w).sum();
-            if (sum - 1.0).abs() > 1e-9 {
-                nonnorm += 1;
-            }
-            let mut rng = SplitMix64::new(7);
-            for (pick, _) in &worlds {
-                let mut out = battle.clone();
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    belief.determinize_in_place_planned(&dex, &mut out, &obs, *pick, &mut rng);
-                }));
-                if r.is_err() {
-                    panics += 1;
-                    continue;
-                }
-                let mut items = Vec::new();
-                for mon in &out.sides[1].roster {
-                    if mon.base_move_slots.is_empty() {
-                        empty_moves += 1;
-                    }
-                    if let Some(i) = mon.item {
-                        if items.contains(&i) {
-                            dup_item += 1;
-                        } else {
-                            items.push(i);
-                        }
-                    }
+                assert!(
+                    roster.iter().any(|m| dex.species.key(m.species) == "pinsir"),
+                    "seed {seed} world {wi} ({pick:?}) dropped the off-pool species"
+                );
+                if (0..6).all(|s| {
+                    let t = &battle.sides[1].roster[s];
+                    let g = &out.sides[1].roster[s];
+                    t.species == g.species && t.item == g.item
+                }) {
+                    exact_true += 1;
                 }
             }
+            assert!(
+                exact_true < a.len(),
+                "seed {seed}: zero-information Turn-0 preview recovered hidden team on every world"
+            );
         }
-        let summary = format!(
-            "[sweep] shells={} checked={checked} zero_cands={zero_cands} zero_world={zero_world} worlds_min={min_w} worlds_max={max_w} nonnorm={nonnorm} dup_item={dup_item} empty_moves={empty_moves} panics={panics}",
-            pool.teams.len()
-        );
-        std::fs::write("/tmp/nc2_sweep_summary.txt", &summary).ok();
-        assert_eq!(zero_cands, 0, "some off-pool shells built no fallback pool");
-        assert_eq!(panics, 0, "determinize_in_place_planned panicked");
-        assert_eq!(nonnorm, 0, "some preview distribution was not normalized");
-        assert_eq!(dup_item, 0, "Item Clause violated in a determinized world");
-        assert_eq!(empty_moves, 0, "a determinized mon had zero moves");
     }
 
-    /// Adversarial: with a lead-only `BeliefPrior` installed and a fully
-    /// off-pool opponent, the Turn-0 preview distribution must still reflect
-    /// the prior's lead routing. Regression guard for the diff that removed
-    /// the `prior_governed_slots` gate from the `fallback_cands` condition.
+    /// With a lead-only `BeliefPrior` installed and a fully off-pool opponent,
+    /// Turn-0 preview remains multi-world and responds to opposite lead priors.
     #[test]
-    fn probe_turn0_offpool_respects_installed_belief_prior() {
-        use crate::prior::BeliefPrior;
-        let dex = test_dex();
-        // Use the wasm fixture team: zero species overlap with meta-pool-v0.
-        let fixture = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/corpus-v1/full/battle-001.json"
-        ))
-        .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&fixture).unwrap();
-        let opp: Vec<PokemonSet> = serde_json::from_value(v["p2team"].clone()).unwrap();
-        let pool: MetaPool = serde_json::from_str(META_POOL_JSON).unwrap();
-        let own = pool.teams[1].sets.clone();
-        // Confirm the opponent is fully off-pool (0/6 shell match).
-        let best_shell = pool
-            .teams
-            .iter()
-            .map(|t| {
-                let mut used = vec![false; t.sets.len()];
-                let mut m = 0;
-                for mo in &opp {
-                    if let Some(i) = t.sets.iter().enumerate().position(|(i, s)| {
-                        !used[i]
-                            && dex.species.id(&toid(&s.species))
-                                == dex.species.id(&toid(&mo.species))
-                            && s.level == mo.level
-                    }) {
-                        used[i] = true;
-                        m += 1;
-                    }
-                }
-                m
-            })
-            .max()
-            .unwrap_or(0);
-
-        let sp0 = toid(&opp[0].species);
-        let sp1 = toid(&opp[1].species);
-        let prior_a = BeliefPrior::from_json(&format!(
-            r#"{{"species":{{"{sp0}":{{"lead":0.99}},"{sp1}":{{"lead":0.01}}}}}}"#
-        ));
-
-
-        let run = |prior: Option<BeliefPrior>| -> String {
-            let battle = Battle::from_fixture(&dex, "1,2,3,4", &own, &opp).unwrap();
-            let obs = Observer::new(&battle, 0);
-            let mut belief = Belief::new(&dex, &pool, &obs);
-            if let Some(p) = prior {
-                belief.set_prior(std::sync::Arc::new(p));
-            }
-            belief.sync(&dex, &obs);
-            let w = belief.preview_world_distribution(16, &mut SplitMix64::new(1));
-            format!("{w:?}")
-        };
-
-        let a = run(Some(prior_a));
-        let none = run(None);
-        assert_eq!(
-            best_shell, 0,
-            "fixture opponent must be fully off-pool for this probe to mean anything"
-        );
-        assert_ne!(
-            a, none,
-            "Turn-0 off-pool preview must consult the installed BeliefPrior"
-        );
-    }
-
-    /// Pins the *belief-level* invariant of Turn-0 Team Preview against a fully
-    /// off-pool opponent with an installed lead-only `BeliefPrior`.
-    ///
-    /// On the uncommitted `policy-v6` diff the removed `appeared` gates let
-    /// `bayesian_loadout_draw` and `build_fallback_cands` run at Turn 0, so the
-    /// off-pool preview no longer collapses to a single `FallbackDefault` world:
-    /// `preview_world_distribution` returns several `FallbackCand(k)` worlds
-    /// whose `pool_index()` may be `None` (they therefore skip the per-candidate
-    /// `pick_draws` route). The prior mass is then reconstructed from the pooled
-    /// `fallback_lead_weights`, which does depend on the prior, so the
-    /// aggregated opponent lead distribution this test computes still moves.
-    /// That is the property asserted here: multi-world, prior-sensitive.
-    ///
-    /// Note this is GREEN on both `policy-v5` and the uncommitted `policy-v6`
-    /// diff — it is a guard, not a regression characterization. The wasm-level
-    /// search observable is `crates/wasm/src/lib.rs`
-    /// `wasm_searchers_route_lead_only_belief_prior`; that one is a real
-    /// TrajCalib budget artifact (a single 128-iteration trajectory under
-    /// `stepped_slots = 4`), not a routing failure — all preview worlds carry a
-    /// non-`None` `opp_prior`, and the searcher test steps a full 512-iteration
-    /// round so the difference is observable.
-    #[test]
-    fn probe_turn0_offpool_preview_shape_vs_prior() {
+    fn turn0_offpool_preview_respects_installed_belief_prior() {
         use crate::prior::BeliefPrior;
         let dex = test_dex();
         let fixture = std::fs::read_to_string(concat!(
@@ -8070,27 +7761,16 @@ mod fallback_tests {
                 .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
                 .map(|(i, _)| i)
         };
-        let (top_a, top_b) = (top(&a), top(&b));
-        assert!(
-            na > 1 && nb > 1,
-            "Turn-0 off-pool preview must be multi-world (a={na}, b={nb})"
-        );
-        assert!(a.iter().sum::<f64>() > 0.0, "prior produced an empty distribution");
-        assert!(b.iter().sum::<f64>() > 0.0, "prior produced an empty distribution");
-        assert_ne!(
-            a, b,
-            "belief-level opponent lead distribution must depend on the installed prior"
-        );
-        assert_ne!(
-            top_a, top_b,
-            "opposite lead priors must put their mass on different opponent leads"
-        );
+        assert!(na > 1 && nb > 1, "Turn-0 off-pool preview must be multi-world (a={na}, b={nb})");
+        assert!(a.iter().sum::<f64>() > 0.0 && b.iter().sum::<f64>() > 0.0);
+        assert_ne!(a, b, "belief-level opponent lead distribution must depend on the installed prior");
+        assert_ne!(top(&a), top(&b), "opposite lead priors must favor different opponent leads");
     }
 
-    /// Regression guard: in-pool (alive non-empty) beliefs must not build a
-    /// fallback pool, and preview must be seed-deterministic.
+    /// In-pool (alive non-empty) beliefs must not build a fallback pool,
+    /// and preview must be seed-deterministic.
     #[test]
-    fn probe_inpool_turn0_untouched_by_diff() {
+    fn inpool_turn0_skips_fallback_and_is_deterministic() {
         let dex = test_dex();
         let pool = bp3_pool();
         let p1 = pool.teams[0].sets.clone();

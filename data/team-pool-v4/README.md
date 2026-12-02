@@ -1,6 +1,6 @@
 # `team-pool-v4` (Curated 10-Shell Equal-Weight Strong Generalist Bot Pool & Preserved 32-Shell Environment Knowledge)
 
-Generated deterministically by [`tools/build-team-products-v4.js`](../../tools/build-team-products-v4.js) from committed repo sources ([`data/team-pool-v3/team-pool.json`](../team-pool-v3/team-pool.json), [`docs/reports/okimono-upgrades-v2.json`](../../docs/reports/okimono-upgrades-v2.json), and [`docs/reports/policy-v4-strong-pool-variants.json`](../../docs/reports/policy-v4-strong-pool-variants.json)).
+Generated deterministically from committed repo sources ([`data/team-pool-v3/team-pool.json`](../team-pool-v3/team-pool.json) and [`docs/reports/policy-v4-strong-pool-variants.json`](../../docs/reports/policy-v4-strong-pool-variants.json)).
 
 ## Product Architecture
 
@@ -11,8 +11,6 @@ Rather than shipping brittle self-play exact-Nash support weights (where narrow 
 
 Full experimental evidence:
 - **51,556-Game `policy-v4` Camouflage, Poison-Pill Optimization & 10-Shell Strong Pool Certification**: [`docs/reports/policy-v4-strong-pool-camo.md`](../../docs/reports/policy-v4-strong-pool-camo.md)
-- **Prior 12,844-Game `policy-v4` Plain 32-Shell Nash Certification (`p_clean7`)**: [`docs/reports/policy-v4-nash-certification.md`](../../docs/reports/policy-v4-nash-certification.md)
-- **Historical `policy-v2` Reports**: [`policy-v2-nash-certification.md`](../../docs/reports/policy-v2-nash-certification.md), [`policy-v2-camouflage-study.md`](../../docs/reports/policy-v2-camouflage-study.md), [`cf-party-ab-v4-exploration.md`](../../docs/reports/cf-party-ab-v4-exploration.md), [`policy-v2-team-pool-refresh.md`](../../docs/reports/policy-v2-team-pool-refresh.md)
 
 ## Frozen Zero-Leakage Certification (`Stage 6d`, `2,400` Strict LIVE `policy-v4` Games)
 
@@ -22,7 +20,7 @@ Evaluated under brand-new cryptographic domain `nc2000-policy-v4-strong10-v2-202
   - **Pure modified-shell causal block (`mod7 (Strong)` vs `mod7 (Plain)`, `588` games)**: **`53.40% ± 2.05%`** (**`+3.40 pp`, `z = +1.66`, one-sided `p = 0.0484`**).
   - **De-noised full-pool lift (`1,092` non-mirror games, fixing exact identical `base3 × base3` mirror to true `50.00%`)**: **`51.75% ± 1.33%`** (**`+1.75 pp`, `z = +1.32`, one-sided `p = 0.0937`**). *(Raw `1,200g` headline `52.50% ± 1.37%` includes `+0.75 pp` of random mirror variance from the `108g` identical `base3 × base3` block [`58.33%`].)*
 - **`P_strong10` vs Certified 7-Shell Plain Nash `p_clean7` (`1,200` mirrored games, exact `STRAT60`)**: **`49.34% ± 1.45%`** (`z = -0.46`; `modified-7` = **`50.17%`**) — equal-weight 10-shell diversity matches the exact optimized 7-shell plain Nash within noise.
-- **Legality & Cross-Ruleset Stealth**: `15/15` bot teams and `33/33` preserved environment teams pass BOTH `gen2stadium2` and `castle` WASM `Validator`, strict JP NC2000 cartridge blacklist, `training-v3` (`changedTeams: 0`), exact `6/6` Turn-0 `(species, level, gender, has_item)` signatures, exact `6/6` `HP_IV` Castle stealth, exact `6/6` intra-cluster identical items, and a genuine 16-game live `castle-tournament` (`policyEpoch: "castle-policy-v4"`, `previewCache: false`) `nash_refresh` smoke (`32/32` live sides, `0` belief errors, `0` caps/ties).
+- **Legality & Cross-Ruleset Stealth**: `15/15` bot teams and `33/33` preserved environment teams pass BOTH `gen2stadium2` and `castle` validation, strict JP NC2000 cartridge blacklist, `training-v3` (`changedTeams: 0`), exact `6/6` Turn-0 `(species, level, gender, has_item)` signatures, exact `6/6` `HP_IV` Castle stealth, and exact `6/6` intra-cluster identical items.
 
 ## Curated 10-Shell Equal-Weight Bot Pool (`15` Teams, `1/10` per Shell)
 
@@ -38,9 +36,3 @@ Evaluated under brand-new cryptographic domain `nc2000-policy-v4-strong10-v2-202
 | 8 | **`pb85-m-cune50`** | **Camouflaged `50/35/15`** (`6/6` items) | `pb85-m-cune50` (`0.050`) + `pb85-c5` (`0.035`) + `pb85-c3r` (`0.015`) | `48.23%` | `49.17%` | `42.50%` | Weak `c1` eliminated, `A0` promoted to 50% anchor, SD Lax/Reflect Cloy `c3r` capped at 15% (`s2a+s2b` `D_CAMO = +6.63 ± 2.38 pp, z = +2.79`; `s4b` `+3.58 pp`; `s6d` `c3r = 50.0%` both benchmarks) |
 | 9 | **`pb-87`** | Upgraded Singleton | `pb87-c5-fblax-dpzap-crunchttar` (`0.100`) | `45.45%` | `47.50%` | `51.67%` | Fire Blast Lax50 + DP Zap55 + Crunch TTar55 (`+6.49 pp` CRN in `s2b+s2c`, `65.0%` vs `Cut20`; camo hurt `-4.80 ± 2.29 pp, z = -2.09`) |
 | 10 | **`sample-12`** | Clean Base Singleton | `sample-12` (`0.100`) | `42.58%` | `44.17%` | `43.33%` | Perish/DBond Gar/HPump+TWave Star/Reflect Cloy/Toxic Umb/Flamethrower Wak/RestTalk Lax55 (`57.3%` in `s5`, `50.0%` over `296g` in `s6`) |
-
-## Reproduction
-
-```sh
-node tools/build-team-products-v4.js
-```

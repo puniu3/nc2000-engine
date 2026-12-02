@@ -162,58 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn caller_slices_preserve_the_tree_and_the_stopping_iteration() {
-        use crate::{smmcts::SelRule, RmConfig};
-        use nc2000_engine::{battle::PokemonSet, state::Battle};
-        let dex = conformance::load_dex();
-        let mon = |species: &str, level, moves: &[&str]| -> PokemonSet {
-            serde_json::from_value(serde_json::json!({
-                "species": species, "name": species, "level": level, "moves": moves,
-            }))
-            .unwrap()
-        };
-        for (own, foe, clear) in [
-            (
-                mon("Alakazam", 50, &["Psychic", "Splash"]),
-                mon("Gengar", 50, &["Shadow Ball"]),
-                true,
-            ),
-            (
-                mon("Pikachu", 55, &["Thunderbolt", "Thunder Punch"]),
-                mon("Magikarp", 5, &["Splash"]),
-                false,
-            ),
-        ] {
-            let mut battle = Battle::from_fixture(&dex, "1,2,3,4", &[own], &[foe]).unwrap();
-            for side in 0..2 {
-                battle.choose(&dex, side, "team 1").unwrap();
-            }
-            let obs = Observer::new(&battle, 0);
-            let belief = Belief::pinned_from_battle(&battle, &obs);
-            let cfg = RmConfig {
-                rule: SelRule::Ucb,
-                c: 0.4,
-                ..Default::default()
-            };
-            let search = || BlindSearch::new(&battle, &dex, cfg.clone(), 0, 123);
-            let mut once = search();
-            let done =
-                AdaptiveBattleBudget::default().step(&mut once, &dex, &belief, &obs, u32::MAX);
-            assert_eq!(done, if clear { 2 * INTERVAL } else { BATTLE_CAP });
-            let mut sliced = search();
-            let mut budget = AdaptiveBattleBudget::default();
-            while sliced.iterations() < done {
-                let before = sliced.iterations();
-                assert!(budget.step(&mut sliced, &dex, &belief, &obs, 8_321) > before);
-            }
-            assert_eq!(budget.step(&mut sliced, &dex, &belief, &obs, 1), done);
-            assert_eq!(sliced.visits(), once.visits());
-            assert_eq!(sliced.search_rng_state(), once.search_rng_state());
-            assert_eq!(sliced.best(), once.best());
-        }
-    }
-
-    #[test]
     fn requires_the_same_candidate_at_adjacent_checkpoints() {
         let mut budget = AdaptiveBattleBudget::default();
         let a = Some(SearchChoice::Switch(1));

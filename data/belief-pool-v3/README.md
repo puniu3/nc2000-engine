@@ -10,15 +10,13 @@ baseline across all blind doors and tools. The playable catalog remains separate
 (`221` entries) preserves the earlier snapshot for provenance and historical
 comparisons.
 
-`python3 tools/belief-pool-v3.py build` invokes `tools/build-known-prior.mjs`
-(and `node tools/build-training-products.js` verifies deterministic alignment).
-It retains admitted baseline weights, adds admitted real-world types with
+The dataset retains admitted baseline weights, adds admitted real-world types with
 weight 1, collapses duplicate source aliases without adding mass, and applies
 shared [`training-v3`](../training-v3/README.md) normalization across all sets
 (including exact full-set/stat support for all 15 current catalog parties).
 Authoritative counts, sources, exclusions for invalid-format parties, and file
 hashes live in `known-expansion.json` (excluded records are never silently
-converted into different legal parties). For native verification, run `cargo test`.
+converted into different legal parties). For native verification, run `cargo t`.
 
 ## Allocation & Historical Provenance
 

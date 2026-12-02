@@ -294,10 +294,6 @@ impl Battle {
         self.sides[side].active.map(|slot| PokeId { side: side as u8, slot })
     }
 
-    pub fn foe_active_id(&self, side: usize) -> Option<PokeId> {
-        self.active_id(1 - side)
-    }
-
     /// PS `pokemon.fullname`: "p1: Abra".
     pub fn fullname(&self, id: PokeId) -> String {
         format!("p{}: {}", id.side + 1, self.poke(id).name)
@@ -345,22 +341,6 @@ impl Battle {
     pub fn poke_at_slot_pos(&self, slot: (u8, u8)) -> Option<PokeId> {
         let id = self.active_id(slot.0 as usize)?;
         if self.poke(id).position == slot.1 {
-            Some(id)
-        } else {
-            None
-        }
-    }
-
-    /// PS `battle.getAtSlot("p2a")` — the active pokemon at that slot.
-    pub fn poke_at_slot(&self, slot: &str) -> Option<PokeId> {
-        let bytes = slot.as_bytes();
-        if bytes.len() < 3 || bytes[0] != b'p' {
-            return None;
-        }
-        let side = (bytes[1] - b'1') as usize;
-        let position = bytes[2] - b'a';
-        let id = self.active_id(side)?;
-        if self.poke(id).position == position {
             Some(id)
         } else {
             None

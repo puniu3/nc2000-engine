@@ -3,11 +3,10 @@ use std::collections::BTreeSet;
 use conformance::load_dex;
 use nc2000_bot::belief::supplemental_prior_count;
 use nc2000_bot::blind::resample_hidden_timers;
-use nc2000_bot::duel::DuelSpec;
 use nc2000_bot::import::{announce_hp_mode, impute_hp_mode, ProtocolAgent, ProtocolTracker};
 use nc2000_bot::player_state::{HiddenTimerKind, HiddenTimerSpec};
 use nc2000_bot::position::{max_pp_for_ruleset, PositionSpec};
-use nc2000_bot::preview::{BakeCfg, MetaPool, MetaTeam};
+use nc2000_bot::preview::{MetaPool, MetaTeam};
 use nc2000_bot::runner::{effective_turn_cap, judge_castle_turn_limit};
 use nc2000_bot::{Belief, Observer, RmConfig, SplitMix64};
 use nc2000_engine::battle::{Outcome, PokemonSet};
@@ -491,23 +490,6 @@ fn runner_duel_preview_castle_turn_limit_and_probe_12a_judge() {
     assert_eq!(effective_turn_cap(Ruleset::castle_tournament(), 500), 80);
     assert_eq!(effective_turn_cap(Ruleset::castle_free(), 500), 500);
 
-    let spec = DuelSpec::for_ruleset(10, 1, Ruleset::castle_tournament());
-    assert_eq!(spec.max_turns, 80);
-
-    let bake = BakeCfg {
-        screen_games: 1,
-        refine_games: 1,
-        support: 1,
-        skuct_iters: 1,
-        advisor_iters: 1,
-        advisor_runs: 1,
-        eps: 0.1,
-        max_turns: 500,
-        seed: 1,
-    };
-    assert_eq!(bake.effective_max_turns(Ruleset::castle_tournament()), 80);
-    assert_eq!(bake.effective_max_turns(Ruleset::PsStadium2), 500);
-
     // Probe 12A1/12A2/12A3 exact judge verification
     let p1_team = vec![
         make_set("Blissey", 50, "Leftovers", &["Soft-Boiled"]),
@@ -927,8 +909,8 @@ fn belief_determinize_respects_observed_maxhp_and_hp_evidence() {
 }
 
 #[test]
-fn castle_player_channel_exact_hp_with_protocol_open_and_blind_agents() {
-    use nc2000_bot::blind::{BlindAgent, OpenAgent};
+fn castle_player_channel_exact_hp_with_protocol_and_blind_agents() {
+    use nc2000_bot::blind::BlindAgent;
     use nc2000_bot::player::PlayerChannel;
     use nc2000_bot::Agent;
     use nc2000_engine::battle::SearchChoice;
@@ -1005,16 +987,13 @@ fn castle_player_channel_exact_hp_with_protocol_open_and_blind_agents() {
     let synth2 = proto.battle().expect("Castle ProtocolAgent turn 2 battle");
     assert_eq!(synth2.sides[1].roster[0].hp, b.sides[1].roster[0].hp);
 
-    // OpenAgent & BlindAgent must choose legally without panicking on observed_maxhp
+    // BlindAgent must choose legally without panicking on observed_maxhp
     use std::sync::Arc;
     let mut cfg = RmConfig::default();
     cfg.iterations = 16;
-    let mut open_agent = OpenAgent::new(cfg.clone(), None, 42);
-    let mut blind_agent = BlindAgent::new(cfg, Arc::new(pool), None, 42);
+    let mut blind_agent = BlindAgent::new(cfg, Arc::new(pool), 42);
     let legal = b.legal_choices(&dex, 0);
-    let oc: SearchChoice = open_agent.choose(&b, &dex, 0, &legal);
     let bc: SearchChoice = blind_agent.choose(&b, &dex, 0, &legal);
-    assert!(legal.contains(&oc), "OpenAgent returned illegal choice {oc:?}");
     assert!(legal.contains(&bc), "BlindAgent returned illegal choice {bc:?}");
 }
 
@@ -1580,93 +1559,6 @@ fn castle_return_and_frustration_fixed_102_bp_across_compact_and_evaluators() {
     assert_eq!(
         t_ps_with_cs_cache.move_specs[0][0].base_power, 0,
         "PS CompactBattle must not reuse Castle 102-BP RosterCompactCache entry"
-    );
-}
-
-#[test]
-fn castle_native_blind_and_open_agents_ignore_ps_baked_tables() {
-    use nc2000_bot::blind::{BlindAgent, OpenAgent};
-    use nc2000_bot::preview::{MatrixEst, PairSolution, PairTable, TableSet, SPACE_VERSION};
-    use nc2000_bot::Agent;
-    use nc2000_engine::battle::SearchChoice;
-    use std::sync::Arc;
-
-    let dex = load_dex();
-    let own = sample_six(&dex);
-    let foe = sample_six(&dex);
-    let pool = Arc::new(MetaPool {
-        teams: vec![MetaTeam { id: "t0".into(), sets: own.clone(), weight: None }],
-    });
-    let mut table_set = TableSet::from_pool(&dex, &pool);
-    let actions = table_set.actions().to_vec();
-    let sentinel = [6u8, 4, 5];
-    let sent_idx = actions.iter().position(|&a| a == sentinel).unwrap();
-    let mut p = vec![0.0f64; actions.len()];
-    p[sent_idx] = 1.0;
-    table_set
-        .add_pair(PairTable {
-            team_a: "t0".into(),
-            team_b: "t0".into(),
-            actions,
-            space_version: SPACE_VERSION,
-            screen: MatrixEst::new(1, 1),
-            support: [vec![sent_idx], vec![sent_idx]],
-            refine: MatrixEst::new(1, 1),
-            sol: PairSolution {
-                p_a: p.clone(),
-                p_b: p,
-                argmax_a: sent_idx,
-                argmax_b: sent_idx,
-                value: 0.5,
-                guarantee_mixed_a: 0.5,
-                guarantee_argmax_a: 0.5,
-                guarantee_mixed_b: 0.5,
-                guarantee_argmax_b: 0.5,
-            },
-            cfg: BakeCfg {
-                screen_games: 1,
-                refine_games: 1,
-                support: 1,
-                skuct_iters: 1,
-                advisor_iters: 1,
-                advisor_runs: 1,
-                eps: 0.1,
-                max_turns: 500,
-                seed: 1,
-            },
-            secs: 0.0,
-        })
-        .unwrap();
-    let tables = Arc::new(table_set);
-
-    // PS mode uses the baked table and returns the sentinel policy [6, 5, 4] with prob 1.0
-    let mut b_ps = Battle::from_fixture_with_ruleset(&dex, "1,2,3,4", &own, &foe, Ruleset::PsStadium2)
-        .unwrap();
-    let legal_ps = b_ps.legal_choices(&dex, 0);
-    let mut cfg = RmConfig::default();
-    cfg.iterations = 16;
-    let mut open_ps = OpenAgent::new(cfg.clone(), Some(tables.clone()), 1);
-    let pol_ps = open_ps.root_policy(&b_ps, &dex, 0, &legal_ps);
-    let sent_pos = legal_ps.iter().position(|c| *c == SearchChoice::Team(sentinel)).unwrap();
-    assert!((pol_ps[sent_pos] - 1.0).abs() < 1e-9, "PS OpenAgent must still serve baked table");
-
-    // Castle mode MUST ignore PS baked tables in both choose() and root_policy()
-    let mut b_cs = Battle::from_fixture_with_ruleset(&dex, "1,2,3,4", &own, &foe, Ruleset::castle_free())
-        .unwrap();
-    let legal_cs = b_cs.legal_choices(&dex, 0);
-    let mut open_cs = OpenAgent::new(cfg.clone(), Some(tables.clone()), 1);
-    let mut open_cs_notbl = OpenAgent::new(cfg.clone(), None, 1);
-    assert_eq!(
-        open_cs.choose(&b_cs, &dex, 0, &legal_cs),
-        open_cs_notbl.choose(&b_cs, &dex, 0, &legal_cs),
-        "Castle OpenAgent must ignore supplied PS baked tables"
-    );
-    let mut blind_cs = BlindAgent::new(cfg.clone(), pool.clone(), Some(tables), 1);
-    let mut blind_cs_notbl = BlindAgent::new(cfg, pool, None, 1);
-    assert_eq!(
-        blind_cs.root_policy(&b_cs, &dex, 0, &legal_cs),
-        blind_cs_notbl.root_policy(&b_cs, &dex, 0, &legal_cs),
-        "Castle BlindAgent::root_policy must ignore supplied PS baked tables"
     );
 }
 

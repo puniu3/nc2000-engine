@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::Args;
 use nc2000_bot::{BeliefPrior, PickPrior, SplitMix64};
 use nc2000_engine::dex::Dex;
 use serde_json::{json, Value};
@@ -43,77 +42,84 @@ use crate::castle::transpile::TurnPhase;
 use crate::logger::{append_jsonl, safe_eprintln, safe_println, write_text_atomic};
 use crate::teams::{embedded_v4_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam, TeamPool};
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct CastleArgs {
     /// PBS room letter (C..O), Castle alias (第1..第6), or full PS.cgi URL
-    #[arg(long, default_value = "K")]
     pub room: String,
     /// Trainer name registered in PS.cgi
-    #[arg(long, default_value = "nc2000bot")]
     pub name: String,
     /// Entry password (never logged)
-    #[arg(long, default_value = "nc2pass")]
     pub pass: String,
     /// Host entry comment
-    #[arg(long, default_value = "よろしくおねがいします")]
     pub msg: String,
     /// Room entry mode: host | join | auto
-    #[arg(long, default_value = "host")]
     pub mode: String,
     /// Team spec: pool:random | pool:ID | pool:IDX | FILE.json | FILE.txt
-    #[arg(long, default_value = "pool:random")]
     pub team: String,
     /// Custom own-team pool JSON override
-    #[arg(long)]
     pub pool: Option<String>,
     /// Directory of Showdown .txt teams override
-    #[arg(long)]
     pub team_dir: Option<String>,
     /// Override fixed battle search iterations (disables adaptive)
-    #[arg(long)]
     pub iters: Option<u32>,
     /// Override team preview search iterations
-    #[arg(long)]
     pub preview_iters: Option<u32>,
     /// Base RNG seed
-    #[arg(long)]
     pub seed: Option<u64>,
     /// Polling interval while waiting (ms)
-    #[arg(long, default_value_t = 2500)]
     pub poll_ms: u64,
     /// Max seconds to wait for opponent before leaving empty room (0 = none)
-    #[arg(long, default_value_t = 240)]
     pub host_timeout_sec: u64,
     /// Number of games to play (0 = unlimited)
-    #[arg(long, default_value_t = 1)]
     pub games: u64,
     /// Turn time limit field when hosting as P1 (0 = unlimited)
-    #[arg(long, default_value_t = 0)]
     pub tlimit: u32,
     /// Max turn limit field when hosting as P1 (0 = unlimited -> castle-free)
-    #[arg(long, default_value_t = 0)]
     pub lturn: u16,
     /// Disable human-like minimum pacing delays
-    #[arg(long, default_value_t = false)]
     pub no_human_delay: bool,
     /// Uniform legal driver (no search)
-    #[arg(long, default_value_t = false)]
     pub random: bool,
     /// Emit NDJSON lifecycle events to stdout (diagnostic logs go to stderr)
-    #[arg(long, default_value_t = false)]
     pub events_stdout: bool,
     /// Directory for plaintext decision/match/anomaly/raw-HTML logs
-    #[arg(long)]
     pub log_dir: Option<String>,
     /// Optional community belief prior JSON path
-    #[arg(long)]
     pub belief_prior: Option<String>,
     /// Optional team preview pick prior JSON path
-    #[arg(long)]
     pub pick_prior: Option<String>,
     /// Minimal diagnostic logging
-    #[arg(long, default_value_t = false)]
     pub quiet: bool,
+}
+
+impl Default for CastleArgs {
+    fn default() -> Self {
+        Self {
+            room: "K".to_string(),
+            name: "nc2000bot".to_string(),
+            pass: "nc2pass".to_string(),
+            msg: "よろしくおねがいします".to_string(),
+            mode: "host".to_string(),
+            team: "pool:random".to_string(),
+            pool: None,
+            team_dir: None,
+            iters: None,
+            preview_iters: None,
+            seed: None,
+            poll_ms: 2500,
+            host_timeout_sec: 240,
+            games: 1,
+            tlimit: 0,
+            lturn: 0,
+            no_human_delay: false,
+            random: false,
+            events_stdout: false,
+            log_dir: None,
+            belief_prior: None,
+            pick_prior: None,
+            quiet: false,
+        }
+    }
 }
 
 /// Resolve room specifier into a canonical query-free `http://...PS.cgi` base URL and room tag.

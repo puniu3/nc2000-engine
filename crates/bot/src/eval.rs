@@ -489,13 +489,6 @@ pub fn eval01(b: &Battle, dex: &Dex, w: &EvalWeights) -> f64 {
     compact_eval01(&cb, &table, w)
 }
 
-/// KO-race margin from side 0's perspective, in [-1, 1]; nonzero only in
-/// last-mon-vs-last-mon states (no switches — a pure race).
-pub fn race_margin(b: &Battle, dex: &Dex) -> f64 {
-    let (table, cb) = CompactBattle::from_battle(b, dex);
-    compact_race_margin(&cb, &table)
-}
-
 /// Leaf value for search cutoffs. The calibrated probability is backed up
 /// directly at alpha 1; smaller alpha shrinks it toward 0.5.
 #[inline]
@@ -514,13 +507,6 @@ pub fn eval_leaf_cached(
     compact_eval_leaf(&cb, &table, w)
 }
 
-/// Leaf value with surgical balance-sheet blind-spot accounting (setup/boost
-/// liabilities, frozen asset impairment, healer poison liability).
-#[inline]
-pub fn eval_leaf_blindspot(b: &Battle, dex: &Dex, w: &EvalWeights) -> f64 {
-    eval_leaf_blindspot_cached(b, dex, w, None)
-}
-
 #[inline]
 pub fn eval_leaf_blindspot_cached(
     b: &Battle,
@@ -531,18 +517,6 @@ pub fn eval_leaf_blindspot_cached(
     let (table, cb) = CompactBattle::from_battle_with_roster_cache(b, dex, roster_cache);
     compact_eval_leaf_blindspot(&cb, &table, w)
 }
-
-#[inline]
-pub fn eval_leaf_blindspot_norelay_cached(
-    b: &Battle,
-    dex: &Dex,
-    w: &EvalWeights,
-    roster_cache: Option<&nc2000_engine::compact::RosterCompactCache>,
-) -> f64 {
-    let (table, cb) = CompactBattle::from_battle_with_roster_cache(b, dex, roster_cache);
-    compact_eval_leaf_blindspot_norelay(&cb, &table, w)
-}
-
 
 /// Best expected hit fraction over the attacker's usable move slots
 /// (unclamped: >1 = expected OHKO with margin), folding Gen 2 accuracy×evasion stages.
@@ -893,17 +867,6 @@ pub fn compact_eval_leaf(cb: &CompactBattle, table: &MatchTable, w: &EvalWeights
 pub fn compact_eval_leaf_blindspot(cb: &CompactBattle, table: &MatchTable, w: &EvalWeights) -> f64 {
     assert!((0.0..=1.0).contains(&w.leaf_alpha), "leaf alpha must be in [0,1]");
     0.5 + w.leaf_alpha * (compact_eval01_blindspot(cb, table, w) - 0.5)
-}
-
-/// Ablation leaf evaluation without Setup-Relay Bellman lift (`-relay`).
-#[inline]
-pub fn compact_eval_leaf_blindspot_norelay(
-    cb: &CompactBattle,
-    table: &MatchTable,
-    w: &EvalWeights,
-) -> f64 {
-    assert!((0.0..=1.0).contains(&w.leaf_alpha), "leaf alpha must be in [0,1]");
-    0.5 + w.leaf_alpha * (compact_eval01_blindspot_norelay(cb, table, w) - 0.5)
 }
 
 /// Win-probability-shaped eval in `(0, 1)` from side 0's perspective on `CompactBattle`,

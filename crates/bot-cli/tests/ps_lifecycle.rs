@@ -6,7 +6,6 @@ extern crate self as tungstenite;
 extern crate tungstenite as wire;
 
 mod support;
-use clap::Parser;
 use nc2000_bot_cli::{config, logger, runtime, teams};
 use runtime::ServiceControl;
 use std::cell::RefCell;
@@ -47,12 +46,6 @@ pub fn connect(url: &str) -> Result<(WebSocket<stream::MaybeTlsStream<TcpStream>
     ))
 }
 
-#[derive(Parser)]
-struct Options {
-    #[command(flatten)]
-    args: ps::PsArgs,
-}
-
 struct Account {
     peer: WebSocket<UnixStream>,
     control: ServiceControl,
@@ -64,22 +57,16 @@ impl Account {
         let (client, peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let args = Options::parse_from([
-            "test",
-            "--server",
-            "ws://socket-pair.invalid",
-            "--name",
-            name,
-            "--accept",
-            "any",
-            "--timer",
-            "--no-lobby",
-            "--seed",
-            "1",
-            "--log-dir",
-            dir.to_str().unwrap(),
-        ])
-        .args;
+        let args = ps::PsArgs {
+            server: "ws://socket-pair.invalid".to_string(),
+            name: name.to_string(),
+            accept: "any".to_string(),
+            timer: true,
+            no_lobby: true,
+            seed: Some(1),
+            log_dir: Some(dir.to_str().unwrap().to_string()),
+            ..Default::default()
+        };
         let control = ServiceControl::new();
         let ctrl = control.clone();
         let worker = thread::spawn(move || {

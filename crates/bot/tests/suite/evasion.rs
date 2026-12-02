@@ -3,10 +3,8 @@
 //! phazing as relief) instead of being invisible.
 
 use nc2000_bot::eval::{self, best_hit_fraction, expected_hit_fraction};
-use nc2000_bot::mcts::Playout;
-use nc2000_bot::smmcts::SelRule;
-use nc2000_bot::{Agent, EvalWeights, RmAgent, RmConfig};
-use nc2000_engine::battle::{PokemonSet, SearchChoice};
+use nc2000_bot::EvalWeights;
+use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex, MoveId};
 use nc2000_engine::state::Battle;
 
@@ -142,37 +140,4 @@ fn coupled_eval_feels_danger_and_rewards_phazing() {
     reset.poke_mut(snor).boosts[6] = 0;
     let recover = eval::eval01(&reset, &dex, &w) - e6;
     assert!(recover > 0.05, "phazing must produce a real eval jump ({recover})");
-}
-
-// ---- 4. the search discovers phazing instead of dithering ----------------
-
-fn skuct_pick(dex: &Dex, b: &Battle, iters: u32, seed: u64) -> SearchChoice {
-    let choices = b.clone().legal_choices(dex, 0);
-    let cfg = RmConfig {
-        iterations: iters,
-        rule: SelRule::Ucb,
-        playout: Playout::Heavy { eps: 0.2, turns: 8, weights: EvalWeights::default() },
-        ..Default::default()
-    };
-    RmAgent::new(cfg, seed).choose(b, dex, 0, &choices)
-}
-
-#[test]
-fn fixed_search_phazes_the_evasion_wall() {
-    // With the fix the bot, facing a +6-evasion Baton-Pass sweeper and holding
-    // Whirlwind, resets the evasion rather than chipping into misses. Deter-
-    // ministic per seed; asserted over several so it is not a lucky draw.
-    let dex = super::common::dex();
-    let whirlwind = mid(&dex, "whirlwind");
-    let b = wall(&dex, 6, 4);
-    let seeds = [1u64, 2, 3, 4, 5, 6, 7, 8, 42];
-    let phazes = seeds
-        .into_iter()
-        .filter(|&s| skuct_pick(&dex, &b, 1500, s) == SearchChoice::Move(whirlwind))
-        .count();
-    assert!(
-        phazes >= 6,
-        "fixed search should phaze in at least 2/3 of seeds (got {phazes}/{})",
-        seeds.len()
-    );
 }

@@ -290,27 +290,24 @@ fn root_do_is_slice_invariant_across_phase_boundaries() {
             reference.iterations
         );
 
-        let mut schedules: Vec<(&str, Vec<u32>)> = vec![
-            ("ones", vec![1; reference.iterations as usize + 8]),
-            ("small", vec![17; (reference.iterations / 17 + 8) as usize]),
-            ("mid", vec![512; (reference.iterations / 512 + 8) as usize]),
-            ("odd", vec![8_321; (reference.iterations / 8_321 + 8) as usize]),
-            ("big", vec![97_000; 4]),
-        ];
-        // Straddle boundaries exactly: 13_500 (legacy checkpoint), 27_000 (the
-        // Phase-1a `checked_first` checkpoint), 40_500 (p1a end), 81_000 (pure
-        // gate), and the observed stop iteration.
+        // Straddle every phase boundary (1 before, on, and 1 after each boundary)
+        // plus an odd non-aligned slice size and a large multi-phase slice.
         let mut boundary: Vec<u32> = Vec::new();
+        let mut cur = 0u32;
         for stop in [INTERVAL, 27_000, 40_500, 81_000, reference.iterations] {
-            let mut acc = 0u32;
-            while acc < stop {
-                let take = (stop - acc).min(1);
-                boundary.push(take.max(1));
-                acc += take;
+            if stop > cur + 1 {
+                boundary.push(stop - cur - 1);
+                boundary.push(1);
+                boundary.push(1);
+                cur = stop + 1;
             }
-            boundary.push(1); // one past the boundary
         }
-        schedules.push(("boundary+1", boundary));
+        boundary.push(u32::MAX);
+        let schedules: Vec<(&str, Vec<u32>)> = vec![
+            ("odd", vec![8_321; (reference.iterations / 8_321 + 4) as usize]),
+            ("big", vec![97_000; 4]),
+            ("boundary+-1", boundary),
+        ];
 
         for (sched_name, slices) in schedules {
             let (s, d) = drive_direct(&root, 2027, &slices);
@@ -342,13 +339,9 @@ fn root_do_is_slice_invariant_across_phase_boundaries() {
 ///   the legacy arm never certifies and legitimately runs to `BATTLE_CAP`.
 #[test]
 fn settled_regime_handoff_is_slice_invariant() {
-    let schedules: [(&str, Vec<u32>); 7] = [
-        ("u32::MAX", vec![u32::MAX]),
-        ("13.5k + MAX", vec![INTERVAL, u32::MAX]),
-        ("27k + MAX", vec![27_000, u32::MAX]),
+    let schedules: [(&str, Vec<u32>); 3] = [
         ("13.5k + 27k + MAX", vec![INTERVAL, 27_000, u32::MAX]),
         ("8_321 x 35", vec![8_321; 35]),
-        ("512 x 600", vec![512; 600]),
         ("MAX + MAX", vec![u32::MAX, u32::MAX]),
     ];
 

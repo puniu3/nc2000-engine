@@ -1,5 +1,5 @@
 use conformance::fixture::{corpus_files, repo_root, Fixture};
-use nc2000_bot::player::{action_input, PlayerChannel};
+use nc2000_bot::player::PlayerChannel;
 use nc2000_bot::Request;
 use nc2000_engine::state::Battle;
 

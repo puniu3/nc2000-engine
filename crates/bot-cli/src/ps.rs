@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::Args;
 use nc2000_bot::preview::MetaPool;
 use nc2000_bot::{BeliefPrior, PickPrior, ProtocolAgent, RmConfig, SplitMix64};
 use nc2000_engine::battle::PokemonSet;
@@ -41,89 +40,93 @@ const DYNAMIC_OPEN_FORMAT_ID: &str = "gen2nintendocup2000noohkostadium2strict";
 const DEBOUNCE_MS: u64 = 100;
 const RECONNECT_MS: u64 = 500;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct PsArgs {
     /// PS server URL (`ws://...`, `wss://...`, or `host:port`)
-    #[arg(long)]
     pub server: String,
     /// Login username
-    #[arg(long)]
     pub name: String,
     /// Optional password for registered account
-    #[arg(long, default_value = "")]
     pub password: String,
     /// PS login server base URL
-    #[arg(long, default_value = "https://play.pokemonshowdown.com")]
     pub loginserver: String,
     /// Format ID
-    #[arg(long, default_value = "gen2nintendocup2000noohkostadium2strict")]
     pub format: String,
     /// Team spec: pool:random | pool:ID | pool:IDX | FILE.json
-    #[arg(long, default_value = "pool:random")]
     pub team: String,
     /// Custom own-team pool JSON override
-    #[arg(long)]
     pub pool: Option<String>,
     /// Directory of Showdown .txt teams (reloaded before each battle)
-    #[arg(long)]
     pub team_dir: Option<String>,
     /// Skip validator when loading --team-dir
-    #[arg(long, default_value_t = false)]
     pub no_validate_pool: bool,
     /// Challenge this user repeatedly until --games complete
-    #[arg(long, default_value = "")]
     pub challenge: String,
     /// Accept incoming challenges: 'any' or comma-separated usernames
-    #[arg(long, default_value = "")]
     pub accept: String,
     /// Number of complete battles to play (0 = unlimited)
-    #[arg(long, default_value_t = 1)]
     pub games: u64,
     /// Information mode: blind | open
-    #[arg(long, default_value = "blind")]
     pub mode: String,
     /// Static opponent team JSON for --mode open
-    #[arg(long)]
     pub opp_team_file: Option<String>,
     /// Dynamic-open shared secret (env: NC2000_DYNAMIC_OPEN_TOKEN)
-    #[arg(long, env = "NC2000_DYNAMIC_OPEN_TOKEN", default_value = "")]
     pub dynamic_open_token: String,
     /// Fixed battle search iterations (disables adaptive default)
-    #[arg(long)]
     pub iters: Option<u32>,
     /// Override live team preview iterations
-    #[arg(long)]
     pub preview_iters: Option<u32>,
-    /// Compatibility flag (accepted; adaptive is default in blind mode)
-    #[arg(long)]
-    pub web_policy: Option<String>,
     /// Base RNG seed
-    #[arg(long)]
     pub seed: Option<u64>,
     /// Uniform legal random driver (no search)
-    #[arg(long, default_value_t = false)]
     pub random: bool,
     /// Turn battle timer on in every battle
-    #[arg(long, default_value_t = false)]
     pub timer: bool,
     /// Lobby room to join after login
-    #[arg(long, default_value = "lobby")]
     pub lobby: String,
     /// Do not join a lobby room
-    #[arg(long, default_value_t = false)]
     pub no_lobby: bool,
     /// Optional community belief prior JSON path
-    #[arg(long)]
     pub belief_prior: Option<String>,
     /// Optional team preview pick prior JSON path
-    #[arg(long)]
     pub pick_prior: Option<String>,
     /// Directory for plaintext decision and match JSONL logs
-    #[arg(long)]
     pub log_dir: Option<String>,
     /// Minimal console logging
-    #[arg(long, default_value_t = false)]
     pub quiet: bool,
+}
+
+impl Default for PsArgs {
+    fn default() -> Self {
+        Self {
+            server: String::new(),
+            name: String::new(),
+            password: String::new(),
+            loginserver: "https://play.pokemonshowdown.com".to_string(),
+            format: DEFAULT_PS_FORMAT.to_string(),
+            team: "pool:random".to_string(),
+            pool: None,
+            team_dir: None,
+            no_validate_pool: false,
+            challenge: String::new(),
+            accept: String::new(),
+            games: 1,
+            mode: "blind".to_string(),
+            opp_team_file: None,
+            dynamic_open_token: String::new(),
+            iters: None,
+            preview_iters: None,
+            seed: None,
+            random: false,
+            timer: false,
+            lobby: "lobby".to_string(),
+            no_lobby: false,
+            belief_prior: None,
+            pick_prior: None,
+            log_dir: None,
+            quiet: false,
+        }
+    }
 }
 
 fn is_noise_cmd(cmd: &str) -> bool {
@@ -648,10 +651,6 @@ impl RuntimeCtx {
     }
 }
 
-pub fn run(args: PsArgs) -> Result<(), String> {
-    run_with_control(args, None)
-}
-
 /// Long-running self-healing PS service loop for consumer mode.
 /// Wraps `run_with_control` so transient errors (e.g., temporary missing `team_dir`
 /// or login server outage) retry cleanly with backoff without affecting other services.
@@ -674,7 +673,6 @@ pub fn run_service(acct: PsAccountConfig, log_dir: PathBuf, control: ServiceCont
         dynamic_open_token: acct.dynamic_open_token,
         iters: None,
         preview_iters: None,
-        web_policy: None,
         seed: None,
         random: false,
         timer: false,

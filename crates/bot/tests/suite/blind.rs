@@ -116,7 +116,7 @@ fn active_mixture_is_identical_across_ambiguous_hidden_stats() {
     let mut observations = Vec::new();
     for opponent in &opponents {
         let mut battle = Battle::from_fixture(&dex, "1,2,3,4", &own, opponent).unwrap();
-        let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), None, 7).with_adaptive_mixture(400);
+        let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), 7).with_adaptive_mixture(400);
         let legal = battle.legal_choices(&dex, 0);
         let pick = agent.choose(&battle, &dex, 0, &legal);
         let other = battle.legal_choices(&dex, 1)[0];
@@ -182,8 +182,8 @@ fn collision_invariance(mixed: bool) {
 
         let cfg = RmConfig { iterations: 96, ..Default::default() };
         let agent_seed = 0xB11D + run as u64;
-        let mut agent_a = BlindAgent::new(cfg.clone(), meta.clone(), None, agent_seed);
-        let mut agent_b = BlindAgent::new(cfg.clone(), meta.clone(), None, agent_seed);
+        let mut agent_a = BlindAgent::new(cfg.clone(), meta.clone(), agent_seed);
+        let mut agent_b = BlindAgent::new(cfg.clone(), meta.clone(), agent_seed);
         if mixed {
             agent_a = agent_a.with_adaptive_mixture(38);
             agent_b = agent_b.with_adaptive_mixture(38);
@@ -242,7 +242,7 @@ fn collision_invariance(mixed: bool) {
                 let pa = agent_a.choose(&battle_a, &dex, 0, &cs_a);
                 let pb = agent_b.choose(&battle_b, &dex, 0, &cs_b);
                 if mixed && points == 0 {
-                    let mut baseline = BlindAgent::new(cfg.clone(), meta.clone(), None, agent_seed);
+                    let mut baseline = BlindAgent::new(cfg.clone(), meta.clone(), agent_seed);
                     assert_eq!(pa, baseline.choose(&battle_a, &dex, 0, &cs_a));
                     assert_eq!(agent_a.search_rng_state(), baseline.search_rng_state());
                 }
@@ -307,7 +307,7 @@ fn blind_lifecycle_and_reset() {
     let dex = common::dex();
     let meta = pool();
     let cfg = RmConfig { iterations: 32, ..Default::default() };
-    let mut agent = BlindAgent::new(cfg, meta.clone(), None, 77);
+    let mut agent = BlindAgent::new(cfg, meta.clone(), 77);
 
     for (game, truth_idx) in [(0usize, 1usize), (1, 5)] {
         let mut battle = Battle::from_fixture(
@@ -365,7 +365,7 @@ fn blind_agent_routes_lead_prior_to_preview_search_only_on_offpool_nonuniform_pr
 
     let run_preview = |opp: &[PokemonSet], prior_json: Option<&str>| -> SearchChoice {
         let mut battle = Battle::from_fixture(&dex, "1,2,3,4", opp, &own_sets).unwrap();
-        let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), None, 7);
+        let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), 7);
         if let Some(text) = prior_json {
             agent.set_belief_prior(Arc::new(BeliefPrior::from_json(text)));
         }
@@ -413,7 +413,7 @@ fn blind_agent_routes_lead_prior_to_preview_search_only_on_offpool_nonuniform_pr
     for seed in 1u64..=12 {
         let mut run_seeded = |prior_json: &str| {
             let mut battle = Battle::from_fixture(&dex, "1,2,3,4", &opp_sets, &own_sets).unwrap();
-            let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), None, seed);
+            let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), seed);
             agent.set_belief_prior(Arc::new(BeliefPrior::from_json(prior_json)));
             let choices = battle.legal_choices(&dex, 1);
             let pick = agent.choose(&battle, &dex, 1, &choices);
@@ -497,7 +497,7 @@ fn blind_agent_wires_pick_prior_for_preview_and_battle() {
     for seed in 1u64..=12 {
         let mut run_preview = |prior: Arc<PickPrior>| -> SearchChoice {
             let mut battle = Battle::from_fixture(&dex, "1,2,3,4", &opp_sets, &own_sets).unwrap();
-            let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), None, seed).with_pick_prior(prior);
+            let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), seed).with_pick_prior(prior);
             let choices = battle.legal_choices(&dex, 1);
             let pick = agent.choose(&battle, &dex, 1, &choices);
             let obs = agent.observer().unwrap();
@@ -537,7 +537,7 @@ fn blind_agent_wires_pick_prior_for_preview_and_battle() {
 
     let run_turn1 = |prior: Arc<PickPrior>| -> usize {
         let mut battle = Battle::from_fixture(&dex, "1,2,3,4", &opp_sets, &own_sets).unwrap();
-        let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), None, 7).with_pick_prior(prior);
+        let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), 7).with_pick_prior(prior);
         let prev_choices = battle.legal_choices(&dex, 1);
         let p2_prev = agent.choose(&battle, &dex, 1, &prev_choices);
         battle.apply_choice(&dex, 0, SearchChoice::Team(bench_a.map(|i| (i + 1) as u8))).unwrap();

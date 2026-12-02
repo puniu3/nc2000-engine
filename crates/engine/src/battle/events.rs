@@ -366,16 +366,8 @@ impl Battle {
 
     // ------------------------------------------------------ event frames
 
-    pub fn current_event(&self) -> Option<&EventFrame> {
-        self.event_stack.last()
-    }
-
     pub fn current_effect(&self) -> EffectHandle {
         self.effect_stack.last().map(|f| f.effect).unwrap_or(EffectHandle::None)
-    }
-
-    pub fn current_effect_state(&self) -> StateLoc {
-        self.effect_stack.last().map(|f| f.state).unwrap_or(StateLoc::None)
     }
 
     /// Access an EffectState by location (None if it no longer exists).

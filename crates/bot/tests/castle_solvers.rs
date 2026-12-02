@@ -11,10 +11,8 @@ use nc2000_bot::linear::{
     compact_perish_margin, survival_curve_4, toeplitz_coupled_race, DmgKernel1D,
 };
 use nc2000_bot::mask::{dominated_actions, public_dominated_actions};
-use nc2000_bot::mcts::{MctsAgent, MctsConfig, Playout};
 use nc2000_bot::relay::{apply_relay_leaf_lift, is_relay_eligible, relay_surplus_for_side};
 use nc2000_bot::stall::{classify_two_sided_heal, ClassifyError};
-use nc2000_bot::Agent;
 use nc2000_engine::battle::{EffectHandle, PokemonSet, SearchChoice};
 use nc2000_engine::compact::{vol_bit, CompactBattle, CompactWeather};
 use nc2000_engine::dex::Dex;
@@ -996,27 +994,6 @@ fn turn_limit_80_judge_and_cache_separation_across_solvers_and_compiled_preview(
         "Castle eval must NOT inject pre-limit 80T proximity shaping ({v_late} vs {v_early})"
     );
 
-    // MCTS chooses cleanly at turn = 80 without panicking or assuming 1000-turn cap.
-    b_prox.turn = 80;
-    let legal = b_prox.clone().legal_choices(&dex, 0);
-    let mut mcts = MctsAgent::new(
-        MctsConfig {
-            iterations: 32,
-            playout: Playout::Heavy {
-                eps: 0.1,
-                turns: 8,
-                weights: EvalWeights::default(),
-            },
-            ..MctsConfig::default()
-        },
-        7,
-    );
-    let picked = mcts.choose(&b_prox, &dex, 0, &legal);
-    assert!(
-        legal.contains(&picked),
-        "MCTS at Castle L_TURN=80 must return a legal action: {picked:?}"
-    );
-
     // 2. Stall solver respects Castle `turn_limit = Some(80)` (does NOT wait for turn 1000).
     let mut b_stall = start_battle(
         &dex,
@@ -1388,37 +1365,7 @@ fn audit_fixes_qc_mask_stat_parity_dragon_items_foresight_2v1_lturn_sandstorm_bp
         "best_midturn_bp_switch with Castle incoming Pursuit flag must pick bulky Skarmory (6) over OHKO'd Alakazam (5)"
     );
 
-    // 8. `TableSet` refuses Castle battles (preventing PS seat-symmetric tables from answering Castle preview).
-    let root = conformance::fixture::repo_root();
-    let pool = nc2000_bot::preview::load_meta_pool(&root.join("data/meta-pool-v0/meta-pool.json"));
-    let mut ts = nc2000_bot::TableSet::from_pool(&dex, &pool);
-    let pair_text = std::fs::read_to_string(root.join("fixtures/preview-tables-test/pair-00-01.json")).unwrap();
-    ts.add_pair_json(&pair_text).unwrap();
-    let b_ps_prev = Battle::from_fixture_with_ruleset(
-        &dex,
-        "1,2,3,4",
-        &pool.teams[0].sets,
-        &pool.teams[1].sets,
-        Ruleset::PsStadium2,
-    )
-    .unwrap();
-    let b_cs_prev = Battle::from_fixture_with_ruleset(
-        &dex,
-        "1,2,3,4",
-        &pool.teams[0].sets,
-        &pool.teams[1].sets,
-        Ruleset::castle_tournament(),
-    )
-    .unwrap();
-    assert!(ts.lookup(&b_ps_prev, 0).is_some(), "PS TableSet must serve matching PS preview");
-    assert!(ts.lookup(&b_cs_prev, 0).is_none(), "PS TableSet must refuse Castle preview lookup");
-    assert!(ts.side_index(&b_cs_prev, 0).is_none(), "PS TableSet must refuse Castle side_index");
-    assert!(
-        ts.set_index_with_ruleset(&dex, &pool.teams[0].sets, Ruleset::castle_tournament()).is_none(),
-        "PS TableSet must refuse Castle set_index_with_ruleset"
-    );
-
-    // 9. SkuctSearch clamps `turn_cap` to Castle `L_TURN=80` and evaluates exact turn-limit judge.
+    // 8. SkuctSearch clamps `turn_cap` to Castle `L_TURN=80` and evaluates exact turn-limit judge.
     let mut b_sk = start_battle(
         &dex,
         Ruleset::castle_tournament(),

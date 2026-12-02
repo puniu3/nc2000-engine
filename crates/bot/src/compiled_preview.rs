@@ -87,7 +87,3 @@ pub const fn policy_epoch_for(ruleset: Ruleset) -> &'static str {
         POLICY_EPOCH
     }
 }
-
-pub fn build_fingerprint() -> &'static str {
-    POLICY_EPOCH
-}

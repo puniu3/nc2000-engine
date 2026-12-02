@@ -77,7 +77,7 @@ Inside the single binary, a lightweight **Parent Supervisor** manages the **Chil
    - Runs candidate `--internal-selftest` AND `--internal-check-config` against the host's live config file (zero network side effects).
 4. **Match-safe drain**: Pauses new PS challenge acceptance and replies "アップデート準備中です..." to Discord `@mention`s until all active matches complete (never drops a live game).
 5. **Atomic swap + `execv`**: Backs up current binary to `nc2000-bot.prev`, writes pending-update state, atomically renames candidate in place, and `execv`s in place (same PID; works seamlessly under `systemd`, `tmux`, or bare shell).
-6. **Automatic rollback & quarantine**: If the new binary fails to stay healthy for 30 seconds after restart, the supervisor automatically restores `nc2000-bot.prev`, quarantines the bad SHA-256 in `.nc2000-bot.state.json`, and re-execs the known-good binary.
+6. **Automatic rollback & quarantine**: If the new binary fails to stay healthy for 60 seconds after restart, the supervisor automatically restores `nc2000-bot.prev`, quarantines the bad SHA-256 in `.nc2000-bot.state.json`, and re-execs the known-good binary.
 7. **Live external observability**: Sets Discord Bot Presence to `NC2000 <policy_epoch> (<short_sha>)` so live deployed version is visible without host SSH access.
 
 ---

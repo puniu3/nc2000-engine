@@ -36,9 +36,6 @@ pub fn commit_timestamp() -> u64 {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct LiveSearchConfig {
-    #[allow(dead_code)]
-    #[serde(rename = "defaultStrength")]
-    pub default_strength: String,
     pub battle: HashMap<String, u32>,
     #[serde(rename = "unknownPreview")]
     pub unknown_preview: u32,
@@ -175,14 +172,6 @@ pub fn utc_now_iso() -> String {
 /// Format current UTC time safe for filenames (`YYYY-MM-DDTHH-MM-SS-mmmZ`).
 pub fn utc_now_file_stamp() -> String {
     utc_now_iso().replace([':', '.'], "-")
-}
-
-#[allow(dead_code)]
-pub fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 /// Cryptographic OS entropy (via `RandomState`, backed by OS CSPRNG) mixed with

@@ -120,64 +120,6 @@ impl Battle {
         true
     }
 
-    /// field.addPseudoWeather.
-    pub fn add_pseudo_weather(
-        &mut self,
-        dex: &Dex,
-        status: &str,
-        source: Option<PokeId>,
-        source_effect: EffectHandle,
-    ) -> RV {
-        let cond = dex.conds_id(status).unwrap_or_else(|| panic!("unknown pseudo weather {status}"));
-        if self.field.has_pseudo_weather(cond) {
-            if !dex.cond(cond).has_on_field_restart {
-                return RV::False;
-            }
-            return self.single_event(
-                dex,
-                &ev::FieldRestart,
-                EffectHandle::Cond(cond),
-                StateLoc::PseudoWeather(cond),
-                EvTarget::Battle,
-                source,
-                source_effect,
-                None,
-            );
-        }
-        let mut state = EffectState { id: crate::state::EffId::Cond(cond), ..Default::default() };
-        if let Some(src) = source {
-            state.source = Some(src);
-            state.source_slot = Some(self.slot_of(src));
-        }
-        if let Some(d) = dex.cond(cond).duration {
-            state.duration = Some(d);
-        }
-        let state = self.init_effect_state(state, true);
-        self.field.pseudo_weather.push((cond, state));
-        self.refresh_battle_mask(dex);
-        if let Some(d) = super::conditions::eval_duration_cb(&mut self.prng, dex.cond(cond).duration_cb) {
-            if let Some(st) = self.state_at_mut(StateLoc::PseudoWeather(cond)) {
-                st.duration = Some(d);
-            }
-        }
-        let started = self.single_event(
-            dex,
-            &ev::FieldStart,
-            EffectHandle::Cond(cond),
-            StateLoc::PseudoWeather(cond),
-            EvTarget::Battle,
-            source,
-            source_effect,
-            None,
-        );
-        if !started.truthy() {
-            self.field.pseudo_weather.retain(|(k, _)| *k != cond);
-            self.refresh_battle_mask(dex);
-            return RV::False;
-        }
-        RV::True
-    }
-
     pub fn remove_pseudo_weather(&mut self, dex: &Dex, cond: CondId) -> bool {
         if !self.field.has_pseudo_weather(cond) {
             return false;
