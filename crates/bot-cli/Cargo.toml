@@ -1,12 +1,14 @@
-[workspace]
-
 [package]
 name = "nc2000-bot-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Self-contained native PS & Gym Leader's Castle bot binary for nc2000-engine"
+description = "Self-contained native Gym Leader's Castle & PS bot binary for nc2000-engine"
 license = "MIT"
 repository = "https://github.com/puniu3/nc2000-engine"
+
+[lib]
+name = "nc2000_bot_cli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "nc2000-bot"
@@ -24,10 +26,3 @@ sha2 = "0.10"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 url = "2"
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-incremental = false

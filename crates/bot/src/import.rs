@@ -86,8 +86,12 @@ struct TrackMon {
     /// authoritative from the request, so pixels are only a fallback.
     pixels: i32,
     /// Denominator of the announced foe HP: 100 under HP Percentage Mod
-    /// (this format), 48 on legacy pixel-bar streams.
+    /// (this format), 48 on legacy pixel-bar streams, or 0 when exact current HP
+    /// was announced with unknown maximum (`cur/?`).
     hp_den: i32,
+    /// True once an explicit positive HP denominator (`cur/max`) has been observed.
+    /// Prevents unannounced default `hp_den = 48` from leaking as exact Castle `maxhp`.
+    hp_observed: bool,
     status: Status,
     /// Sleep came from Rest (public 2-turn counter).
     rest: bool,
@@ -139,6 +143,7 @@ impl TrackMon {
             fainted: false,
             pixels: HP_DEN_PIXELS,
             hp_den: HP_DEN_PIXELS,
+            hp_observed: false,
             status: Status::None,
             rest: false,
             slept: 0,
@@ -359,6 +364,7 @@ impl ProtocolTracker {
             .map(|m| {
                 let observed_maxhp = if m.appeared
                     && !m.fainted
+                    && m.hp_observed
                     && m.hp_den > 0
                     && (is_castle || (m.hp_den != HP_DEN_PERCENT && m.hp_den != HP_DEN_PIXELS))
                 {
@@ -501,14 +507,29 @@ impl ProtocolTracker {
     }
 
     fn apply_hp_status(&mut self, side: usize, slot: usize, field: &str) {
+        if field.trim().is_empty() {
+            return;
+        }
         let (cur, max, status) = Self::parse_hp(field);
+        let unknown_den = field
+            .split_whitespace()
+            .next()
+            .is_some_and(|tok| tok.ends_with("/?"));
         let mon = &mut self.sides[side].mons[slot];
         if status == "fnt" {
             mon.pixels = 0;
+            if max > 0 {
+                mon.hp_den = max;
+                mon.hp_observed = true;
+            }
         } else {
             mon.pixels = cur; // own-side exact values are unused (request wins)
             if max > 0 {
                 mon.hp_den = max;
+                mon.hp_observed = true;
+            } else if unknown_den {
+                mon.hp_den = 0;
+                mon.hp_observed = false;
             }
             let st = Status::from_str(status);
             if st != mon.status && !status.is_empty() {
@@ -1611,7 +1632,11 @@ impl Request {
                         id: m["id"].as_str().unwrap_or("").to_string(),
                         pp: m["pp"].as_i64().map(|x| x as i32),
                         maxpp: m["maxpp"].as_i64().map(|x| x as i32),
-                        disabled: m["disabled"].as_bool().unwrap_or(false),
+                        disabled: match &m["disabled"] {
+                            serde_json::Value::Bool(b) => *b,
+                            serde_json::Value::String(s) => !s.is_empty(),
+                            _ => false,
+                        },
                     });
                 }
             }
@@ -1829,7 +1854,13 @@ impl ProtocolTracker {
                 p.status = rm.status;
             }
             // current item
-            let item = if rm.item.is_empty() { None } else { dex.items.id(&toid(&rm.item)) };
+            let item = if rm.item.is_empty() {
+                None
+            } else if self.ruleset.is_castle() {
+                dex.castle_item_id(&toid(&rm.item))
+            } else {
+                dex.items.id(&toid(&rm.item))
+            };
             set_item_raw(&mut b, id, item);
             b.refresh_poke_mask(dex, id);
         }
@@ -4644,6 +4675,8 @@ fn move_id_of(dex: &Dex, key: &str) -> Result<MoveId, String> {
 
 impl TrackMon {
     fn to_spec(&self, dex: &Dex) -> MonSpec {
+        let unknown_max_exact =
+            !self.fainted && self.hp_den == 0 && !self.hp_observed && self.pixels > 0;
         MonSpec {
             species: dex.species.key(self.species).to_string(),
             level: self.level,
@@ -4655,9 +4688,19 @@ impl TrackMon {
             switch_in_turn: self.switch_in_turn,
             active: self.active,
             fainted: self.fainted,
-            hp_num: self.pixels,
-            hp_den: self.hp_den.max(1),
-            hp_exact: None,
+            hp_num: if unknown_max_exact { 1 } else { self.pixels },
+            hp_den: if unknown_max_exact {
+                HP_DEN_PIXELS
+            } else if self.hp_den > 0 {
+                self.hp_den
+            } else {
+                HP_DEN_PIXELS
+            },
+            hp_exact: if unknown_max_exact {
+                Some(self.pixels)
+            } else {
+                None
+            },
             status: self.status.as_str().to_string(),
             rest: self.rest,
             slept: self.slept,
@@ -4700,7 +4743,7 @@ impl TrackMon {
         }
     }
 
-    fn from_spec(dex: &Dex, m: &MonSpec) -> Result<TrackMon, String> {
+    fn from_spec(dex: &Dex, m: &MonSpec, is_opp: bool) -> Result<TrackMon, String> {
         let species = dex
             .species
             .id(&toid(&m.species))
@@ -4724,8 +4767,24 @@ impl TrackMon {
         tm.switch_in_turn = m.switch_in_turn;
         tm.active = m.active;
         tm.fainted = m.fainted;
-        tm.pixels = m.hp_num;
-        tm.hp_den = m.hp_den.max(1);
+        if is_opp
+            && !m.fainted
+            && m.hp_exact.is_some()
+            && (m.hp_den == HP_DEN_PIXELS || m.hp_den == HP_DEN_PERCENT)
+        {
+            tm.pixels = m.hp_exact.unwrap();
+            tm.hp_den = 0;
+            tm.hp_observed = false;
+        } else {
+            tm.pixels = m.hp_num;
+            tm.hp_den = m.hp_den.max(1);
+            let base_hp = dex.species.get(species).base_stats.hp;
+            let min_possible = crate::hp_evidence::calc_maxhp(base_hp, m.level, 0, 0);
+            let max_possible = crate::hp_evidence::calc_maxhp(base_hp, m.level, 15, 63);
+            let den_plausible = tm.hp_den >= min_possible && tm.hp_den <= max_possible;
+            tm.hp_observed =
+                den_plausible || (tm.hp_den != HP_DEN_PIXELS && tm.hp_den != HP_DEN_PERCENT);
+        }
         tm.status = m.status_enum();
         tm.rest = m.rest;
         tm.slept = m.slept;
@@ -4886,8 +4945,9 @@ impl ProtocolTracker {
         for s in 0..2 {
             let src = &spec.sides[s];
             let dst = &mut tr.sides[s];
+            let is_opp = s != spec.side;
             for m in &src.mons {
-                dst.mons.push(TrackMon::from_spec(dex, m)?);
+                dst.mons.push(TrackMon::from_spec(dex, m, is_opp)?);
             }
             dst.active = src.active;
             dst.teamsize = src.teamsize;
@@ -4899,6 +4959,50 @@ impl ProtocolTracker {
             dst.side_last_move = src.last_move.as_deref().map(|k| move_id_of(dex, k)).transpose()?;
         }
         Ok(tr)
+    }
+
+    /// Read-only active roster slot for `side`.
+    pub fn side_active_slot(&self, side: usize) -> Option<usize> {
+        self.sides.get(side).and_then(|s| s.active)
+    }
+
+    /// Read-only tracked status for `(side, slot)` (distinguishes `tox` from `psn`).
+    pub fn mon_status(&self, side: usize, slot: usize) -> Status {
+        self.sides
+            .get(side)
+            .and_then(|s| s.mons.get(slot))
+            .map(|m| m.status)
+            .unwrap_or(Status::None)
+    }
+
+    /// Read-only forced auto-move key for the analyzing side's active mon
+    /// (`recharge`, two-turn charge move, thrash/rollout lock, or `bide`).
+    /// Returns `None` when no forced continuation is tracked (e.g. `struggle`).
+    pub fn own_active_auto_move(&self, dex: &Dex) -> Option<String> {
+        let side = self.sides.get(self.side)?;
+        let slot = side.active?;
+        let mon = side.mons.get(slot)?;
+        if mon.must_recharge {
+            return Some("recharge".to_string());
+        }
+        if let Some(mid) = mon.charging {
+            return Some(dex.moves.key(mid).to_string());
+        }
+        if let Some((mid, _)) = mon.locked {
+            return Some(dex.moves.key(mid).to_string());
+        }
+        if let Some(mid) = mon
+            .vols
+            .iter()
+            .find(|v| v.key == "encore")
+            .and_then(|v| v.move_id)
+        {
+            return Some(dex.moves.key(mid).to_string());
+        }
+        if mon.vols.iter().any(|v| v.key == "bide") {
+            return Some("bide".to_string());
+        }
+        None
     }
 }
 

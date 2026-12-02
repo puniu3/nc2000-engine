@@ -290,7 +290,7 @@ fn protocol_preserves_public_relaxed_caps_and_unequal_roster_sizes() {
             );
             agents[side].step(&dex, 8).unwrap();
             choices[side] = Some(
-                nc2000_bot::fork::find_choice(&dex, &legal, &agents[side].best(&dex).unwrap())
+                nc2000_bot::player::find_choice(&dex, &legal, &agents[side].best(&dex).unwrap())
                     .unwrap(),
             );
         }

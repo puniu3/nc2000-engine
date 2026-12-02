@@ -1,11 +1,11 @@
 //! Showdown `.txt` team importer, PS packed-team codec (`pack`/`unpack`),
-//! native validation/canonicalization, and pool/team-dir selection.
-//! Completely eliminates any runtime dependency on `PS_ROOT` (`pokemon-showdown`).
+//! mandatory native canonicalization, and pool/team-dir selection.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use nc2000_bot::SplitMix64;
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex};
 use nc2000_engine::rules::Ruleset;
@@ -15,7 +15,7 @@ use nc2000_engine::validate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::assets::{EMBEDDED_BELIEF_POOL_V3_JSON, EMBEDDED_TEAM_POOL_V4_JSON};
+use crate::assets::EMBEDDED_TEAM_POOL_V4_JSON;
 
 const STAT_KEYS: [&str; 6] = ["hp", "atk", "def", "spa", "spd", "spe"];
 
@@ -36,6 +36,7 @@ pub struct TeamPool {
     pub teams: Vec<PoolEntry>,
 }
 
+/// A selected team whose sets have passed `canonicalize_sets` for the target ruleset.
 #[derive(Clone, Debug)]
 pub struct ChosenTeam {
     pub id: String,
@@ -43,48 +44,9 @@ pub struct ChosenTeam {
     pub sets: Vec<PokemonSet>,
 }
 
-/// Simple SplitMix64 RNG for deterministic or time-seeded team draws.
-#[derive(Clone, Debug)]
-pub struct SmallRng {
-    state: u64,
-}
-
-impl SmallRng {
-    pub fn new(seed: u64) -> Self {
-        Self {
-            state: seed ^ 0x9e37_79b9_7f4a_7c15,
-        }
-    }
-
-    pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    pub fn next_f64(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
-    }
-
-    pub fn next_usize(&mut self, bound: usize) -> usize {
-        if bound <= 1 {
-            return 0;
-        }
-        (self.next_u64() as usize) % bound
-    }
-}
-
-/// Load the embedded v4 catalog pool (top-Nash flagship mixture).
+/// Load the embedded v4 catalog pool (10-shell equal-weight strong generalist pool).
 pub fn embedded_v4_pool() -> TeamPool {
     serde_json::from_str(EMBEDDED_TEAM_POOL_V4_JSON).expect("embedded v4 team-pool.json")
-}
-
-/// Load the embedded mercy pool (uniform draw over the 527 diverse historical teams in
-/// `belief-pool-v3.json`, already embedded in the binary — zero extra assets or search paths).
-pub fn embedded_mercy_pool() -> TeamPool {
-    serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON).expect("embedded belief-pool-v3.json")
 }
 
 /// Load a team pool JSON file (`{ teams: [...] }`).
@@ -184,7 +146,7 @@ pub fn load_team_dir(
     Ok(TeamPool { teams })
 }
 
-/// Select a team from `--team SPEC` against a loaded pool.
+/// Select a team from `--team SPEC` against a loaded pool and canonicalize it for `ruleset`.
 pub fn pick_team(
     spec: &str,
     pool: &TeamPool,
@@ -192,7 +154,7 @@ pub fn pick_team(
     dex: &Dex,
     learnsets: &Learnsets,
     ruleset: Ruleset,
-    rng: &mut SmallRng,
+    rng: &mut SplitMix64,
 ) -> Result<ChosenTeam, String> {
     let trimmed = spec.trim();
     if matches!(trimmed, "pool:flagship" | "pool:nash" | "flagship" | "nash") {
@@ -223,7 +185,7 @@ pub fn pick_team(
                 }
                 chosen
             } else {
-                rng.next_usize(teams.len())
+                rng.below(teams.len())
             }
         } else if let Some(pos) = teams.iter().position(|t| t.id == which) {
             pos
@@ -237,19 +199,21 @@ pub fn pick_team(
             return Err(format!("unknown pool team `{which}` in {pool_label}"));
         };
         let entry = &teams[idx];
+        let sets = canonicalize_sets(&entry.sets, dex, learnsets, ruleset)?;
         return Ok(ChosenTeam {
             id: entry.id.clone(),
             label: format!("{pool_label}:pool:{}", entry.id),
-            sets: entry.sets.clone(),
+            sets,
         });
     }
 
     // File path: either JSON (`[...]` or `{ sets: [...] }`) or Showdown `.txt`.
     let path = Path::new(trimmed);
     let raw = fs::read_to_string(path).map_err(|e| format!("read team `{trimmed}`: {e}"))?;
-    let sets: Vec<PokemonSet> = if raw.trim_start().starts_with('{') || raw.trim_start().starts_with('[') {
+    let trimmed_bom = raw.trim_start_matches('\u{feff}').trim_start();
+    let parsed: Vec<PokemonSet> = if trimmed_bom.starts_with('{') || trimmed_bom.starts_with('[') {
         let val: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("parse JSON team `{trimmed}`: {e}"))?;
+            serde_json::from_str(trimmed_bom).map_err(|e| format!("parse JSON team `{trimmed}`: {e}"))?;
         let arr = if val.is_array() {
             val
         } else if let Some(s) = val.get("sets") {
@@ -259,9 +223,9 @@ pub fn pick_team(
         };
         serde_json::from_value(arr).map_err(|e| format!("decode sets `{trimmed}`: {e}"))?
     } else {
-        let parsed = import_showdown_txt(&raw, dex)?;
-        canonicalize_sets(&parsed, dex, learnsets, ruleset)?
+        import_showdown_txt(&raw, dex)?
     };
+    let sets = canonicalize_sets(&parsed, dex, learnsets, ruleset)?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -275,65 +239,69 @@ pub fn pick_team(
 }
 
 /// Canonicalize `PokemonSet`s via the native engine validator.
+/// Ensures EVs, IVs, Hidden Power DVs, gender, happiness, and Castle rules are resolved
+/// identically for both external transport (PD0 cookie / PS `/utm`) and `ProtocolAgent`.
 pub fn canonicalize_sets(
     sets: &[PokemonSet],
     dex: &Dex,
     learnsets: &Learnsets,
     ruleset: Ruleset,
 ) -> Result<Vec<PokemonSet>, String> {
-    let json = serde_json::to_string(sets).map_err(|e| format!("serialize sets: {e}"))?;
+    // Normalize partial Gen 2 EV/IV spreads before invoking engine canonicalizer so a
+    // lone `spd` IV/EV is paired with `spa` instead of being clobbered by `spa` defaults.
+    let mut pre = sets.to_vec();
+    for s in &mut pre {
+        pair_gen2_special_u16(&mut s.evs);
+        pair_gen2_special_u8(&mut s.ivs);
+    }
+    let json = serde_json::to_string(&pre).map_err(|e| format!("serialize sets: {e}"))?;
     let res = canonicalize_team_with_ruleset(dex, learnsets, &json, ruleset);
-    if let Some(team_val) = res.get("team") {
-        let mut canon: Vec<PokemonSet> =
-            serde_json::from_value(team_val.clone()).map_err(|e| format!("decode canon: {e}"))?;
-        for s in &mut canon {
-            if s.name.is_empty() {
-                s.name = s.species.clone();
+    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if ok {
+        if let Some(team_val) = res.get("team").filter(|v| !v.is_null()) {
+            let mut canon: Vec<PokemonSet> =
+                serde_json::from_value(team_val.clone()).map_err(|e| format!("decode canon: {e}"))?;
+            for s in &mut canon {
+                if s.name.is_empty() {
+                    s.name = s.species.clone();
+                }
             }
+            return Ok(canon);
         }
-        return Ok(canon);
     }
-    Ok(sets.to_vec())
+    let errs = res
+        .get("findings")
+        .or_else(|| res.get("errors"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "unknown canonicalize failure".to_string());
+    Err(format!("canonicalize_sets failed (ok={ok}): {errs}"))
 }
 
-/// Resolve canonical move name from a raw move string (supports `Hidden Power [Ice]` / `hiddenpowerice`).
-fn resolve_move_name(raw: &str, dex: &Dex) -> String {
-    let cleaned = raw.trim().replace(['[', ']'], "");
-    let id = toid(&cleaned);
-    if let Some(hp_type) = id.strip_prefix("hiddenpower") {
-        if !hp_type.is_empty() {
-            let cap = capitalize_type(hp_type);
-            if !cap.is_empty() {
-                return format!("Hidden Power {cap}");
+fn pair_gen2_special_u16(map: &mut Option<BTreeMap<String, u16>>) {
+    if let Some(m) = map.as_mut() {
+        match (m.get("spa").copied(), m.get("spd").copied()) {
+            (Some(v), None) => {
+                m.insert("spd".to_string(), v);
             }
+            (None, Some(v)) => {
+                m.insert("spa".to_string(), v);
+            }
+            _ => {}
         }
-        return "Hidden Power".to_string();
     }
-    if let Some(mid) = dex.moves.id(&id) {
-        return dex.move_static(mid).name.clone();
-    }
-    cleaned
 }
 
-fn capitalize_type(t: &str) -> &'static str {
-    match t {
-        "bug" => "Bug",
-        "dark" => "Dark",
-        "dragon" => "Dragon",
-        "electric" => "Electric",
-        "fighting" => "Fighting",
-        "fire" => "Fire",
-        "flying" => "Flying",
-        "ghost" => "Ghost",
-        "grass" => "Grass",
-        "ground" => "Ground",
-        "ice" => "Ice",
-        "poison" => "Poison",
-        "psychic" => "Psychic",
-        "rock" => "Rock",
-        "steel" => "Steel",
-        "water" => "Water",
-        _ => "",
+fn pair_gen2_special_u8(map: &mut Option<BTreeMap<String, u8>>) {
+    if let Some(m) = map.as_mut() {
+        match (m.get("spa").copied(), m.get("spd").copied()) {
+            (Some(v), None) => {
+                m.insert("spd".to_string(), v);
+            }
+            (None, Some(v)) => {
+                m.insert("spa".to_string(), v);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -346,12 +314,51 @@ fn resolve_species_name(raw: &str, dex: &Dex) -> String {
     trimmed.to_string()
 }
 
+fn resolve_move_name(raw: &str, dex: &Dex) -> String {
+    let trimmed = raw.trim();
+    let mut cleaned = trimmed.to_string();
+    if let Some(open) = cleaned.find('[') {
+        if let Some(close) = cleaned[open..].find(']') {
+            let hp_type = cleaned[open + 1..open + close].trim();
+            let prefix = cleaned[..open].trim();
+            if toid(prefix) == "hiddenpower" && !hp_type.is_empty() {
+                cleaned = format!("Hidden Power {hp_type}");
+            }
+        }
+    }
+    let id = toid(&cleaned);
+    if let Some(hp_ty) = id.strip_prefix("hiddenpower") {
+        if !hp_ty.is_empty() {
+            if let Some(mid) = dex.moves.id(&id) {
+                return dex.moves.get(mid).name.clone();
+            }
+            let mut chars = hp_ty.chars();
+            if let Some(first) = chars.next() {
+                return format!("Hidden Power {}{}", first.to_ascii_uppercase(), chars.as_str());
+            }
+        }
+    }
+    if let Some(mid) = dex.moves.id(&id) {
+        return dex.moves.get(mid).name.clone();
+    }
+    cleaned
+}
+
 fn resolve_item_name(raw: &str, dex: &Dex) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let id = toid(trimmed);
+    if trimmed.is_empty()
+        || id.is_empty()
+        || id == "noitem"
+        || id == "none"
+        || trimmed.eq_ignore_ascii_case("no item")
+        || trimmed.eq_ignore_ascii_case("(no item)")
+    {
         return String::new();
     }
-    let id = toid(trimmed);
+    if let Some(name) = dex.castle_item_display_name(&id) {
+        return name.to_string();
+    }
     if let Some(iid) = dex.items.id(&id) {
         return dex.items.get(iid).name.clone();
     }
@@ -359,35 +366,60 @@ fn resolve_item_name(raw: &str, dex: &Dex) -> String {
 }
 
 fn stat_key_from_label(label: &str) -> Option<&'static str> {
-    match label.trim().to_ascii_lowercase().as_str() {
+    let compact: String = label
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '.')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match compact.as_str() {
         "hp" => Some("hp"),
         "atk" | "attack" => Some("atk"),
         "def" | "defense" => Some("def"),
-        "spa" | "spatk" | "sp.atk" | "specialattack" | "spc" => Some("spa"),
-        "spd" | "spdef" | "sp.def" | "specialdefense" => Some("spd"),
+        "spa" | "spatk" | "specialattack" | "spc" | "special" => Some("spa"),
+        "spd" | "spdef" | "specialdefense" => Some("spd"),
         "spe" | "speed" => Some("spe"),
         _ => None,
     }
 }
 
-fn finalize_imported_set(set: &mut PokemonSet) {
-    // Gen 2 Showdown exports often omit `EVs:` or list only non-max stats (e.g. `EVs: 0 Atk`).
-    // Mirror legacy `ps-client.js::normalizeImportedTeam`: pair Gen 2 Special EVs if only one
-    // of `spa`/`spd` was specified, then fill any omitted stat to 255.
-    let evs = set.evs.get_or_insert_with(BTreeMap::new);
-    match (evs.get("spa").copied(), evs.get("spd").copied()) {
-        (Some(v), None) => {
-            evs.insert("spd".to_string(), v);
-        }
-        (None, Some(v)) => {
-            evs.insert("spa".to_string(), v);
-        }
-        _ => {}
+fn parse_stat_chunk<T: std::str::FromStr>(chunk: &str) -> Option<(T, &'static str)> {
+    let trimmed = chunk.trim();
+    let split_idx = trimmed.find(|c: char| !c.is_ascii_digit())?;
+    let val_str = trimmed[..split_idx].trim();
+    let label = trimmed[split_idx..].trim();
+    if val_str.is_empty() || label.is_empty() {
+        return None;
     }
+    let v = val_str.parse::<T>().ok()?;
+    let k = stat_key_from_label(label)?;
+    Some((v, k))
+}
+
+fn strip_prefix_ascii_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let bytes = line.as_bytes();
+    let pbytes = prefix.as_bytes();
+    if bytes.len() >= pbytes.len() && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes) {
+        // `prefix` is ASCII, so a matching byte prefix always ends on a UTF-8 char boundary.
+        Some(&line[pbytes.len()..])
+    } else {
+        None
+    }
+}
+
+fn finalize_imported_set(set: &mut PokemonSet, hp_type_override: Option<String>, dex: &Dex) {
+    pair_gen2_special_u16(&mut set.evs);
+    let evs = set.evs.get_or_insert_with(BTreeMap::new);
     for &k in &STAT_KEYS {
         evs.entry(k.to_string()).or_insert(255);
     }
-    // Default Happiness to 0 when the set carries Frustration without an explicit `Happiness:` line.
+    pair_gen2_special_u8(&mut set.ivs);
+    if let Some(hp_ty) = hp_type_override {
+        for mv in &mut set.moves {
+            if toid(mv) == "hiddenpower" {
+                *mv = resolve_move_name(&format!("Hidden Power {hp_ty}"), dex);
+            }
+        }
+    }
     if set.happiness.is_none() {
         let has_frustration = set.moves.iter().any(|m| toid(m) == "frustration");
         set.happiness = Some(if has_frustration { 0 } else { 255 });
@@ -398,22 +430,24 @@ fn finalize_imported_set(set: &mut PokemonSet) {
 pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, String> {
     let mut teams: Vec<PokemonSet> = Vec::new();
     let mut cur: Option<PokemonSet> = None;
+    let mut hp_type_override: Option<String> = None;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
+    for (idx, raw_line) in text.lines().enumerate() {
+        let cleaned = if idx == 0 {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            raw_line
+        };
+        let line = cleaned.trim();
+        if line.is_empty() || line.starts_with("===") || line.chars().all(|c| c == '-') {
             if let Some(mut set) = cur.take() {
-                finalize_imported_set(&mut set);
+                finalize_imported_set(&mut set, hp_type_override.take(), dex);
                 teams.push(set);
             }
             continue;
         }
-        if line.starts_with("===") {
-            continue;
-        }
         if cur.is_none() {
-            // Header line: `Nickname (Species) (M|F) @ Item` or `Species (M|F) @ Item` or `Species @ Item`
-            let (left, item_raw) = match line.split_once(" @ ") {
+            let (left, item_raw) = match line.rsplit_once(" @ ") {
                 Some((l, r)) => (l.trim(), r.trim()),
                 None => (line, ""),
             };
@@ -446,7 +480,7 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
                 item,
                 ability: "No Ability".to_string(),
                 moves: Vec::new(),
-                level: 50,
+                level: 55,
                 evs: None,
                 ivs: None,
                 happiness: None,
@@ -456,50 +490,52 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
         }
 
         let set = cur.as_mut().unwrap();
-        if let Some(rest) = line.strip_prefix("Level:") {
-            if let Ok(lv) = rest.trim().parse::<u8>() {
-                set.level = lv;
-            }
-        } else if let Some(rest) = line.strip_prefix("Happiness:") {
+        if let Some(rest) = strip_prefix_ascii_ci(line, "Level:") {
+            let trimmed_lv = rest.trim();
+            let lv = trimmed_lv
+                .parse::<u8>()
+                .ok()
+                .filter(|&v| (1..=100).contains(&v))
+                .ok_or_else(|| format!("invalid Level `{trimmed_lv}`"))?;
+            set.level = lv;
+        } else if let Some(rest) = strip_prefix_ascii_ci(line, "Happiness:") {
             if let Ok(h) = rest.trim().parse::<u8>() {
                 set.happiness = Some(h);
             }
-        } else if let Some(rest) = line.strip_prefix("EVs:") {
+        } else if let Some(rest) = strip_prefix_ascii_ci(line, "Hidden Power:") {
+            let ty = rest.trim();
+            if !ty.is_empty() {
+                hp_type_override = Some(ty.to_string());
+            }
+        } else if let Some(rest) = strip_prefix_ascii_ci(line, "EVs:") {
             let mut map = BTreeMap::new();
             for chunk in rest.split('/') {
-                let mut toks = chunk.split_whitespace();
-                if let (Some(v_str), Some(k_str)) = (toks.next(), toks.next()) {
-                    if let (Ok(v), Some(k)) = (v_str.parse::<u16>(), stat_key_from_label(k_str)) {
-                        map.insert(k.to_string(), v);
-                    }
+                if let Some((v, k)) = parse_stat_chunk::<u16>(chunk) {
+                    map.insert(k.to_string(), v);
                 }
             }
             if !map.is_empty() {
                 set.evs = Some(map);
             }
-        } else if let Some(rest) = line.strip_prefix("IVs:") {
+        } else if let Some(rest) = strip_prefix_ascii_ci(line, "IVs:") {
             let mut map = BTreeMap::new();
             for chunk in rest.split('/') {
-                let mut toks = chunk.split_whitespace();
-                if let (Some(v_str), Some(k_str)) = (toks.next(), toks.next()) {
-                    if let (Ok(v), Some(k)) = (v_str.parse::<u8>(), stat_key_from_label(k_str)) {
-                        map.insert(k.to_string(), v);
-                    }
+                if let Some((v, k)) = parse_stat_chunk::<u8>(chunk) {
+                    map.insert(k.to_string(), v);
                 }
             }
             if !map.is_empty() {
                 set.ivs = Some(map);
             }
-        } else if let Some(rest) = line.strip_prefix('-') {
+        } else if let Some(rest) = line.strip_prefix('-').or_else(|| line.strip_prefix('~')) {
             let mv = resolve_move_name(rest.trim(), dex);
             if !mv.is_empty() {
                 set.moves.push(mv);
             }
         }
-        // Ignore Ability:, Nature:, Shiny:, Tera Type: (Gen 2 canonicalizer handles them)
     }
     if let Some(mut set) = cur.take() {
-        finalize_imported_set(&mut set);
+        finalize_imported_set(&mut set, hp_type_override.take(), dex);
         teams.push(set);
     }
     Ok(teams)
@@ -509,13 +545,17 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
 pub fn pack_team(sets: &[PokemonSet]) -> String {
     let mut out = Vec::with_capacity(sets.len());
     for s in sets {
-        let name = if s.name.is_empty() || s.name == s.species {
+        let clean_name: String = s
+            .name
+            .chars()
+            .filter(|&c| c != '|' && c != ']')
+            .collect();
+        let name = if clean_name.is_empty() || clean_name == s.species {
             String::new()
         } else {
-            s.name.clone()
+            clean_name
         };
         let species = if name.is_empty() {
-            // PS convention: if name is empty, put species in field 0 and leave field 1 empty.
             String::new()
         } else {
             toid(&s.species)
@@ -540,7 +580,7 @@ pub fn pack_team(sets: &[PokemonSet]) -> String {
                 .map(|k| map.get(*k).copied().unwrap_or(0).to_string())
                 .collect::<Vec<_>>()
                 .join(","),
-            None => "252,252,252,252,252,252".to_string(),
+            None => "255,255,255,255,255,255".to_string(),
         };
         let gender = match s.gender.as_deref() {
             Some("M") => "M",
@@ -571,7 +611,22 @@ pub fn pack_team(sets: &[PokemonSet]) -> String {
             }
             None => String::new(),
         };
-        let shiny = "";
+        let is_gen2_shiny = s.ivs.as_ref().is_some_and(|m| {
+            let dv = |k: &str, fb: Option<&str>| -> u8 {
+                (m.get(k)
+                    .copied()
+                    .or_else(|| fb.and_then(|fk| m.get(fk).copied()))
+                    .unwrap_or(31)
+                    / 2)
+                    .min(15)
+            };
+            let atk = dv("atk", None);
+            let def = dv("def", None);
+            let spe = dv("spe", None);
+            let spc = dv("spa", Some("spd"));
+            def == 10 && spe == 10 && spc == 10 && matches!(atk, 2 | 3 | 6 | 7 | 10 | 11 | 14 | 15)
+        });
+        let shiny = if is_gen2_shiny { "S" } else { "" };
         let level = if s.level == 100 {
             String::new()
         } else {

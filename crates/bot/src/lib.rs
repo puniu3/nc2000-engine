@@ -44,14 +44,11 @@ pub mod eval;
 pub mod endgame;
 pub mod endgame_root;
 pub mod exact;
-pub mod exploit;
-pub mod fork;
 pub mod hp_transition;
 pub mod import;
 pub mod linear;
 pub mod mask;
 pub mod mcts;
-pub mod nash_oracle;
 mod hp_evidence;
 pub mod observe;
 pub mod position;
@@ -70,7 +67,6 @@ pub mod root_policy;
 pub mod runner;
 pub mod smmcts;
 pub mod stall;
-pub mod teamgen;
 pub mod tempo;
 
 pub use accounting::LeafSettlementMode;
@@ -80,7 +76,6 @@ pub use blind::{baked_preview_pick, open_preview_pick, BlindAgent, BlindSearch, 
 pub use observe::{ItemObs, MonObs, Observer};
 pub use duel::{run_duel, DuelSpec, DuelStats};
 pub use eval::EvalWeights;
-pub use exploit::BrAgent;
 pub use import::{ProtocolAgent, ProtocolTracker, Request};
 pub use mcts::{MctsAgent, MctsConfig, Playout};
 pub use pick_prior::{PickPrior, PreviewMon};
@@ -90,7 +85,3 @@ pub use prior::{BeliefPrior, SpeciesPrior};
 pub use rng::SplitMix64;
 pub use runner::{play_game, GameResult};
 pub use smmcts::{RmAgent, RmConfig, SkuctSearch};
-pub use teamgen::{
-    gauntlet_eval, gauntlet_eval_weighted, to_sets, EvalCfg, EvalResult, MutOp, NicheConstraint,
-    Proposal, TeamGen, WeightedEvalCfg,
-};

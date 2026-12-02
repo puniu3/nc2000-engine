@@ -1,12 +1,16 @@
-//! Native Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`) bot (`nc2000-bot castle`).
-//! Self-contained EUC-JP HTTP/1.0, HTML/PDAT/LLOG observation, `ProtocolAgent`
-//! (`castle-free` default), continuation recovery, `--tier default|mercy` boundary,
-//! NDJSON `--events-stdout`, and write-time pseudonymized logging.
+//! Thin HTTP/1.0 runner for Gym Leader's Castle (`nc2000-bot castle`).
+//!
+//! Architecture:
+//!   http.rs      — strict HTTP/1.0 + EUC-JP + canonical PD0 cookie
+//!   page.rs      — stateless HTML/PDAT parser & Japanese vocabulary
+//!   transpile.rs — stateless LLOG -> canonical PS protocol lines + |request| + ActionTable
+//!   session.rs   — pure I/O-free 1-game session wrapping persistent ProtocolAgent
+//!   mod.rs       — thin polling/submission loop, plaintext logs, NDJSON --events-stdout
 
-pub mod html;
 pub mod http;
-pub mod llog;
-pub mod observe;
+pub mod page;
+pub mod session;
+pub mod transpile;
 
 use std::fs;
 use std::io::{self, Write};
@@ -15,9 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use nc2000_bot::{BeliefPrior, PickPrior, ProtocolAgent, RmConfig};
-use nc2000_engine::dex::toid;
+use nc2000_bot::{BeliefPrior, PickPrior, SplitMix64};
+use nc2000_engine::dex::Dex;
 use nc2000_engine::rules::Ruleset;
+use nc2000_engine::validate::Learnsets;
 use serde_json::{json, Value};
 use url::Url;
 
@@ -25,22 +30,20 @@ use crate::assets::{
     live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso,
 };
-use crate::castle::html::{
+use crate::castle::http::{
+    encode_euc_jp_percent, prepare_castle_team, same_origin, HttpResponse, PbsHttpClient,
+};
+use crate::castle::page::{
     classify_page, parse_battle_turn_html, parse_pdat_html, parse_room_turn_limit,
-    parse_team_preview_html, resolve_bot_outcome, OptionKind, PageKind, PreviewMonInfo,
+    parse_team_preview_html, resolve_bot_outcome, PageKind, ParsedPreview,
 };
-use crate::castle::http::{encode_euc_jp_percent, encode_team_pd0_cookie, PbsHttpClient};
-use crate::castle::llog::{advance_llog_to_turn, parse_llog_html};
-use crate::castle::observe::{
-    base_meta_pool, build_position_spec, load_opponent_db, parse_or_fallback_preview_pick,
-    record_opponent_observation, resolve_legal_pbs_option, save_opponent_db, update_seen_foe,
-    SeenFoeMon,
+use crate::castle::session::{
+    base_meta_pool, castle_ruleset_for_lturn, legal_options_json, options_signature,
+    CastleSession, SessionConfig,
 };
-use crate::logger::{append_jsonl, normalize_set_nicknames, Pseudonymizer};
-use crate::teams::{
-    embedded_mercy_pool, embedded_v4_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam,
-    SmallRng, TeamPool,
-};
+use crate::castle::transpile::TurnPhase;
+use crate::logger::{append_jsonl, write_text_atomic};
+use crate::teams::{embedded_v4_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam, TeamPool};
 
 #[derive(Args, Debug, Clone)]
 pub struct CastleArgs {
@@ -53,18 +56,15 @@ pub struct CastleArgs {
     /// Entry password (never logged)
     #[arg(long, default_value = "nc2pass")]
     pub pass: String,
-    /// Host entry comment (never logged)
+    /// Host entry comment
     #[arg(long, default_value = "よろしくおねがいします")]
     pub msg: String,
     /// Room entry mode: host | join | auto
     #[arg(long, default_value = "host")]
     pub mode: String,
-    /// Strength/party tier boundary flag: default | mercy
-    #[arg(long, default_value = "default")]
-    pub tier: String,
-    /// Team spec: pool:random | pool:ID | pool:IDX | FILE.json
-    #[arg(long)]
-    pub team: Option<String>,
+    /// Team spec: pool:random | pool:ID | pool:IDX | FILE.json | FILE.txt
+    #[arg(long, default_value = "pool:random")]
+    pub team: String,
     /// Custom own-team pool JSON override
     #[arg(long)]
     pub pool: Option<String>,
@@ -104,39 +104,43 @@ pub struct CastleArgs {
     /// Emit NDJSON lifecycle events to stdout (diagnostic logs go to stderr)
     #[arg(long, default_value_t = false)]
     pub events_stdout: bool,
-    /// Directory for pseudonymized decision/match/anomaly logs
+    /// Directory for plaintext decision/match/anomaly/raw-HTML logs
     #[arg(long)]
     pub log_dir: Option<String>,
-    /// Directory for persistent opponent-db.json (defaults to --log-dir)
-    #[arg(long)]
-    pub state_dir: Option<String>,
-    /// Disable persistent opponent DB
-    #[arg(long, default_value_t = false)]
-    pub no_opponent_db: bool,
     /// Optional community belief prior JSON path
     #[arg(long)]
     pub belief_prior: Option<String>,
     /// Optional team preview pick prior JSON path
     #[arg(long)]
     pub pick_prior: Option<String>,
-    /// Salt for player name pseudonymization
-    #[arg(long, env = "NC2000_LOG_SALT", default_value = "nc2000-default-salt")]
-    pub name_salt: String,
     /// Minimal diagnostic logging
     #[arg(long, default_value_t = false)]
     pub quiet: bool,
 }
 
-pub fn resolve_room_url(raw: &str) -> (String, String) {
+/// Resolve room specifier into a canonical query-free `http://...PS.cgi` base URL and room tag.
+/// Rejects `https://` and non-HTTP schemes up front so credentials are never written over raw TCP.
+pub fn resolve_room_url(raw: &str) -> Result<(String, String), String> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let tag = trimmed
+    if trimmed.contains("://") {
+        let mut parsed =
+            Url::parse(trimmed).map_err(|e| format!("invalid --room URL `{trimmed}`: {e}"))?;
+        if parsed.scheme() != "http" {
+            return Err(format!(
+                "unsupported --room URL scheme `{}` (Castle HTTP client supports http:// only)",
+                parsed.scheme()
+            ));
+        }
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let clean = parsed.to_string();
+        let tag = clean
             .split("/PBS/_/")
             .nth(1)
             .and_then(|s| s.split('/').next())
             .unwrap_or("ROOM")
             .to_ascii_uppercase();
-        return (trimmed.to_string(), tag);
+        return Ok((clean, tag));
     }
     let mapped = match trimmed {
         "第1" | "第一" | "第１" => "C",
@@ -161,364 +165,347 @@ pub fn resolve_room_url(raw: &str) -> (String, String) {
     } else {
         "K".to_string()
     };
-    (format!("http://psense.lib.net/PBS/_/{tag}/PS.cgi"), tag)
+    Ok((format!("http://psense.lib.net/PBS/_/{tag}/PS.cgi"), tag))
 }
 
-fn ruleset_id_for_lturn(lturn: u16) -> String {
-    match lturn {
-        0 => "castle-free".to_string(),
-        80 => "castle-tournament".to_string(),
-        n => format!("castle-custom-{n}"),
-    }
+/// Build a companion URL (`?ACTION=PDAT` / `?ACTION=LLOG`) cleanly using URL query APIs,
+/// replacing any pre-existing query parameters instead of appending a second `?`.
+pub fn url_with_action(base_url: &str, action: &str) -> Result<String, String> {
+    let mut parsed =
+        Url::parse(base_url).map_err(|e| format!("bad room URL `{base_url}`: {e}"))?;
+    parsed.set_fragment(None);
+    parsed
+        .query_pairs_mut()
+        .clear()
+        .append_pair("ACTION", action);
+    Ok(parsed.to_string())
 }
 
-fn emit_event(enabled: bool, payload: &Value) {
+fn emit_event(enabled: bool, value: &Value) {
     if !enabled {
         return;
     }
     let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{payload}");
+    let _ = writeln!(out, "{value}");
     let _ = out.flush();
+}
+
+fn diag(args: &CastleArgs, msg: &str) {
+    if args.quiet {
+        return;
+    }
+    if args.events_stdout {
+        eprintln!("[castle:{}] {msg}", args.name);
+    } else {
+        println!("[castle:{}] {msg}", args.name);
+    }
+}
+
+fn human_delay(no_delay: bool, started: Instant, min_ms: u64) {
+    if no_delay {
+        return;
+    }
+    let elapsed = started.elapsed().as_millis() as u64;
+    if elapsed < min_ms {
+        std::thread::sleep(Duration::from_millis(min_ms - elapsed));
+    }
 }
 
 pub fn run(args: CastleArgs) -> Result<(), String> {
     if !matches!(args.mode.as_str(), "host" | "join" | "auto") {
-        return Err("--mode must be `host`, `join`, or `auto`".to_string());
+        return Err(format!(
+            "invalid --mode `{}` (expected host | join | auto)",
+            args.mode
+        ));
     }
-    let tier = args.tier.trim().to_ascii_lowercase();
-    let is_mercy = match tier.as_str() {
-        "default" => false,
-        "mercy" => true,
-        _ => return Err(format!("invalid --tier `{}`", args.tier)),
-    };
-    let canonical_tier = if is_mercy { "mercy" } else { "default" };
 
+    let (room_url, room_tag) = resolve_room_url(&args.room)?;
     let dex = load_dex();
     let learnsets = load_learnsets();
-    let ruleset_id = ruleset_id_for_lturn(args.lturn);
-    let ruleset = Ruleset::parse_id(&ruleset_id)
-        .ok_or_else(|| format!("unknown Castle ruleset `{ruleset_id}`"))?;
+    let ls_cfg = live_search();
+    let profiles = search_profiles();
 
-    let live = live_search();
-    let search_c = search_profiles().blind.c;
+    let adaptive_battle = args.iters.is_none();
+    let battle_iters = args.iters.unwrap_or_else(|| ls_cfg.adaptive_cap());
+    let preview_iters = args.preview_iters.unwrap_or(ls_cfg.unknown_preview);
+    let search_c = profiles.blind.c;
+    let ruleset = castle_ruleset_for_lturn(args.lturn);
 
-    // Tier policy is owned upstream (search spine is 100% unified across tiers):
-    // - `default`: full adaptive `policy-v7` search + weighted v4 flagship catalog
-    // - `mercy`: same search spine, weaker diverse team pool (`belief-pool-v3`, uniform draw)
-    let adaptive_battle = !args.random && args.iters.is_none();
-    let battle_iters = args.iters.unwrap_or_else(|| live.adaptive_cap());
-    let preview_iters = if let Some(n) = args.preview_iters {
-        n
-    } else if let Some(n) = args.iters {
-        n.saturating_mul(3)
-    } else {
-        live.unknown_preview
-    };
+    let belief_prior = args
+        .belief_prior
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| {
+            let bp = BeliefPrior::from_json(&raw);
+            if bp.is_empty() {
+                None
+            } else {
+                Some(Arc::new(bp))
+            }
+        });
+    let pick_prior = args
+        .pick_prior
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| PickPrior::from_json(&raw).ok())
+        .map(Arc::new);
 
-    let belief_prior = if let Some(p) = &args.belief_prior {
-        let text = fs::read_to_string(p).map_err(|e| format!("read --belief-prior {p}: {e}"))?;
-        let parsed = BeliefPrior::from_json(&text);
-        if parsed.is_empty() {
-            None
-        } else {
-            Some(Arc::new(parsed))
-        }
-    } else {
-        None
-    };
-
-    let pick_prior = if let Some(p) = &args.pick_prior {
-        let text = fs::read_to_string(p).map_err(|e| format!("read --pick-prior {p}: {e}"))?;
-        PickPrior::from_json(&text).ok().map(Arc::new)
-    } else {
-        None
-    };
-
-    let (room_url, room_tag) = resolve_room_url(&args.room);
     let seed_pinned = args.seed.is_some();
     let base_seed = args.seed.unwrap_or_else(os_entropy_u64);
-    let mut rng = SmallRng::new(base_seed);
-    let pseudo = Pseudonymizer::new(args.name_salt.clone());
+    let mut team_rng = SplitMix64::new(base_seed);
     let meta_pool = base_meta_pool();
 
-    let log_dir_castle = args
-        .log_dir
-        .as_ref()
-        .map(|d| Path::new(d).join("castle"));
-    let opponent_db_path: Option<PathBuf> = if args.no_opponent_db {
-        None
+    let (pool, pool_label): (TeamPool, String) = if let Some(dir) = &args.team_dir {
+        (
+            load_team_dir(Path::new(dir), &dex, &learnsets, ruleset, true)?,
+            format!("team-dir:{dir}"),
+        )
+    } else if let Some(pf) = &args.pool {
+        (load_pool_file(Path::new(pf))?, format!("pool:{pf}"))
     } else {
-        args.state_dir
-            .as_ref()
-            .or(args.log_dir.as_ref())
-            .map(|d| Path::new(d).join("castle").join("opponent-db.json"))
+        (embedded_v4_pool(), "v4".to_string())
     };
 
-    let load_pool = || -> Result<(TeamPool, String), String> {
-        if let Some(dir) = &args.team_dir {
-            let p = load_team_dir(Path::new(dir), &dex, &learnsets, ruleset, false)?;
-            return Ok((p, format!("team-dir:{dir}")));
-        }
-        if let Some(file) = &args.pool {
-            let p = load_pool_file(Path::new(file))?;
-            return Ok((p, format!("pool:{file}")));
-        }
-        if is_mercy {
-            return Ok((embedded_mercy_pool(), "mercy-bp3".to_string()));
-        }
-        Ok((embedded_v4_pool(), "v4".to_string()))
-    };
+    let castle_log_root: Option<PathBuf> = args
+        .log_dir
+        .as_deref()
+        .map(|d| PathBuf::from(d).join("castle"));
 
-    let log_diag = |msg: &str| {
-        if !args.quiet {
-            eprintln!("[castle:{room_tag}] {msg}");
-        }
-    };
+    diag(
+        &args,
+        &format!(
+            "startup ok: room={room_tag} ({room_url}) mode={} ruleset={} adaptive={adaptive_battle} battle_iters={battle_iters} preview_iters={preview_iters}",
+            args.mode,
+            ruleset.canonical_id()
+        ),
+    );
 
-    let mut games_done = 0u64;
-    while args.games == 0 || games_done < args.games {
-        let (pool, pool_label) = load_pool()?;
-        let team_spec = args.team.as_deref().unwrap_or("pool:random");
-        let mut chosen_team = pick_team(
-            team_spec,
+    let mut game_idx = 0u64;
+    let mut wins = 0u64;
+    let mut losses = 0u64;
+    let mut draws = 0u64;
+
+    loop {
+        game_idx += 1;
+        let chosen = pick_team(
+            &args.team,
             &pool,
             &pool_label,
             &dex,
             &learnsets,
             ruleset,
-            &mut rng,
+            &mut team_rng,
         )?;
-        // Align own_sets with PBS cookie workaround (bitterberry -> iceberry) so search & live item match.
-        for s in &mut chosen_team.sets {
-            if toid(&s.item) == "bitterberry" {
-                s.item = "Ice Berry".to_string();
-            }
-        }
-        let pd0_cookie = encode_team_pd0_cookie(&chosen_team.sets, &dex)?;
-
-        let mut ctx = GameRunCtx {
-            args: &args,
-            dex: &dex,
-            meta_pool: &meta_pool,
-            ruleset,
-            ruleset_id: ruleset_id.clone(),
-            room_url: &room_url,
-            room_tag: &room_tag,
-            canonical_tier,
-            adaptive_battle,
-            battle_iters,
-            preview_iters,
-            search_c,
-            seed_pinned,
-            base_seed,
-            belief_prior: belief_prior.as_ref(),
-            pick_prior: pick_prior.as_ref(),
-            pseudo: &pseudo,
-            log_dir: log_dir_castle.as_deref(),
-            opponent_db_path: opponent_db_path.as_deref(),
-            rng: &mut rng,
+        let (canonical_sets, pd0_cookie) =
+            prepare_castle_team(&chosen.sets, &dex, &learnsets, ruleset)?;
+        let prepared_team = ChosenTeam {
+            id: chosen.id,
+            label: chosen.label,
+            sets: canonical_sets,
         };
 
-        log_diag(&format!(
-            "Game #{}: room={} tier={} team={} adaptive={} battle_iters={} preview_iters={} ruleset={}",
-            games_done + 1,
-            room_url,
-            canonical_tier,
-            chosen_team.label,
+        let session_cfg = SessionConfig {
+            ruleset,
+            search_c,
             adaptive_battle,
             battle_iters,
             preview_iters,
-            ruleset_id
-        ));
+            random_driver: args.random,
+            seed_pinned,
+            base_seed,
+            belief_prior: belief_prior.clone(),
+            pick_prior: pick_prior.clone(),
+        };
 
-        play_one_game(&mut ctx, games_done, &chosen_team, &pd0_cookie)?;
-        games_done += 1;
+        let ctx = GameCtx {
+            args: &args,
+            dex: &dex,
+            room_url: &room_url,
+            room_tag: &room_tag,
+            castle_log_root: castle_log_root.as_deref(),
+        };
+
+        let summary = play_one_game(
+            &ctx,
+            game_idx,
+            &prepared_team,
+            &pd0_cookie,
+            CastleSession::new(
+                args.name.clone(),
+                prepared_team.sets.clone(),
+                session_cfg,
+                meta_pool.clone(),
+                game_idx,
+            ),
+        )?;
+
+        match summary.outcome.as_str() {
+            "WIN" => wins += 1,
+            "LOSE" => losses += 1,
+            "DRAW" => draws += 1,
+            _ => {}
+        }
+
+        if args.games > 0 && game_idx >= args.games {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(3));
     }
 
+    diag(
+        &args,
+        &format!("session done: games={game_idx} W={wins} L={losses} D={draws}"),
+    );
     Ok(())
 }
 
-struct GameRunCtx<'a> {
+struct GameCtx<'a> {
     args: &'a CastleArgs,
-    dex: &'a nc2000_engine::dex::Dex,
-    meta_pool: &'a nc2000_bot::preview::MetaPool,
-    ruleset: Ruleset,
-    ruleset_id: String,
+    dex: &'a Dex,
     room_url: &'a str,
     room_tag: &'a str,
-    canonical_tier: &'a str,
-    adaptive_battle: bool,
-    battle_iters: u32,
-    preview_iters: u32,
-    search_c: f64,
-    seed_pinned: bool,
-    base_seed: u64,
-    belief_prior: Option<&'a Arc<BeliefPrior>>,
-    pick_prior: Option<&'a Arc<PickPrior>>,
-    pseudo: &'a Pseudonymizer,
-    log_dir: Option<&'a Path>,
-    opponent_db_path: Option<&'a Path>,
-    rng: &'a mut SmallRng,
+    castle_log_root: Option<&'a Path>,
 }
 
-impl<'a> GameRunCtx<'a> {
-    fn log(&self, msg: &str) {
-        if !self.args.quiet {
-            eprintln!("[castle:{}] {msg}", self.room_tag);
-        }
-    }
+struct GameSummary {
+    outcome: String,
+}
 
-    /// Independent per-decision seed (fixes fork HIGH-2 intra-game mixed-strategy correlation).
-    fn next_decision_seed(&self, game_idx: u64, decision_ordinal: u32, side: usize) -> u64 {
-        if !self.seed_pinned {
-            return os_entropy_u64();
-        }
-        let mut z = self
-            .base_seed
-            .wrapping_add(game_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            .wrapping_add((decision_ordinal as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
-            .wrapping_add((side as u64).wrapping_mul(0x94d0_49bb_1331_11eb));
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
+const MAX_POST_RETRIES: u32 = 3;
+const MAX_SELECT_RETRIES: u32 = 5;
 
-    fn adopt_host_lturn_if_p2(&mut self, my_side: usize, html: &str) {
-        if my_side != 1 || self.args.lturn != 0 {
-            return;
-        }
-        if let Some(detected) = parse_room_turn_limit(html) {
-            let new_id = ruleset_id_for_lturn(detected);
-            if new_id != self.ruleset_id {
-                if let Some(rs) = Ruleset::parse_id(&new_id) {
-                    self.log(&format!(
-                        "Detected host L_TURN={detected} as P2; switching ruleset {} -> {new_id}",
-                        self.ruleset_id
-                    ));
-                    self.ruleset = rs;
-                    self.ruleset_id = new_id;
-                }
-            }
-        }
-    }
+#[derive(Clone, Debug)]
+struct PendingPost {
+    submit_key: String,
+    action_type: String,
+    move_val: String,
+    now_val: String,
+    attempts: u32,
+}
 
-    fn log_anomaly(&self, match_id: &str, code: &str, detail: Value) {
-        let Some(dir) = self.log_dir else {
-            return;
-        };
-        let row = json!({
+fn log_anomaly(
+    ctx: &GameCtx,
+    match_id: &str,
+    kind: &str,
+    detail: &str,
+    raw_html: Option<&str>,
+) {
+    let Some(root) = ctx.castle_log_root else {
+        return;
+    };
+    let html_file = raw_html.and_then(|h| {
+        let name = format!("{match_id}-{kind}-{}.html", utc_now_file_stamp());
+        let p = root.join("html").join(&name);
+        write_text_atomic(&p, h).ok().map(|_| format!("html/{name}"))
+    });
+    let _ = append_jsonl(
+        &root.join("anomalies.jsonl"),
+        &json!({
+            "type": "anomaly",
             "ts": utc_now_iso(),
             "match_id": match_id,
-            "code": code,
+            "room": ctx.room_tag,
+            "kind": kind,
             "detail": detail,
-            "provenance": provenance("nc2000-bot-castle", "blind", &self.ruleset_id),
-        });
-        let _ = append_jsonl(&dir.join("anomalies.jsonl"), &row);
-    }
+            "html_file": html_file,
+        }),
+    );
 }
 
 fn play_one_game(
-    ctx: &mut GameRunCtx<'_>,
+    ctx: &GameCtx,
     game_idx: u64,
-    team: &ChosenTeam,
+    chosen_team: &ChosenTeam,
     pd0_cookie: &str,
-) -> Result<(), String> {
-    let mut http = PbsHttpClient::new();
-    http.set_cookie("PD0", pd0_cookie);
-    http.set_cookie("PBS", &format!("{}_{}", ctx.args.name, ctx.args.pass));
-
-    let mut opponent_db = ctx
-        .opponent_db_path
-        .map(load_opponent_db)
-        .unwrap_or_default();
-
+    mut session: CastleSession,
+) -> Result<GameSummary, String> {
     let match_id = format!(
-        "{}-{}-g{}",
+        "{}-{}-g{}-p{}",
         utc_now_file_stamp(),
         ctx.room_tag,
-        game_idx + 1
+        game_idx,
+        std::process::id()
     );
-    let decision_log_rel = format!("decisions/{match_id}.jsonl");
-    let decision_log_path = ctx.log_dir.map(|d| d.join(&decision_log_rel));
+    let decisions_rel = format!("decisions/{match_id}.jsonl");
+    let decisions_path = ctx.castle_log_root.map(|r| r.join(&decisions_rel));
+    let matches_path = ctx.castle_log_root.map(|r| r.join("matches.jsonl"));
 
-    let mut my_side: Option<usize> = None;
-    let mut foe_name: Option<String> = None;
-    let mut preview_sides: Option<[Vec<PreviewMonInfo>; 2]> = None;
-    let mut picked_roster_slots: Option<[usize; 3]> = None;
-    let mut seen_foe: Vec<SeenFoeMon> = Vec::new();
-    let mut decisions: u32 = 0;
-    let mut last_turn: u16 = 0;
-    let mut entered_room = false;
-    let mut entry_attempts: u32 = 0;
-    let mut entry_status_sent = false;
-    let mut host_wait_started: Option<Instant> = None;
-    let mut unknown_streak: u32 = 0;
+    let mut http = PbsHttpClient::new();
+    http.set_cookie_for_url(ctx.room_url, "PD0", pd0_cookie)?;
+    http.set_cookie_for_url(ctx.room_url, "PASS", &ctx.args.pass)?;
+    http.set_cookie_for_url(ctx.room_url, "NAME", &encode_euc_jp_percent(&ctx.args.name))?;
+
+    let mut entered = false;
+    let mut entry_emitted = false;
+    let mut entry_attempts = 0u32;
+    let mut match_started = false;
+    let mut waiting_since: Option<Instant> = None;
+    let mut joined_as_p2 = false;
     let mut last_submitted_key: Option<String> = None;
-    let mut pending_post_retry: Option<(String, String)> = None;
+    let mut pending_retry: Option<PendingPost> = None;
+    let mut preview_sent = false;
+    let mut select_attempts = 0u32;
+    let mut stale_title_resets = 0u32;
+    let mut decisions = 0u32;
+    let mut last_turn = 0u16;
+    let mut last_llog_html: Option<String> = None;
+    let mut unknown_streak = 0u32;
+    let mut error_streak = 0u32;
 
-    let report_entry = |ctx: &GameRunCtx<'_>, sent: &mut bool, status: &str, reason: &str| {
-        if *sent {
+    let mut emit_entry = |status: &str, reason: Option<&str>| {
+        if entry_emitted {
             return;
         }
-        *sent = true;
-        emit_event(
-            ctx.args.events_stdout,
-            &json!({
-                "event": "entry_status",
-                "status": status,
-                "reason": reason,
-                "room": ctx.room_tag,
-                "room_url": ctx.room_url,
-                "tier": ctx.canonical_tier,
-            }),
-        );
+        entry_emitted = true;
+        let mut ev = json!({
+            "event": "entry_status",
+            "status": status,
+            "room": ctx.room_tag,
+            "room_url": ctx.room_url,
+        });
+        if let Some(r) = reason {
+            ev["reason"] = json!(r);
+        }
+        emit_event(ctx.args.events_stdout, &ev);
     };
 
-    let finish_game = |ctx: &mut GameRunCtx<'_>,
-                       opponent_db: &mut observe::OpponentDb,
-                       outcome: &str,
+    let finish_game = |outcome: &str,
                        timed_out: bool,
-                       my_side: Option<usize>,
-                       foe_name: Option<&str>,
-                       preview_sides: Option<&[Vec<PreviewMonInfo>; 2]>,
-                       picked_roster_slots: Option<&[usize; 3]>,
-                       seen_foe: &[SeenFoeMon],
                        decisions: u32,
-                       last_turn: u16| {
-        let foe_token = foe_name
-            .map(|n| ctx.pseudo.token(n))
-            .unwrap_or_else(|| "p_unknown".to_string());
-        if let (Some(side), Some(ps)) = (my_side, preview_sides) {
-            let foe_side = 1 - side;
-            record_opponent_observation(opponent_db, &foe_token, &ps[foe_side], seen_foe, outcome);
-            if let Some(db_path) = ctx.opponent_db_path {
-                let _ = save_opponent_db(opponent_db, db_path);
+                       last_turn: u16,
+                       session: &CastleSession,
+                       last_llog: Option<&str>|
+     -> GameSummary {
+        let mut llog_file: Option<String> = None;
+        if let (Some(root), Some(html)) = (ctx.castle_log_root, last_llog) {
+            let name = format!("llog/{match_id}.html");
+            if write_text_atomic(&root.join(&name), html).is_ok() {
+                llog_file = Some(name);
             }
         }
-        if let Some(dir) = ctx.log_dir {
-            let row = json!({
-                "version": 2,
-                "type": "match",
-                "ts": utc_now_iso(),
-                "match_id": match_id,
-                "room": ctx.room_tag,
-                "tier": ctx.canonical_tier,
-                "side": my_side,
-                "foe_token": foe_token,
-                "team_id": team.id,
-                "team_label": team.label,
-                "own_team": normalize_set_nicknames(&team.sets),
-                "picked_roster_slots": picked_roster_slots,
-                "foe_roster": my_side.and_then(|s| preview_sides.map(|ps| &ps[1 - s])),
-                "seen_foe": seen_foe,
-                "outcome": outcome,
-                "timed_out": timed_out,
-                "turns": last_turn,
-                "decisions": decisions,
-                "decision_log": decision_log_rel,
-                "provenance": provenance("nc2000-bot-castle", "blind", &ctx.ruleset_id),
-            });
-            let _ = append_jsonl(&dir.join("matches.jsonl"), &row);
+        if let Some(mp) = &matches_path {
+            let _ = append_jsonl(
+                mp,
+                &json!({
+                    "type": "match",
+                    "ts": utc_now_iso(),
+                    "match_id": match_id,
+                    "room": ctx.room_tag,
+                    "outcome": outcome,
+                    "timed_out": timed_out,
+                    "turns": last_turn,
+                    "decisions": decisions,
+                    "side": session.my_side,
+                    "foe": session.foe_name,
+                    "team_id": chosen_team.id,
+                    "team_label": chosen_team.label,
+                    "own_team": chosen_team.sets,
+                    "seed": session.agent_seed(),
+                    "ruleset": session.ruleset().canonical_id(),
+                    "llog_file": llog_file,
+                    "provenance": provenance("nc2000-bot-castle", "blind", &session.ruleset().canonical_id()),
+                }),
+            );
         }
         emit_event(
             ctx.args.events_stdout,
@@ -529,931 +516,733 @@ fn play_one_game(
                 "decisions": decisions,
                 "turns": last_turn,
                 "timed_out": timed_out,
-                "foe_token": foe_token,
-                "log_file": decision_log_rel,
+                "foe": session.foe_name,
+                "log_file": decisions_rel,
             }),
         );
+        diag(
+            ctx.args,
+            &format!(
+                "game {game_idx} finished: outcome={outcome} turns={last_turn} decisions={decisions} timed_out={timed_out}"
+            ),
+        );
+        GameSummary {
+            outcome: outcome.to_string(),
+        }
     };
 
-    let poll_dur = Duration::from_millis(ctx.args.poll_ms.max(250));
+    let adopt_host_lturn = |html: &str, joined_as_p2: bool, session: &mut CastleSession| {
+        if joined_as_p2 && ctx.args.lturn == 0 {
+            if let Some(host_lturn) = parse_room_turn_limit(html) {
+                let target = castle_ruleset_for_lturn(host_lturn);
+                if target != session.ruleset() {
+                    session.set_ruleset(target);
+                    diag(
+                        ctx.args,
+                        &format!(
+                            "adopted host room L_TURN={host_lturn} -> ruleset={}",
+                            session.ruleset().canonical_id()
+                        ),
+                    );
+                }
+            }
+        }
+    };
+
+    let poll_dur = Duration::from_millis(ctx.args.poll_ms.max(500));
     let mut res = http.get(ctx.room_url)?;
 
     loop {
         let page = classify_page(&res, ctx.room_url);
-        if !matches!(page.kind, PageKind::Unknown) {
-            unknown_streak = 0;
-        }
-        if let Some(ref rec) = page.recovered_from {
-            ctx.log_anomaly(&match_id, "CONTINUATION_RECOVERED_PAGE", json!({ "from": rec }));
-        }
-
-        if entered_room
-            && !entry_status_sent
-            && matches!(
-                page.kind,
-                PageKind::WaitingEntry
-                    | PageKind::RedirectPdinput { .. }
-                    | PageKind::TeamPreviewCheck
-                    | PageKind::TeamPreviewSelect
-                    | PageKind::WaitingSelect
-                    | PageKind::SelectDone
-                    | PageKind::WaitingTurn
-                    | PageKind::BattleInput
-                    | PageKind::BattleChange
-                    | PageKind::BattleBatonn
-            )
-        {
-            report_entry(ctx, &mut entry_status_sent, "success", &format!("{:?}", page.kind));
+        if let Some(rec) = &page.recovered_from {
+            log_anomaly(ctx, &match_id, "PAGE_RECOVERY", rec, Some(&page.html));
         }
 
         match page.kind {
-            PageKind::Finished { ref reason } => {
-                if !entered_room && decisions == 0 && reason == "match_end_page" {
-                    res = http.get(&format!("{}?ACTION=TITLE", ctx.room_url))?;
+            PageKind::Finished { reason } => {
+                if !entered && decisions == 0 && reason == "match_end_page" && stale_title_resets < 2
+                {
+                    stale_title_resets += 1;
+                    let title_url = url_with_action(ctx.room_url, "TITLE")?;
+                    res = http.get(&title_url)?;
                     continue;
                 }
-                let mut result_html = page.html.clone();
-                if let Ok(llog_res) = http.get(&format!("{}?ACTION=LLOG", ctx.room_url)) {
-                    if !llog_res.html.is_empty() {
-                        if let (Some(side), Some(ps)) = (my_side, preview_sides.as_ref()) {
-                            let parsed_llog = parse_llog_html(&llog_res.html, ps);
-                            update_seen_foe(
-                                &mut seen_foe,
-                                &parsed_llog,
-                                1 - side,
-                                None,
-                                parsed_llog.turn,
-                                false,
-                            );
-                            last_turn = last_turn.max(parsed_llog.turn);
-                        }
-                        result_html.push('\n');
-                        result_html.push_str(&llog_res.html);
+                if !entered {
+                    emit_entry("failed", Some(&reason));
+                }
+                let final_llog =
+                    fetch_llog_with_retry(&mut http, ctx.room_url, session.preview.as_ref())
+                        .or_else(|| last_llog_html.clone());
+                let mut outcome = resolve_bot_outcome(
+                    &page.html,
+                    &ctx.args.name,
+                    session.foe_name.as_deref(),
+                );
+                if outcome == "END" {
+                    if let Some(ref lh) = final_llog {
+                        outcome =
+                            resolve_bot_outcome(lh, &ctx.args.name, session.foe_name.as_deref());
                     }
                 }
-                let outcome =
-                    resolve_bot_outcome(&result_html, &ctx.args.name, foe_name.as_deref());
-                ctx.log(&format!(
-                    "Game #{} finished ({outcome}) after {decisions} decisions.",
-                    game_idx + 1
-                ));
-                finish_game(
-                    ctx,
-                    &mut opponent_db,
+                return Ok(finish_game(
                     &outcome,
                     false,
-                    my_side,
-                    foe_name.as_deref(),
-                    preview_sides.as_ref(),
-                    picked_roster_slots.as_ref(),
-                    &seen_foe,
                     decisions,
                     last_turn,
-                );
-                if page.html.to_ascii_uppercase().contains("PS.CGI?ACTION=END") {
-                    let _ = http.get(&format!("{}?ACTION=END", ctx.room_url));
-                }
-                return Ok(());
+                    &session,
+                    final_llog.as_deref(),
+                ));
             }
-
             PageKind::RedirectOther { location } => {
+                if !same_origin(ctx.room_url, &location) {
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "CROSS_ORIGIN_REDIRECT",
+                        &format!("refusing redirect to `{location}`"),
+                        Some(&page.html),
+                    );
+                    return Err(format!(
+                        "refused cross-origin or non-HTTP redirect from `{}` to `{location}`",
+                        ctx.room_url
+                    ));
+                }
                 res = http.get(&location)?;
                 continue;
             }
-
             PageKind::Error { error_text } => {
-                if entered_room && !entry_status_sent {
-                    report_entry(ctx, &mut entry_status_sent, "failed", "pbs_error");
-                    ctx.log(&format!("PBS entry failed: {error_text}"));
-                    finish_game(
-                        ctx,
-                        &mut opponent_db,
-                        "ENTRY_FAILED",
+                error_streak += 1;
+                diag(ctx.args, &format!("PS.cgi ERROR ({error_streak}): {error_text}"));
+                log_anomaly(ctx, &match_id, "SERVER_ERROR", &error_text, Some(&page.html));
+                if !entered && error_text.contains("入室") {
+                    emit_entry("failed", Some("room_occupied"));
+                    return Ok(finish_game("FAILED", false, decisions, last_turn, &session, None));
+                }
+                if error_streak >= 10 {
+                    if !entered {
+                        emit_entry("failed", Some("server_error"));
+                    }
+                    return Ok(finish_game(
+                        "ERROR",
                         false,
-                        my_side,
-                        foe_name.as_deref(),
-                        preview_sides.as_ref(),
-                        picked_roster_slots.as_ref(),
-                        &seen_foe,
                         decisions,
                         last_turn,
-                    );
-                    return Ok(());
+                        &session,
+                        last_llog_html.as_deref(),
+                    ));
                 }
-                ctx.log(&format!("PBS ERROR page: {error_text}"));
-                ctx.log_anomaly(&match_id, "PBS_ERROR_PAGE", json!({ "error_text": error_text }));
                 std::thread::sleep(poll_dur);
                 res = http.get(ctx.room_url)?;
                 continue;
             }
-
-            PageKind::Entory {
-                p1_waiting,
-                p1_name,
-            } => {
-                if entered_room && decisions > 0 {
-                    let mut final_outcome = "END".to_string();
-                    if let Ok(llog_res) = http.get(&format!("{}?ACTION=LLOG", ctx.room_url)) {
-                        if !llog_res.html.is_empty() {
-                            if let (Some(side), Some(ps)) = (my_side, preview_sides.as_ref()) {
-                                let parsed_llog = parse_llog_html(&llog_res.html, ps);
-                                update_seen_foe(
-                                    &mut seen_foe,
-                                    &parsed_llog,
-                                    1 - side,
-                                    None,
-                                    parsed_llog.turn,
-                                    false,
-                                );
-                                last_turn = last_turn.max(parsed_llog.turn);
-                            }
-                            final_outcome = resolve_bot_outcome(
-                                &llog_res.html,
-                                &ctx.args.name,
-                                foe_name.as_deref(),
-                            );
-                        }
-                    }
-                    ctx.log(&format!(
-                        "Game #{} finished (room reset to ENTORY, outcome={final_outcome}) after {decisions} decisions.",
-                        game_idx + 1
-                    ));
-                    finish_game(
-                        ctx,
-                        &mut opponent_db,
-                        &final_outcome,
+            PageKind::Entory { p1_waiting, p1_name } => {
+                error_streak = 0;
+                unknown_streak = 0;
+                if entered {
+                    // Returned to empty entry screen after match ended.
+                    return Ok(finish_game(
+                        "END",
                         false,
-                        my_side,
-                        foe_name.as_deref(),
-                        preview_sides.as_ref(),
-                        picked_roster_slots.as_ref(),
-                        &seen_foe,
                         decisions,
                         last_turn,
+                        &session,
+                        last_llog_html.as_deref(),
+                    ));
+                }
+                if ctx.args.mode == "host" && p1_waiting {
+                    diag(
+                        ctx.args,
+                        &format!("room {} occupied (P1={:?}); cannot host", ctx.room_tag, p1_name),
                     );
-                    return Ok(());
+                    emit_entry("failed", Some("room_occupied"));
+                    return Ok(finish_game("OCCUPIED", false, 0, 0, &session, None));
+                }
+                if ctx.args.mode == "join" && !p1_waiting {
+                    std::thread::sleep(poll_dur);
+                    res = http.get(ctx.room_url)?;
+                    continue;
+                }
+                entry_attempts += 1;
+                if entry_attempts > 3 {
+                    emit_entry("failed", Some("entry_rejected"));
+                    return Ok(finish_game("FAILED", false, 0, 0, &session, None));
                 }
 
                 if p1_waiting {
-                    if ctx.args.mode == "host" {
-                        if ctx.args.events_stdout {
-                            report_entry(ctx, &mut entry_status_sent, "failed", "room_busy");
-                            ctx.log("PBS room is already occupied; entry rejected.");
-                            finish_game(
-                                ctx,
-                                &mut opponent_db,
-                                "ROOM_BUSY",
-                                false,
-                                None,
-                                p1_name.as_deref(),
-                                None,
-                                None,
-                                &[],
-                                0,
-                                0,
-                            );
-                            return Ok(());
-                        }
-                        ctx.log("P1 already in room; waiting (--mode host)...");
-                        std::thread::sleep(poll_dur);
-                        res = http.get(ctx.room_url)?;
-                        continue;
-                    }
-                    foe_name = p1_name.or(foe_name);
-                    if entered_room && decisions == 0 {
-                        if entry_attempts >= 3 {
-                            report_entry(ctx, &mut entry_status_sent, "failed", "entry_rejected");
-                            ctx.log("PBS P2 entry was rejected repeatedly; aborting cleanly.");
-                            finish_game(
-                                ctx,
-                                &mut opponent_db,
-                                "ENTRY_FAILED",
-                                false,
-                                my_side,
-                                foe_name.as_deref(),
-                                None,
-                                None,
-                                &[],
-                                0,
-                                0,
-                            );
-                            return Ok(());
-                        }
-                        std::thread::sleep(poll_dur);
-                    }
-                    ctx.log("Joining waiting P1 as P2...");
-                    my_side = Some(1);
-                    entered_room = true;
-                    entry_attempts += 1;
-                    res = match http.post_form(
+                    joined_as_p2 = true;
+                    adopt_host_lturn(&page.html, true, &mut session);
+                    diag(ctx.args, &format!("joining room {} as P2...", ctx.room_tag));
+                    res = http.post_form(
                         ctx.room_url,
                         &[
                             ("ACTION", "ENTORY"),
                             ("NAME", &ctx.args.name),
                             ("PASS", &ctx.args.pass),
+                            ("TEAM", "0"),
                         ],
-                        1,
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            ctx.log_anomaly(
-                                &match_id,
-                                "POST_RESPONSE_ERROR_RECOVERING",
-                                json!({ "action_type": "ENTORY_JOIN", "error": e }),
-                            );
-                            std::thread::sleep(poll_dur);
-                            http.get(ctx.room_url)?
-                        }
-                    };
-                    continue;
+                        2,
+                    )?;
                 } else {
-                    if ctx.args.mode == "join" {
-                        let start = *host_wait_started.get_or_insert_with(Instant::now);
-                        if ctx.args.host_timeout_sec > 0
-                            && start.elapsed() > Duration::from_secs(ctx.args.host_timeout_sec)
-                        {
-                            ctx.log("Join wait timeout reached.");
-                            finish_game(
-                                ctx,
-                                &mut opponent_db,
-                                "TIMEOUT",
-                                true,
-                                None,
-                                None,
-                                None,
-                                None,
-                                &[],
-                                0,
-                                0,
-                            );
-                            return Ok(());
-                        }
-                        std::thread::sleep(poll_dur);
-                        res = http.get(ctx.room_url)?;
-                        continue;
-                    }
-                    if entered_room && decisions == 0 {
-                        if entry_attempts >= 3 {
-                            report_entry(ctx, &mut entry_status_sent, "failed", "entry_rejected");
-                            ctx.log("PBS host entry returned empty ENTORY repeatedly; aborting cleanly.");
-                            finish_game(
-                                ctx,
-                                &mut opponent_db,
-                                "ENTRY_FAILED",
-                                false,
-                                my_side,
-                                None,
-                                None,
-                                None,
-                                &[],
-                                0,
-                                0,
-                            );
-                            return Ok(());
-                        }
-                        std::thread::sleep(poll_dur);
-                    }
-                    ctx.log("Entering empty room as P1 (host)...");
-                    my_side = Some(0);
-                    entered_room = true;
-                    entry_attempts += 1;
-                    host_wait_started.get_or_insert_with(Instant::now);
-                    let lturn_s = ctx.args.lturn.to_string();
-                    let tlimit_s = ctx.args.tlimit.to_string();
-                    res = match http.post_form(
+                    diag(ctx.args, &format!("hosting room {} as P1...", ctx.room_tag));
+                    let tlimit = ctx.args.tlimit.to_string();
+                    let lturn = ctx.args.lturn.to_string();
+                    res = http.post_form(
                         ctx.room_url,
                         &[
                             ("ACTION", "ENTORY"),
                             ("NAME", &ctx.args.name),
                             ("PASS", &ctx.args.pass),
                             ("MSG", &ctx.args.msg),
-                            ("L_TURN", &lturn_s),
-                            ("TLIMIT", &tlimit_s),
+                            ("TLIMIT", &tlimit),
+                            ("L_TURN", &lturn),
+                            ("TEAM", "0"),
                         ],
-                        1,
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            ctx.log_anomaly(
-                                &match_id,
-                                "POST_RESPONSE_ERROR_RECOVERING",
-                                json!({ "action_type": "ENTORY_HOST", "error": e }),
-                            );
-                            std::thread::sleep(poll_dur);
-                            http.get(ctx.room_url)?
-                        }
-                    };
-                    continue;
+                        2,
+                    )?;
                 }
-            }
-
-            PageKind::WaitingEntry => {
-                let start = *host_wait_started.get_or_insert_with(Instant::now);
-                if ctx.args.host_timeout_sec > 0
-                    && start.elapsed() > Duration::from_secs(ctx.args.host_timeout_sec)
-                {
-                    ctx.log(&format!(
-                        "Host wait timeout ({}s) reached with no challenger.",
-                        ctx.args.host_timeout_sec
-                    ));
-                    finish_game(
-                        ctx,
-                        &mut opponent_db,
-                        "TIMEOUT",
-                        true,
-                        my_side,
-                        None,
-                        None,
-                        None,
-                        &[],
-                        0,
-                        0,
-                    );
-                    return Ok(());
-                }
-                std::thread::sleep(poll_dur);
-                res = http.get(ctx.room_url)?;
                 continue;
             }
-
-            PageKind::RedirectPdinput { sim, .. } => {
-                ctx.log("Registering 6-mon party via PDINPUT.cgi...");
-                let sim_enc = encode_euc_jp_percent(&sim);
+            PageKind::RedirectPdinput { location, sim } => {
+                if !same_origin(ctx.room_url, &location) {
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "CROSS_ORIGIN_PDINPUT",
+                        &format!("refusing PDINPUT POST to `{location}`"),
+                        Some(&page.html),
+                    );
+                    return Err(format!(
+                        "refused cross-origin or non-HTTP PDINPUT redirect from `{}` to `{location}`",
+                        ctx.room_url
+                    ));
+                }
+                // Post directly to the resolved same-origin PDINPUT.cgi URL selecting saved
+                // party slot 1 (`PD0` cookie via `ACTION=RE&CBAN=1`).
+                let pdinput_post_url = Url::parse(&location)
+                    .map(|mut u| {
+                        u.set_query(None);
+                        u.set_fragment(None);
+                        u.to_string()
+                    })
+                    .unwrap_or_else(|_| location.clone());
+                diag(ctx.args, &format!("PDINPUT registration via {pdinput_post_url} (sim={sim})"));
                 let body = format!(
-                    "ACTION=RE&CBAN=1&PD=&sim={sim_enc}&CH=on&submit=%B7%E8%C4%EA"
+                    "ACTION=RE&CBAN=1&PD=&sim={}&CH=on&submit=%B7%E8%C4%EA",
+                    encode_euc_jp_percent(&sim)
                 );
-                let pd_res = http.post_raw("http://psense.lib.net/_/PDINPUT.cgi", &body, 3)?;
+                let pd_res = http.post_raw(&pdinput_post_url, &body, 3)?;
+                if !ctx.args.no_human_delay {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 if !pd_res.location.is_empty() {
-                    let next = Url::parse(ctx.room_url)
+                    let next = Url::parse(&pdinput_post_url)
                         .ok()
                         .and_then(|b| b.join(&pd_res.location).ok())
                         .map(|u| u.to_string())
-                        .unwrap_or(pd_res.location);
+                        .unwrap_or_else(|| pd_res.location.clone());
+                    if !same_origin(ctx.room_url, &next) {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "CROSS_ORIGIN_PDINPUT_RETURN",
+                            &format!("refusing PDINPUT return redirect to `{next}`"),
+                            Some(&pd_res.html),
+                        );
+                        return Err(format!(
+                            "refused cross-origin PDINPUT return redirect from `{}` to `{next}`",
+                            ctx.room_url
+                        ));
+                    }
                     res = http.get(&next)?;
                 } else {
                     res = http.get(ctx.room_url)?;
                 }
                 continue;
             }
-
-            PageKind::TeamPreviewCheck => {
-                let parsed = parse_team_preview_html(&page.html);
-                let side = if parsed.p1_name == ctx.args.name && parsed.p2_name != ctx.args.name {
-                    0
-                } else if parsed.p2_name == ctx.args.name && parsed.p1_name != ctx.args.name {
-                    1
-                } else if let Some(s) = my_side {
-                    s
-                } else {
-                    let own_ids: Vec<String> = team.sets.iter().map(|s| toid(&s.species)).collect();
-                    let p1_ids: Vec<String> =
-                        parsed.p1_mons.iter().map(|m| m.species_id.clone()).collect();
-                    if p1_ids == own_ids { 0 } else { 1 }
-                };
-                my_side = Some(side);
-                ctx.adopt_host_lturn_if_p2(side, &page.html);
-                let foe_side = 1 - side;
-                let detected_foe = if side == 0 {
-                    parsed.p2_name.clone()
-                } else {
-                    parsed.p1_name.clone()
-                };
-                if !detected_foe.is_empty() {
-                    foe_name = Some(detected_foe);
+            PageKind::WaitingEntry => {
+                error_streak = 0;
+                unknown_streak = 0;
+                if !entered {
+                    entered = true;
+                    waiting_since = Some(Instant::now());
+                    diag(ctx.args, &format!("entered room {}; waiting for opponent...", ctx.room_tag));
+                    emit_entry("success", None);
                 }
-                let foe_token = foe_name
-                    .as_deref()
-                    .map(|n| ctx.pseudo.token(n))
-                    .unwrap_or_else(|| "p_unknown".to_string());
-
-                let ps_arr = [parsed.p1_mons, parsed.p2_mons];
-                seen_foe = ps_arr[foe_side]
-                    .iter()
-                    .map(SeenFoeMon::from_preview)
-                    .collect();
-
-                emit_event(
-                    ctx.args.events_stdout,
-                    &json!({
-                        "event": "match_start",
-                        "match_id": match_id,
-                        "side": side,
-                        "foe_token": foe_token,
-                        "tier": ctx.canonical_tier,
-                        "team_id": team.id,
-                    }),
-                );
-
-                let spec = build_position_spec(
-                    side,
-                    0,
-                    &ctx.ruleset_id,
-                    &team.sets,
-                    &ps_arr,
-                    None,
-                    None,
-                    None,
-                    None,
-                    &seen_foe,
-                    false,
-                    false,
-                );
-
-                let t0 = Instant::now();
-                let mut choice_str: Option<String> = None;
-                let mut root_policy: Option<Value> = None;
-                let mut belief_info: Option<Value> = None;
-                let mut done_iters = 0u32;
-
-                if !ctx.args.random {
-                    let cfg = RmConfig {
-                        c: ctx.search_c,
-                        ..RmConfig::default()
-                    };
-                    let seed = ctx.next_decision_seed(game_idx, decisions + 1, side);
-                    let mut agent = ProtocolAgent::new_with_ruleset(
-                        ctx.dex,
-                        side,
-                        ctx.meta_pool.clone(),
-                        cfg,
-                        seed,
-                        ctx.ruleset,
-                    );
-                    agent.set_own_team(team.sets.clone());
-                    if let Some(p) = ctx.belief_prior {
-                        agent.set_belief_prior(Arc::clone(p));
-                    }
-                    if let Some(p) = ctx.pick_prior {
-                        agent.set_pick_prior(Arc::clone(p));
-                    }
-                    match agent.set_position(ctx.dex, &spec) {
-                        Ok(()) => match agent.step(ctx.dex, ctx.preview_iters) {
-                            Ok(n) => {
-                                done_iters = n;
-                                choice_str = agent.best(ctx.dex);
-                                root_policy =
-                                    serde_json::from_str(&agent.root_policy(ctx.dex)).ok();
-                                belief_info = serde_json::from_str(&agent.belief_info()).ok();
-                            }
-                            Err(e) => {
-                                ctx.log_anomaly(
-                                    &match_id,
-                                    "PREVIEW_STEP_ERROR",
-                                    json!({ "error": e }),
-                                );
-                            }
-                        },
-                        Err(e) => {
-                            ctx.log_anomaly(
-                                &match_id,
-                                "PREVIEW_SET_POSITION_ERROR",
-                                json!({ "error": e }),
+                if ctx.args.host_timeout_sec > 0 {
+                    if let Some(since) = waiting_since {
+                        if since.elapsed().as_secs() >= ctx.args.host_timeout_sec {
+                            diag(ctx.args, "host wait timeout; leaving room...");
+                            let _ = http.post_form(
+                                ctx.room_url,
+                                &[
+                                    ("ACTION", "TAIJOU"),
+                                    ("NAME", &ctx.args.name),
+                                    ("PASS", &ctx.args.pass),
+                                ],
+                                2,
                             );
+                            return Ok(finish_game("TIMEOUT", true, 0, 0, &session, None));
                         }
                     }
                 }
-                let think_ms = t0.elapsed().as_millis() as u64;
-
-                let picked = parse_or_fallback_preview_pick(
-                    choice_str.as_deref(),
-                    &team.sets,
-                    ctx.args.random,
-                    ctx.rng,
-                );
-                picked_roster_slots = Some(picked);
-                preview_sides = Some(ps_arr);
-                decisions += 1;
-
-                ctx.log(&format!(
-                    "Preview pick: lead=#{} bench=#{},#{} (choice={:?}, {}ms, {} iters)",
-                    picked[0] + 1,
-                    picked[1] + 1,
-                    picked[2] + 1,
-                    choice_str,
-                    think_ms,
-                    done_iters
-                ));
-
-                if let Some(path) = &decision_log_path {
-                    let row = json!({
-                        "version": 2,
-                        "type": "decision",
-                        "ts": utc_now_iso(),
-                        "match_id": match_id,
-                        "decision": decisions,
-                        "phase": "preview",
-                        "turn": 0,
-                        "side": side,
-                        "foe_token": foe_token,
-                        "tier": ctx.canonical_tier,
-                        "iterations": done_iters,
-                        "think_ms": think_ms,
-                        "choice": choice_str,
-                        "picked_roster_slots": picked,
-                        "root_policy": root_policy,
-                        "belief_info": belief_info,
-                        "position_spec": spec,
-                        "provenance": provenance("nc2000-bot-castle", "blind", &ctx.ruleset_id),
-                    });
-                    let _ = append_jsonl(path, &row);
-                }
-
-                let sente = (picked[0] + 1).to_string();
-                let p1_key = format!("P{}", picked[1] + 1);
-                let p2_key = format!("P{}", picked[2] + 1);
-                res = match http.post_form(
-                    ctx.room_url,
-                    &[
-                        ("ACTION", "CHECK"),
-                        ("SENTE", &sente),
-                        (&p1_key, "1"),
-                        (&p2_key, "1"),
-                    ],
-                    1,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        ctx.log_anomaly(
-                            &match_id,
-                            "POST_RESPONSE_ERROR_RECOVERING",
-                            json!({ "action_type": "CHECK", "error": e }),
-                        );
-                        std::thread::sleep(poll_dur);
-                        http.get(ctx.room_url)?
-                    }
-                };
-                continue;
-            }
-
-            PageKind::TeamPreviewSelect => {
-                let picked = picked_roster_slots.unwrap_or([0, 1, 2]);
-                let sente = (picked[0] + 1).to_string();
-                let p1_key = format!("P{}", picked[1] + 1);
-                let p2_key = format!("P{}", picked[2] + 1);
-                res = match http.post_form(
-                    ctx.room_url,
-                    &[
-                        ("ACTION", "SELECT"),
-                        ("SENTE", &sente),
-                        (&p1_key, "1"),
-                        (&p2_key, "1"),
-                    ],
-                    1,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        ctx.log_anomaly(
-                            &match_id,
-                            "POST_RESPONSE_ERROR_RECOVERING",
-                            json!({ "action_type": "SELECT", "error": e }),
-                        );
-                        std::thread::sleep(poll_dur);
-                        http.get(ctx.room_url)?
-                    }
-                };
-                continue;
-            }
-
-            PageKind::WaitingSelect | PageKind::WaitingTurn => {
                 std::thread::sleep(poll_dur);
                 res = http.get(ctx.room_url)?;
                 continue;
             }
+            PageKind::TeamPreviewCheck => {
+                error_streak = 0;
+                unknown_streak = 0;
+                if !entered {
+                    entered = true;
+                    emit_entry("success", None);
+                }
+                adopt_host_lturn(&page.html, joined_as_p2, &mut session);
 
-            PageKind::SelectDone => {
+                let started = Instant::now();
+                let picked = if let Some(prev_pick) = session.picked {
+                    // Retry after transient CHECK POST error: reuse exact prior decision!
+                    prev_pick
+                } else {
+                    let dec = session.decide_preview(ctx.dex, &page.html)?;
+                    if !match_started {
+                        match_started = true;
+                        emit_event(
+                            ctx.args.events_stdout,
+                            &json!({
+                                "event": "match_start",
+                                "match_id": match_id,
+                                "side": dec.my_side,
+                                "foe": dec.foe_name,
+                                "team_id": chosen_team.id,
+                            }),
+                        );
+                    }
+                    decisions += 1;
+                    if let Some(fb) = &dec.fallback {
+                        log_anomaly(ctx, &match_id, "PREVIEW_FALLBACK", fb, Some(&page.html));
+                    }
+                    if let Some(dp) = &decisions_path {
+                        let _ = append_jsonl(
+                            dp,
+                            &json!({
+                                "type": "decision",
+                                "phase": "preview",
+                                "ts": utc_now_iso(),
+                                "match_id": match_id,
+                                "turn": 0,
+                                "side": dec.my_side,
+                                "foe": dec.foe_name,
+                                "picked": dec.picked,
+                                "agent_choice": dec.agent_choice,
+                                "iterations": dec.iterations,
+                                "think_ms": dec.think_ms,
+                                "root_policy": dec.root_policy,
+                                "belief_info": dec.belief_info,
+                                "fallback": dec.fallback,
+                                "ruleset": session.ruleset().canonical_id(),
+                            }),
+                        );
+                    }
+                    diag(
+                        ctx.args,
+                        &format!(
+                            "preview vs {}: pick {:?} ({} iters, {} ms)",
+                            dec.foe_name, dec.picked, dec.iterations, dec.think_ms
+                        ),
+                    );
+                    dec.picked
+                };
+
+                human_delay(ctx.args.no_human_delay, started, 800);
+                match http.post_form(
+                    ctx.room_url,
+                    &[
+                        ("ACTION", "CHECK"),
+                        ("NAME", &ctx.args.name),
+                        ("PASS", &ctx.args.pass),
+                    ],
+                    1,
+                ) {
+                    Ok(r) => res = r,
+                    Err(e) => {
+                        log_anomaly(ctx, &match_id, "CHECK_POST_ERROR", &e, None);
+                        std::thread::sleep(poll_dur);
+                        res = http.get(ctx.room_url)?;
+                    }
+                }
+                let _ = picked;
+                continue;
+            }
+            PageKind::TeamPreviewSelect => {
+                error_streak = 0;
+                unknown_streak = 0;
+                if !entered {
+                    entered = true;
+                    emit_entry("success", None);
+                }
+                let picked = match session.picked {
+                    Some(p) => p,
+                    None => session::first_legal_pick(&session.own_sets)?,
+                };
+                if !preview_sent {
+                    select_attempts += 1;
+                    if select_attempts > MAX_SELECT_RETRIES {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "SELECT_REJECTED_MAX",
+                            &format!("attempts={select_attempts}"),
+                            Some(&page.html),
+                        );
+                        return Ok(finish_game(
+                            "ERROR",
+                            false,
+                            decisions,
+                            last_turn,
+                            &session,
+                            last_llog_html.as_deref(),
+                        ));
+                    }
+                    let s0 = (picked[0] + 1).to_string();
+                    let s1 = (picked[1] + 1).to_string();
+                    let s2 = (picked[2] + 1).to_string();
+                    match http.post_form(
+                        ctx.room_url,
+                        &[
+                            ("ACTION", "SELECT"),
+                            ("NAME", &ctx.args.name),
+                            ("PASS", &ctx.args.pass),
+                            ("SENTE", &s0),
+                            ("P1", &s1),
+                            ("P2", &s2),
+                        ],
+                        1,
+                    ) {
+                        Ok(r) => {
+                            let post_page = classify_page(&r, ctx.room_url);
+                            match post_page.kind {
+                                PageKind::Error { ref error_text } => {
+                                    log_anomaly(
+                                        ctx,
+                                        &match_id,
+                                        "SELECT_POST_REJECTED",
+                                        error_text,
+                                        Some(&r.html),
+                                    );
+                                    std::thread::sleep(poll_dur);
+                                    res = http.get(ctx.room_url)?;
+                                }
+                                PageKind::TeamPreviewSelect => {
+                                    log_anomaly(
+                                        ctx,
+                                        &match_id,
+                                        "SELECT_UNCONSUMED",
+                                        &format!("attempt={select_attempts}"),
+                                        Some(&r.html),
+                                    );
+                                    std::thread::sleep(poll_dur);
+                                    res = http.get(ctx.room_url)?;
+                                }
+                                PageKind::RedirectOther { .. } => {
+                                    // Follow the redirect before deciding whether SELECT was consumed;
+                                    // if it bounces back to SELECT, keep `preview_sent = false` to retry.
+                                    res = r;
+                                }
+                                _ => {
+                                    preview_sent = true;
+                                    res = r;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log_anomaly(ctx, &match_id, "SELECT_POST_ERROR", &e, None);
+                            std::thread::sleep(poll_dur);
+                            res = http.get(ctx.room_url)?;
+                        }
+                    }
+                } else {
+                    std::thread::sleep(poll_dur);
+                    res = http.get(ctx.room_url)?;
+                }
+                continue;
+            }
+            PageKind::WaitingSelect | PageKind::SelectDone | PageKind::WaitingTurn => {
+                error_streak = 0;
+                unknown_streak = 0;
+                std::thread::sleep(poll_dur);
                 res = http.get(ctx.room_url)?;
                 continue;
             }
-
             PageKind::BattleInput | PageKind::BattleChange | PageKind::BattleBatonn => {
-                entered_room = true;
-                let is_baton = matches!(page.kind, PageKind::BattleBatonn);
-                let is_force_switch = !matches!(page.kind, PageKind::BattleInput);
-                let action_type = if is_baton {
-                    "BATONN"
-                } else if is_force_switch {
-                    "CHANGE"
-                } else {
-                    "INPUT"
-                };
+                error_streak = 0;
+                unknown_streak = 0;
+                if !entered {
+                    entered = true;
+                    emit_entry("success", None);
+                }
 
+                let (phase, action_type) = match page.kind {
+                    PageKind::BattleBatonn => (TurnPhase::Batonn, "BATONN"),
+                    PageKind::BattleChange => (TurnPhase::Change, "CHANGE"),
+                    _ => (TurnPhase::Input, "INPUT"),
+                };
                 let bt = parse_battle_turn_html(&page.html);
-                let opt_sig: String = bt
-                    .options
-                    .iter()
-                    .map(|o| format!("{}={}", o.value, o.label))
-                    .collect::<Vec<_>>()
-                    .join("|");
+                let opt_sig = options_signature(&bt.options);
                 let submit_key = format!("{action_type}:{}:{opt_sig}", bt.now_val);
+
+                // Already acknowledged this exact turn/form state: just poll.
                 if last_submitted_key.as_deref() == Some(submit_key.as_str()) {
-                    // Guard against duplicate submission if Castle hasn't flipped the page yet,
-                    // while still allowing a fresh same-turn CHANGE (e.g., Spikes KO) whose
-                    // option list/HP has changed.
                     std::thread::sleep(poll_dur);
                     res = http.get(ctx.room_url)?;
                     continue;
                 }
-                if let Some((retry_key, retry_val)) = pending_post_retry.take() {
-                    if retry_key == submit_key {
-                        last_submitted_key = Some(submit_key);
-                        res = match http.post_form(
+
+                // If prior POST failed or was rejected and GET still shows the exact same form,
+                // retry up to MAX_POST_RETRIES before failing/falling back safely.
+                if let Some(mut pending) = pending_retry.take() {
+                    if pending.submit_key == submit_key {
+                        if pending.attempts >= MAX_POST_RETRIES {
+                            log_anomaly(
+                                ctx,
+                                &match_id,
+                                "POST_RETRY_EXHAUSTED",
+                                &format!(
+                                    "action={} MOVE={} NOW={} attempts={}",
+                                    pending.action_type,
+                                    pending.move_val,
+                                    pending.now_val,
+                                    pending.attempts
+                                ),
+                                Some(&page.html),
+                            );
+                            return Ok(finish_game(
+                                "ERROR",
+                                false,
+                                decisions,
+                                last_turn,
+                                &session,
+                                last_llog_html.as_deref(),
+                            ));
+                        }
+                        pending.attempts += 1;
+                        diag(
+                            ctx.args,
+                            &format!(
+                                "retrying ({}/{}) {} MOVE={} NOW={}",
+                                pending.attempts,
+                                MAX_POST_RETRIES,
+                                pending.action_type,
+                                pending.move_val,
+                                pending.now_val
+                            ),
+                        );
+                        match http.post_form(
                             ctx.room_url,
                             &[
-                                ("ACTION", action_type),
-                                ("MOVE", &retry_val),
-                                ("NOW", &bt.now_val),
+                                ("ACTION", &pending.action_type),
+                                ("NAME", &ctx.args.name),
+                                ("PASS", &ctx.args.pass),
+                                ("MOVE", &pending.move_val),
+                                ("NOW", &pending.now_val),
                             ],
                             1,
                         ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                ctx.log_anomaly(
-                                    &match_id,
-                                    "POST_RETRY_ERROR_RECOVERING",
-                                    json!({
-                                        "action_type": action_type,
-                                        "submitted_value": retry_val,
-                                        "error": e,
-                                    }),
-                                );
-                                std::thread::sleep(poll_dur);
-                                http.get(ctx.room_url)?
+                            Ok(r) => {
+                                if post_was_accepted(&r, ctx.room_url, &pending.submit_key) {
+                                    last_submitted_key = Some(pending.submit_key);
+                                    res = r;
+                                } else {
+                                    log_anomaly(
+                                        ctx,
+                                        &match_id,
+                                        "POST_RETRY_REJECTED",
+                                        &format!(
+                                            "attempt={} key={}",
+                                            pending.attempts, pending.submit_key
+                                        ),
+                                        Some(&r.html),
+                                    );
+                                    pending_retry = Some(pending);
+                                    std::thread::sleep(poll_dur);
+                                    res = http.get(ctx.room_url)?;
+                                }
+                                continue;
                             }
-                        };
-                        continue;
+                            Err(e) => {
+                                log_anomaly(ctx, &match_id, "POST_RETRY_ERROR", &e, None);
+                                pending_retry = Some(pending);
+                                std::thread::sleep(poll_dur);
+                                res = http.get(ctx.room_url)?;
+                                continue;
+                            }
+                        }
                     }
                 }
 
-                let raw_now: u16 = bt.now_val.parse().unwrap_or(0);
-                let turn_num = raw_now.saturating_add(1);
+                let turn_num = bt.now_val.parse::<u16>().unwrap_or(0).saturating_add(1);
                 last_turn = last_turn.max(turn_num);
 
-                // Fetch companion PDAT + LLOG
-                let pdat_res = http.get(&format!("{}?ACTION=PDAT", ctx.room_url)).ok();
-                let llog_res = http.get(&format!("{}?ACTION=LLOG", ctx.room_url)).ok();
-                let parsed_pdat = pdat_res.as_ref().map(|r| parse_pdat_html(&r.html));
-
-                let side = my_side.unwrap_or(0);
-                let foe_side = 1 - side;
-                let picked = picked_roster_slots.unwrap_or([0, 1, 2]);
-                let foe_token = foe_name
-                    .as_deref()
-                    .map(|n| ctx.pseudo.token(n))
-                    .unwrap_or_else(|| "p_unknown".to_string());
-
-                let mut parsed_llog = preview_sides.as_ref().map(|ps| {
-                    let html_str = llog_res.as_ref().map(|r| r.html.as_str()).unwrap_or("");
-                    let mut st = parse_llog_html(html_str, ps);
-                    if !is_force_switch {
-                        advance_llog_to_turn(&mut st, turn_num);
-                    }
-                    st
-                });
-
-                if let Some(ref llog_st) = parsed_llog {
-                    update_seen_foe(
-                        &mut seen_foe,
-                        llog_st,
-                        foe_side,
-                        Some(&bt),
-                        turn_num,
-                        is_force_switch,
-                    );
-                }
-
-                let t0 = Instant::now();
-                let mut best_choice: Option<String> = None;
-                let mut root_policy: Option<Value> = None;
-                let mut belief_info: Option<Value> = None;
-                let mut done_iters = 0u32;
-                let mut spec_opt = None;
-
-                if let Some(ps_arr) = preview_sides.as_ref() {
-                    let spec = build_position_spec(
-                        side,
-                        turn_num,
-                        &ctx.ruleset_id,
-                        &team.sets,
-                        ps_arr,
-                        Some(&picked),
-                        Some(&bt),
-                        parsed_pdat.as_ref(),
-                        parsed_llog.as_ref(),
-                        &seen_foe,
-                        is_force_switch,
-                        is_baton,
-                    );
-
-                    // Skip search if there is only 1 playable option (including forced `Value="A"` auto-move)
-                    let playable_count = bt
-                        .options
-                        .iter()
-                        .filter(|o| match o.kind {
-                            OptionKind::Move => o.pp.map(|p| p > 0).unwrap_or(true),
-                            OptionKind::Switch => o.hp.map(|h| h > 0).unwrap_or(true),
-                            OptionKind::Auto | OptionKind::Other => true,
-                        })
-                        .count();
-
-                    if !ctx.args.random && playable_count > 1 {
-                        let cfg = RmConfig {
-                            c: ctx.search_c,
-                            ..RmConfig::default()
-                        };
-                        let seed = ctx.next_decision_seed(game_idx, decisions + 1, side);
-                        let mut agent = ProtocolAgent::new_with_ruleset(
-                            ctx.dex,
-                            side,
-                            ctx.meta_pool.clone(),
-                            cfg,
-                            seed,
-                            ctx.ruleset,
-                        );
-                        agent.set_own_team(team.sets.clone());
-                        if let Some(p) = ctx.belief_prior {
-                            agent.set_belief_prior(Arc::clone(p));
-                        }
-                        if let Some(p) = ctx.pick_prior {
-                            agent.set_pick_prior(Arc::clone(p));
-                        }
-                        match agent.set_position(ctx.dex, &spec) {
-                            Ok(()) => {
-                                let step_res = if ctx.adaptive_battle {
-                                    agent.step_adaptive_battle(ctx.dex, ctx.battle_iters)
-                                } else {
-                                    agent.step(ctx.dex, ctx.battle_iters)
-                                };
-                                match step_res {
-                                    Ok(n) => {
-                                        done_iters = n;
-                                        best_choice = agent.best(ctx.dex);
-                                        root_policy =
-                                            serde_json::from_str(&agent.root_policy(ctx.dex)).ok();
-                                        belief_info =
-                                            serde_json::from_str(&agent.belief_info()).ok();
-                                    }
-                                    Err(e) => {
-                                        ctx.log_anomaly(
-                                            &match_id,
-                                            "BATTLE_STEP_ERROR",
-                                            json!({ "turn": turn_num, "error": e }),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                // Continuation-on-error: record redacted diagnostic and continue with current-form legal fallback
-                                let redacted = ctx.pseudo.redact_text(
-                                    &page.html,
-                                    &[
-                                        ctx.args.name.as_str(),
-                                        foe_name.as_deref().unwrap_or(""),
-                                    ],
-                                );
-                                ctx.log_anomaly(
-                                    &match_id,
-                                    "SET_POSITION_FALLBACK",
-                                    json!({
-                                        "turn": turn_num,
-                                        "action_type": action_type,
-                                        "error": e,
-                                        "redacted_html_len": redacted.len(),
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                    spec_opt = Some(spec);
-                }
-
-                let resolved = if let Some(ref spec) = spec_opt {
-                    resolve_legal_pbs_option(
-                        best_choice.as_deref(),
-                        root_policy.as_ref(),
-                        spec,
-                        &picked,
-                        &bt.options,
-                        &team.sets,
-                        ctx.args.random,
-                        ctx.rng,
-                    )
+                // Fetch companion PDAT + LLOG via URL query APIs (NEVER pass "" on failure!).
+                let pdat_res = url_with_action(ctx.room_url, "PDAT")
+                    .ok()
+                    .and_then(|u| http.get(&u).ok())
+                    .map(|r| parse_pdat_html(&r.html));
+                let llog_html =
+                    fetch_llog_with_retry(&mut http, ctx.room_url, session.preview.as_ref());
+                if let Some(ref lh) = llog_html {
+                    last_llog_html = Some(lh.clone());
                 } else {
-                    let first = bt
-                        .options
-                        .first()
-                        .map(|o| o.value.clone())
-                        .unwrap_or_else(|| "W1".to_string());
-                    observe::ResolvedOption {
-                        value: first,
-                        mapping_path: "no-preview-fallback".to_string(),
-                        matched_action: None,
-                    }
-                };
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "LLOG_FETCH_FAILED",
+                        &format!("turn={turn_num} action={action_type}"),
+                        None,
+                    );
+                }
 
-                let think_ms = t0.elapsed().as_millis() as u64;
+                let started = Instant::now();
+                let dec = session.decide_turn(
+                    ctx.dex,
+                    &bt,
+                    pdat_res.as_ref(),
+                    llog_html.as_deref(),
+                    phase,
+                )?;
                 decisions += 1;
 
-                if !ctx.args.no_human_delay && think_ms < 400 {
-                    std::thread::sleep(Duration::from_millis(400 - think_ms));
+                if let Some(fb) = &dec.fallback {
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "TURN_FALLBACK",
+                        &format!("turn={turn_num} action={action_type} reason={fb}"),
+                        llog_html.as_deref().or(Some(&page.html)),
+                    );
+                }
+                if !dec.unrecognized_llog_lines.is_empty() {
+                    log_anomaly(
+                        ctx,
+                        &match_id,
+                        "UNRECOGNIZED_LLOG_LINE",
+                        &dec.unrecognized_llog_lines.join(" | "),
+                        llog_html.as_deref(),
+                    );
                 }
 
-                ctx.log(&format!(
-                    "T{turn_num} {action_type}: move={} path={} best={:?} ({}ms, {} iters)",
-                    resolved.value, resolved.mapping_path, best_choice, think_ms, done_iters
-                ));
-
-                if let Some(path) = &decision_log_path {
-                    let row = json!({
-                        "version": 2,
-                        "type": "decision",
-                        "ts": utc_now_iso(),
-                        "match_id": match_id,
-                        "decision": decisions,
-                        "phase": action_type,
-                        "turn": turn_num,
-                        "now_val": bt.now_val,
-                        "side": side,
-                        "foe_token": foe_token,
-                        "tier": ctx.canonical_tier,
-                        "iterations": done_iters,
-                        "think_ms": think_ms,
-                        "best_choice": best_choice,
-                        "submitted_value": resolved.value,
-                        "mapping_path": resolved.mapping_path,
-                        "matched_action": resolved.matched_action,
-                        "options": bt.options,
-                        "root_policy": root_policy,
-                        "belief_info": belief_info,
-                        "position_spec": spec_opt,
-                        "pdat_foe_remaining": parsed_pdat.as_ref().and_then(|p| p.foe_remaining),
-                        "llog_unrecognized": parsed_llog.as_ref().map(|l| l.unrecognized_count).unwrap_or(0),
-                        "provenance": provenance("nc2000-bot-castle", "blind", &ctx.ruleset_id),
-                    });
-                    let _ = append_jsonl(path, &row);
+                if let Some(dp) = &decisions_path {
+                    let _ = append_jsonl(
+                        dp,
+                        &json!({
+                            "type": "decision",
+                            "phase": action_type.to_ascii_lowercase(),
+                            "ts": utc_now_iso(),
+                            "match_id": match_id,
+                            "turn": turn_num,
+                            "now": bt.now_val,
+                            "side": session.my_side,
+                            "foe": session.foe_name,
+                            "submitted": dec.form_value,
+                            "resolution": dec.resolution,
+                            "agent_choice": dec.agent_choice,
+                            "iterations": dec.iterations,
+                            "think_ms": dec.think_ms,
+                            "protocol_rebuilt": dec.protocol_rebuilt,
+                            "protocol_delta": dec.protocol_delta,
+                            "request": dec.request_json,
+                            "legal_options": legal_options_json(&bt.options),
+                            "root_policy": dec.root_policy,
+                            "belief_info": dec.belief_info,
+                            "fallback": dec.fallback,
+                            "unrecognized_llog_lines": dec.unrecognized_llog_lines,
+                            "ruleset": session.ruleset().canonical_id(),
+                        }),
+                    );
                 }
 
-                let _ = parsed_llog.take();
-                res = match http.post_form(
+                diag(
+                    ctx.args,
+                    &format!(
+                        "T{turn_num} ({action_type}): {} [{}] choice={:?} ({} iters, {} ms)",
+                        dec.form_value,
+                        dec.resolution,
+                        dec.agent_choice,
+                        dec.iterations,
+                        dec.think_ms
+                    ),
+                );
+
+                human_delay(ctx.args.no_human_delay, started, 600);
+                match http.post_form(
                     ctx.room_url,
                     &[
                         ("ACTION", action_type),
-                        ("MOVE", &resolved.value),
+                        ("NAME", &ctx.args.name),
+                        ("PASS", &ctx.args.pass),
+                        ("MOVE", &dec.form_value),
                         ("NOW", &bt.now_val),
                     ],
                     1,
                 ) {
                     Ok(r) => {
-                        last_submitted_key = Some(submit_key);
-                        pending_post_retry = None;
-                        r
+                        if post_was_accepted(&r, ctx.room_url, &submit_key) {
+                            last_submitted_key = Some(submit_key);
+                            res = r;
+                        } else {
+                            log_anomaly(
+                                ctx,
+                                &match_id,
+                                "POST_REJECTED",
+                                &format!("key={submit_key} status={}", r.status_code),
+                                Some(&r.html),
+                            );
+                            pending_retry = Some(PendingPost {
+                                submit_key,
+                                action_type: action_type.to_string(),
+                                move_val: dec.form_value,
+                                now_val: bt.now_val,
+                                attempts: 1,
+                            });
+                            std::thread::sleep(poll_dur);
+                            res = http.get(ctx.room_url)?;
+                        }
                     }
                     Err(e) => {
-                        ctx.log_anomaly(
-                            &match_id,
-                            "POST_RESPONSE_ERROR_RECOVERING",
-                            json!({
-                                "turn": turn_num,
-                                "action_type": action_type,
-                                "submitted_value": resolved.value,
-                                "error": e,
-                            }),
-                        );
-                        ctx.log(&format!(
-                            "POST {action_type} response error ({e}); re-fetching room state via GET."
-                        ));
-                        // Cache the exact submitted value for at most 1 retry if re-GET proves the
-                        // server still serves the exact same actionable form (never re-search).
-                        pending_post_retry = Some((submit_key, resolved.value.clone()));
+                        log_anomaly(ctx, &match_id, "POST_ERROR", &e, None);
+                        pending_retry = Some(PendingPost {
+                            submit_key,
+                            action_type: action_type.to_string(),
+                            move_val: dec.form_value,
+                            now_val: bt.now_val,
+                            attempts: 1,
+                        });
                         std::thread::sleep(poll_dur);
-                        http.get(ctx.room_url)?
+                        res = http.get(ctx.room_url)?;
                     }
-                };
+                }
                 continue;
             }
-
             PageKind::Unknown => {
                 unknown_streak += 1;
-                ctx.log_anomaly(
+                log_anomaly(
+                    ctx,
                     &match_id,
                     "UNKNOWN_PAGE",
-                    json!({ "streak": unknown_streak, "status_code": res.status_code }),
+                    &format!("streak={unknown_streak}"),
+                    Some(&page.html),
                 );
-                if unknown_streak >= 10 {
-                    ctx.log("Too many consecutive unknown pages; aborting game cleanly.");
-                    finish_game(
-                        ctx,
-                        &mut opponent_db,
-                        "UNKNOWN_ABORT",
+                if unknown_streak >= 15 {
+                    if !entered {
+                        emit_entry("failed", Some("unknown_page"));
+                    }
+                    return Ok(finish_game(
+                        "ERROR",
                         false,
-                        my_side,
-                        foe_name.as_deref(),
-                        preview_sides.as_ref(),
-                        picked_roster_slots.as_ref(),
-                        &seen_foe,
                         decisions,
                         last_turn,
-                    );
-                    return Ok(());
+                        &session,
+                        last_llog_html.as_deref(),
+                    ));
                 }
                 std::thread::sleep(poll_dur);
                 res = http.get(ctx.room_url)?;
@@ -1463,5 +1252,69 @@ fn play_one_game(
     }
 }
 
-#[cfg(test)]
-mod forced_switch_tests;
+/// Verify a battle POST response transitioned away from an error page or the identical unconsumed form.
+fn post_was_accepted(resp: &HttpResponse, room_url: &str, submit_key: &str) -> bool {
+    if resp.status_code >= 400 {
+        return false;
+    }
+    let post_page = classify_page(resp, room_url);
+    match post_page.kind {
+        PageKind::Error { .. } => false,
+        PageKind::BattleInput | PageKind::BattleChange | PageKind::BattleBatonn => {
+            let act = match post_page.kind {
+                PageKind::BattleBatonn => "BATONN",
+                PageKind::BattleChange => "CHANGE",
+                _ => "INPUT",
+            };
+            let bt = parse_battle_turn_html(&post_page.html);
+            let next_key = format!("{act}:{}:{}", bt.now_val, options_signature(&bt.options));
+            next_key != submit_key
+        }
+        _ => true,
+    }
+}
+
+fn fetch_llog_with_retry(
+    http: &mut PbsHttpClient,
+    room_url: &str,
+    expected_preview: Option<&ParsedPreview>,
+) -> Option<String> {
+    let url = url_with_action(room_url, "LLOG").ok()?;
+    for attempt in 0..3 {
+        if let Ok(r) = http.get(&url) {
+            if r.status_code == 200
+                && !r.html.trim().is_empty()
+                && !matches!(classify_page(&r, room_url).kind, PageKind::Error { .. })
+            {
+                if let Ok(parsed) = parse_team_preview_html(&r.html) {
+                    let identity_ok = match expected_preview {
+                        Some(exp) => {
+                            exp.p1_name.trim() == parsed.p1_name.trim()
+                                && exp.p2_name.trim() == parsed.p2_name.trim()
+                                && exp.p1_mons.len() == parsed.p1_mons.len()
+                                && exp.p2_mons.len() == parsed.p2_mons.len()
+                                && exp
+                                    .p1_mons
+                                    .iter()
+                                    .zip(parsed.p1_mons.iter())
+                                    .all(|(a, b)| a.species_id == b.species_id && a.level == b.level)
+                                && exp
+                                    .p2_mons
+                                    .iter()
+                                    .zip(parsed.p2_mons.iter())
+                                    .all(|(a, b)| a.species_id == b.species_id && a.level == b.level)
+                        }
+                        None => true,
+                    };
+                    if identity_ok {
+                        return Some(r.html);
+                    }
+                }
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+        }
+    }
+    None
+}

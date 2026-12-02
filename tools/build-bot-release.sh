@@ -50,7 +50,7 @@ t0="$(python3 -c 'import time; print(time.time())')"
 
 cargo zigbuild \
   --release \
-  --manifest-path "$ROOT/crates/bot-cli/Cargo.toml" \
+  -p nc2000-bot-cli \
   --target-dir "$ROOT/target/bot-cli" \
   --target "${TARGET_TRIPLE}.${GLIBC_CAP}" \
   --bin nc2000-bot >/dev/null

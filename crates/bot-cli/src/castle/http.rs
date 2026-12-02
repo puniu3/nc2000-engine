@@ -1,5 +1,5 @@
-//! Raw HTTP/1.0 TCP client for `psense.lib.net` (`PS.cgi` / `PDINPUT.cgi`),
-//! EUC-JP encoding/decoding, and `PD0` 26-field cookie encoding.
+//! Strict HTTP/1.0 TCP client for Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`),
+//! EUC-JP form encoding, and canonical `PD0` 26-field cookie encoding.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -9,9 +9,12 @@ use std::time::Duration;
 use encoding_rs::EUC_JP;
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex};
+use nc2000_engine::rules::Ruleset;
+use nc2000_engine::validate::Learnsets;
 use url::Url;
 
-use crate::assets::{i18n_ja, raw_dex_json};
+use crate::assets::raw_dex_json;
+use crate::teams::canonicalize_sets;
 
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
@@ -22,7 +25,34 @@ pub struct HttpResponse {
 
 #[derive(Clone, Debug, Default)]
 pub struct PbsHttpClient {
-    cookies: BTreeMap<String, String>,
+    /// Origin-scoped cookie jar keyed by `(lowercase_host, port)`.
+    cookies: BTreeMap<(String, u16), BTreeMap<String, String>>,
+}
+
+/// Parse an HTTP-only URL and extract `(lowercase_host, port)` origin key.
+/// Rejects `https://` and any other non-HTTP scheme before any socket I/O or cookie use.
+pub fn http_origin(url_str: &str) -> Result<(String, u16), String> {
+    let parsed = Url::parse(url_str).map_err(|e| format!("bad url `{url_str}`: {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "unsupported URL scheme `{}` in `{url_str}` (Castle HTTP client supports http:// only)",
+            parsed.scheme()
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("missing host in `{url_str}`"))?
+        .to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    Ok((host, port))
+}
+
+/// True iff both URLs are valid `http://` URLs with identical `(host, port)`.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (http_origin(a), http_origin(b)) {
+        (Ok(oa), Ok(ob)) => oa == ob,
+        _ => false,
+    }
 }
 
 impl PbsHttpClient {
@@ -30,24 +60,41 @@ impl PbsHttpClient {
         Self::default()
     }
 
-    pub fn set_cookie(&mut self, name: &str, value: &str) {
-        self.cookies.insert(name.to_string(), value.to_string());
-    }
-
-    fn cookie_header(&self) -> String {
+    pub fn set_cookie_for_url(
+        &mut self,
+        url_str: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let origin = http_origin(url_str)?;
         self.cookies
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ")
+            .entry(origin)
+            .or_default()
+            .insert(name.to_string(), value.to_string());
+        Ok(())
     }
 
-    fn ingest_set_cookie(&mut self, raw: &str) {
+    fn cookie_header(&self, origin: &(String, u16)) -> String {
+        self.cookies
+            .get(origin)
+            .map(|jar| {
+                jar.iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default()
+    }
+
+    fn ingest_set_cookie(&mut self, origin: &(String, u16), raw: &str) {
         let first = raw.split(';').next().unwrap_or("").trim();
         if let Some((k, v)) = first.split_once('=') {
             let k = k.trim();
             if !k.is_empty() {
-                self.cookies.insert(k.to_string(), v.trim().to_string());
+                self.cookies
+                    .entry(origin.clone())
+                    .or_default()
+                    .insert(k.to_string(), v.trim().to_string());
             }
         }
     }
@@ -84,10 +131,17 @@ impl PbsHttpClient {
         timeout_ms: u64,
     ) -> Result<HttpResponse, String> {
         let parsed = Url::parse(url_str).map_err(|e| format!("bad url `{url_str}`: {e}"))?;
+        if parsed.scheme() != "http" {
+            return Err(format!(
+                "unsupported URL scheme `{}` in `{url_str}` (Castle HTTP client supports http:// only)",
+                parsed.scheme()
+            ));
+        }
         let host = parsed
             .host_str()
             .ok_or_else(|| format!("missing host in `{url_str}`"))?;
         let port = parsed.port_or_known_default().unwrap_or(80);
+        let origin = (host.to_ascii_lowercase(), port);
         let req_path = match parsed.query() {
             Some(q) => format!("{}?{q}", parsed.path()),
             None => parsed.path().to_string(),
@@ -99,10 +153,27 @@ impl PbsHttpClient {
 
         let mut last_err = String::new();
         for attempt in 1..=max_attempts.max(1) {
-            match self.request_once(&host_header, host, port, method, &req_path, body, timeout_ms) {
+            match self.request_once(
+                &origin,
+                &host_header,
+                host,
+                port,
+                method,
+                &req_path,
+                body,
+                timeout_ms,
+            ) {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
+                    let non_retryable_4xx = e
+                        .strip_prefix("HTTP ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .is_some_and(|code| (400..500).contains(&code) && code != 408 && code != 429);
                     last_err = e;
+                    if non_retryable_4xx {
+                        break;
+                    }
                     if attempt < max_attempts {
                         std::thread::sleep(Duration::from_millis(500 * attempt as u64));
                     }
@@ -115,6 +186,7 @@ impl PbsHttpClient {
     #[allow(clippy::too_many_arguments)]
     fn request_once(
         &mut self,
+        origin: &(String, u16),
         host_header: &str,
         host: &str,
         port: u16,
@@ -138,7 +210,7 @@ impl PbsHttpClient {
         let mut head = format!(
             "{method} {req_path} HTTP/1.0\r\nHost: {host_header}\r\nUser-Agent: Mozilla/5.0 (compatible; NC2000Bot/2.0)\r\nAccept: text/html,application/xhtml+xml,*/*\r\nConnection: close\r\n"
         );
-        let cookie_str = self.cookie_header();
+        let cookie_str = self.cookie_header(origin);
         if !cookie_str.is_empty() {
             head.push_str(&format!("Cookie: {cookie_str}\r\n"));
         }
@@ -162,61 +234,97 @@ impl PbsHttpClient {
         stream
             .read_to_end(&mut raw)
             .map_err(|e| format!("read response: {e}"))?;
-        if raw.is_empty() {
-            return Err("empty HTTP response".to_string());
+        parse_http_response(&raw, |cookie| self.ingest_set_cookie(origin, cookie))
+    }
+}
+
+/// Strictly parse raw HTTP/1.0 response bytes into `HttpResponse`.
+/// Rejects empty responses, missing header terminators, invalid status lines,
+/// truncated bodies (`< Content-Length`), and empty `200 OK` bodies.
+pub fn parse_http_response(
+    raw: &[u8],
+    mut on_set_cookie: impl FnMut(&str),
+) -> Result<HttpResponse, String> {
+    if raw.is_empty() {
+        return Err("empty HTTP response".to_string());
+    }
+    let (head_bytes, mut body_bytes) = match (
+        find_subslice(raw, b"\r\n\r\n"),
+        find_subslice(raw, b"\n\n"),
+    ) {
+        (Some(c), Some(l)) if c <= l => (&raw[..c], &raw[c + 4..]),
+        (Some(_), Some(l)) => (&raw[..l], &raw[l + 2..]),
+        (Some(c), None) => (&raw[..c], &raw[c + 4..]),
+        (None, Some(l)) => (&raw[..l], &raw[l + 2..]),
+        (None, None) => {
+            return Err(format!(
+                "malformed HTTP response: missing header terminator ({} bytes)",
+                raw.len()
+            ));
         }
+    };
 
-        let (head_bytes, body_bytes) = if let Some(idx) = find_subslice(&raw, b"\r\n\r\n") {
-            (&raw[..idx], &raw[idx + 4..])
-        } else if let Some(idx) = find_subslice(&raw, b"\n\n") {
-            (&raw[..idx], &raw[idx + 2..])
-        } else {
-            (&[][..], &raw[..])
-        };
+    let head_str = String::from_utf8_lossy(head_bytes);
+    let mut lines = head_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let mut status_parts = status_line.split_whitespace();
+    let http_ver = status_parts.next().unwrap_or("");
+    if !http_ver.starts_with("HTTP/") {
+        return Err(format!("malformed HTTP status line: `{status_line}`"));
+    }
+    let status_code = status_parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: `{status_line}`"))?;
 
-        let head_str = String::from_utf8_lossy(head_bytes);
-        let mut lines = head_str.lines();
-        let status_line = lines.next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(200);
-
-        let mut location = String::new();
-        let mut content_length: Option<usize> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let kl = k.trim().to_ascii_lowercase();
-                let val = v.trim();
-                if kl == "set-cookie" {
-                    self.ingest_set_cookie(val);
-                } else if kl == "location" {
-                    location = val.to_string();
-                } else if kl == "content-length" {
-                    if let Ok(n) = val.parse::<usize>() {
-                        content_length = Some(n);
+    let mut location = String::new();
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "set-cookie" {
+                on_set_cookie(val);
+            } else if kl == "location" {
+                location = val.to_string();
+            } else if kl == "content-length" {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("malformed Content-Length header: `{val}`"))?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(format!(
+                            "conflicting Content-Length headers: {prev} vs {parsed}"
+                        ));
                     }
                 }
+                content_length = Some(parsed);
             }
         }
-        if let Some(expected) = content_length {
-            if body_bytes.len() < expected {
-                return Err(format!(
-                    "truncated HTTP response ({}/{} bytes)",
-                    body_bytes.len(),
-                    expected
-                ));
-            }
-        }
-
-        let (decoded, _, _) = EUC_JP.decode(body_bytes);
-        Ok(HttpResponse {
-            status_code,
-            location,
-            html: decoded.into_owned(),
-        })
     }
+    if let Some(expected) = content_length {
+        if body_bytes.len() < expected {
+            return Err(format!(
+                "truncated HTTP response ({}/{} bytes)",
+                body_bytes.len(),
+                expected
+            ));
+        }
+        body_bytes = &body_bytes[..expected];
+    }
+    if status_code >= 400 {
+        return Err(format!("HTTP {status_code}"));
+    }
+    if status_code == 200 && body_bytes.is_empty() {
+        return Err("empty HTTP 200 body".to_string());
+    }
+
+    let (decoded, _, _) = EUC_JP.decode(body_bytes);
+    Ok(HttpResponse {
+        status_code,
+        location,
+        html: decoded.into_owned(),
+    })
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -273,8 +381,7 @@ pub fn pdinput_item_code(item_id: &str) -> Option<u16> {
         "iceberry" => 81,
         "poisonbarb" => 82,
         "kingsrock" => 83,
-        // PBS workaround: bitterberry (84) is broken in PS.cgi; map to iceberry (81)
-        "bitterberry" => 81,
+        "bitterberry" => 84,
         "mintberry" => 85,
         "silverpowder" => 89,
         "mysticwater" => 96,
@@ -301,6 +408,7 @@ pub fn pdinput_item_code(item_id: &str) -> Option<u16> {
         "dragonscale" => 152,
         "berserkgene" => 153,
         "heavyball" => 158,
+        "mail" | "flowermail" => 159,
         "levelball" => 160,
         "lureball" => 161,
         "fastball" => 162,
@@ -313,15 +421,38 @@ pub fn pdinput_item_code(item_id: &str) -> Option<u16> {
         "upgrade" => 173,
         "berry" => 174,
         "goldberry" => 175,
+        "sportball" | "parkball" => 178,
+        "surfmail" => 182,
+        "litebluemail" => 183,
+        "portraitmail" => 184,
+        "lovelymail" => 185,
+        "eonmail" => 186,
+        "morphmail" => 187,
+        "blueskymail" => 188,
+        "musicmail" => 189,
+        "miragemail" => 190,
         _ => return None,
     };
     Some(code)
 }
 
-/// Encode a 6-Pokemon team into the `PD0` Cookie value (`1_x_<rec1>_x_...`).
+/// Validate and canonicalize a team for Castle play and encode its `PD0` cookie ONCE
+/// so both `PDINPUT.cgi` and `ProtocolAgent` see bit-identical legal sets.
+/// Never silently rewrites inert items (`bitterberry` stays code 84).
+pub fn prepare_castle_team(
+    sets: &[PokemonSet],
+    dex: &Dex,
+    learnsets: &Learnsets,
+    ruleset: Ruleset,
+) -> Result<(Vec<PokemonSet>, String), String> {
+    let canon = canonicalize_sets(sets, dex, learnsets, ruleset)?;
+    let pd0 = encode_team_pd0_cookie(&canon, dex)?;
+    Ok((canon, pd0))
+}
+
+/// Encode a canonicalized 6-Pokemon team into the `PD0` Cookie value (`1_x_<rec1>_x_...`).
 pub fn encode_team_pd0_cookie(sets: &[PokemonSet], dex: &Dex) -> Result<String, String> {
     let raw_dex = raw_dex_json();
-    let _ = i18n_ja();
     let mut records = Vec::with_capacity(sets.len());
     for s in sets {
         let sp_id = toid(if s.species.is_empty() {
@@ -344,32 +475,38 @@ pub fn encode_team_pd0_cookie(sets: &[PokemonSet], dex: &Dex) -> Result<String, 
             .ok_or_else(|| format!("missing baseStats.hp for `{sp_id}`"))? as u32;
 
         let level = s.level.max(1) as u32;
-        let iv_val = |k: &str| -> u32 {
+        let iv_val = |k: &str, fallback: Option<&str>| -> u32 {
             s.ivs
                 .as_ref()
-                .and_then(|m| m.get(k))
-                .copied()
+                .and_then(|m| {
+                    m.get(k)
+                        .copied()
+                        .or_else(|| fallback.and_then(|fk| m.get(fk).copied()))
+                })
                 .unwrap_or(31) as u32
         };
-        let atk_dv = (iv_val("atk") / 2).min(15);
-        let def_dv = (iv_val("def") / 2).min(15);
-        let spe_dv = (iv_val("spe") / 2).min(15);
-        let spc_dv = (iv_val("spa") / 2).min(15);
+        let atk_dv = (iv_val("atk", None) / 2).min(15);
+        let def_dv = (iv_val("def", None) / 2).min(15);
+        let spe_dv = (iv_val("spe", None) / 2).min(15);
+        let spc_dv = (iv_val("spa", Some("spd")) / 2).min(15);
         let hp_dv =
             ((atk_dv & 1) << 3) | ((def_dv & 1) << 2) | ((spe_dv & 1) << 1) | (spc_dv & 1);
 
-        let ev_val = |k: &str| -> u32 {
+        let ev_val = |k: &str, fallback: Option<&str>| -> u32 {
             s.evs
                 .as_ref()
-                .and_then(|m| m.get(k))
-                .copied()
+                .and_then(|m| {
+                    m.get(k)
+                        .copied()
+                        .or_else(|| fallback.and_then(|fk| m.get(fk).copied()))
+                })
                 .unwrap_or(255) as u32
         };
-        let do_hp = (ev_val("hp") / 4).min(63);
-        let do_atk = (ev_val("atk") / 4).min(63);
-        let do_def = (ev_val("def") / 4).min(63);
-        let do_spe = (ev_val("spe") / 4).min(63);
-        let do_spc = (ev_val("spa") / 4).min(63);
+        let do_hp = (ev_val("hp", None) / 4).min(63);
+        let do_atk = (ev_val("atk", None) / 4).min(63);
+        let do_def = (ev_val("def", None) / 4).min(63);
+        let do_spe = (ev_val("spe", None) / 4).min(63);
+        let do_spc = (ev_val("spa", Some("spd")) / 4).min(63);
 
         let mut move_codes = [0u64; 4];
         let mut move_pps = [0u32; 4];
@@ -395,8 +532,17 @@ pub fn encode_team_pd0_cookie(sets: &[PokemonSet], dex: &Dex) -> Result<String, 
                     .unwrap_or_else(|| {
                         mv_json.get("pp").and_then(|v| v.as_u64()).unwrap_or(5) as u32
                     });
-                let pp_up = 3u32;
-                move_codes[i] = mv_num + 1;
+                let no_pp_boosts = mv_json
+                    .get("noPPBoosts")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || matches!(m_id.as_str(), "sketch" | "struggle");
+                let pp_up = if no_pp_boosts { 0u32 } else { 3u32 };
+                let code = mv_num + 1;
+                if move_codes[..i].contains(&code) {
+                    return Err(format!("duplicate move code {code} (`{raw_mv}`) in PDINPUT record"));
+                }
+                move_codes[i] = code;
                 move_pps[i] = base_pp + (base_pp / 5) * pp_up;
                 pp_ups[i] = pp_up;
             }
