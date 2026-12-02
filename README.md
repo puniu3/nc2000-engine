@@ -20,8 +20,8 @@ Rust battle engine, imperfect-information search bot, and native Gym Leader's Ca
 - **Total-destructure drift guards**: `Battle::state_key*` (`crates/engine/src/battle/search.rs`) and `Belief::determinize` (`crates/bot/src/belief.rs`) exhaustively destructure state structs.
 - **2-axis compatibility epochs**: `replay::ENGINE_EPOCH` (`crates/engine/src/replay.rs`) and `compiled_preview::POLICY_EPOCH` / `CASTLE_POLICY_EPOCH` (`crates/bot/src/compiled_preview.rs`).
 - **Two distinct team-data roles**:
-  1. **Catalog / Pool (`data/team-pool-v4/team-pool.json`)**: Curated 10-shell (`15`-team) strong generalist pool for bot draws.
-  2. **Opponent prior (`data/belief-pool-v3/belief-pool.json`)**: Weighted candidate set (`527` entries) used by `Belief`, augmented by bundled species supplements (`crates/bot/src/belief_supplement_v1.json`) and off-pool spread synthesis.
+  1. **Catalog / Pool (`data/team-pool-v5/team-pool.json`)**: Curated 10-shell (`13`-team) anti-cycling strong generalist pool for bot draws (superseding `data/team-pool-v4/`).
+  2. **Opponent prior (`data/belief-pool-v3/belief-pool.json`)**: Weighted candidate set (`529` entries) used by `Belief`, augmented by bundled species supplements (`crates/bot/src/belief_supplement_v1.json`) and off-pool spread synthesis.
 
 ## Verification Commands
 

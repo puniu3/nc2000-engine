@@ -1,7 +1,7 @@
 //! Wire-level contracts for Castle's HTTP response and six-record PD0 formats.
 use nc2000_bot_cli::assets::{load_dex, load_learnsets};
 use nc2000_bot_cli::castle::http::{encode_form_euc_jp, parse_http_response, prepare_castle_team};
-use nc2000_bot_cli::teams::{embedded_v4_pool, import_showdown_txt};
+use nc2000_bot_cli::teams::{embedded_v5_pool, import_showdown_txt};
 use nc2000_engine::rules::Ruleset;
 
 #[test]
@@ -64,7 +64,7 @@ fn linefeed_only_headers_end_before_blank_lines_in_html() {
 #[test]
 fn pd0_record_preserves_slot_order_hp_effort_and_inert_item() {
     let dex = load_dex();
-    let mut team = embedded_v4_pool().teams.remove(0).sets;
+    let mut team = embedded_v5_pool().teams.remove(0).sets;
     let slot = team.iter().position(|s| s.species == "Snorlax").unwrap();
     team[slot] = import_showdown_txt("Snorlax @ Bitter Berry\nLevel: 50\n- Rest", &dex)
         .unwrap()
@@ -83,7 +83,7 @@ fn pd0_record_preserves_slot_order_hp_effort_and_inert_item() {
 #[test]
 fn sketch_encodes_zero_pp_ups() {
     let dex = load_dex();
-    let mut team = embedded_v4_pool().teams.remove(0).sets;
+    let mut team = embedded_v5_pool().teams.remove(0).sets;
     team[0] = import_showdown_txt("Smeargle\nLevel: 50\n- Sketch", &dex)
         .unwrap()
         .remove(0);

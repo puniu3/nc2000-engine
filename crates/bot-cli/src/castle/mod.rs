@@ -40,7 +40,7 @@ use crate::castle::session::{
 };
 use crate::castle::transpile::TurnPhase;
 use crate::logger::{append_jsonl, safe_eprintln, safe_println, write_text_atomic};
-use crate::teams::{embedded_v4_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam, TeamPool};
+use crate::teams::{embedded_v5_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam, TeamPool};
 
 #[derive(Debug, Clone)]
 pub struct CastleArgs {
@@ -295,7 +295,7 @@ where
     } else if let Some(pf) = &args.pool {
         (load_pool_file(Path::new(pf))?, format!("pool:{pf}"))
     } else {
-        (embedded_v4_pool(), "v4".to_string())
+        (embedded_v5_pool(), "v5".to_string())
     };
 
     let castle_log_root: Option<PathBuf> = args

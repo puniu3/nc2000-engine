@@ -32,7 +32,7 @@ use crate::ps;
 use crate::runtime::{
     install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
 };
-use crate::teams::{embedded_v4_pool, load_team_dir};
+use crate::teams::{embedded_v5_pool, load_team_dir};
 use crate::updater::{
     self, apply_staged_update, auto_update_disabled, check_and_stage_update,
     cleanup_stale_staging, exec_self, is_valid_sha256, modify_state, quarantine_sha,
@@ -293,9 +293,9 @@ pub fn run_check_config(config_path: &Path) -> Result<(), String> {
 
     let dex = load_dex();
     let learnsets = load_learnsets();
-    let pool = embedded_v4_pool();
+    let pool = embedded_v5_pool();
     if pool.teams.is_empty() {
-        return Err("embedded v4 pool is empty".to_string());
+        return Err("embedded v5 pool is empty".to_string());
     }
     let _: Value = serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON)
         .map_err(|e| format!("embedded belief pool json: {e}"))?;

@@ -47,7 +47,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## Meta team pool (factual tournament/community data)
 
-`data/meta-pool-v0/`, `data/belief-pool-v3/`, and `data/team-pool-v4/` transcribe
+`data/meta-pool-v0/`, `data/belief-pool-v3/`, `data/team-pool-v4/`, and `data/team-pool-v5/` transcribe
 publicly posted tournament results and community sample teams — factual game data
 (species/level/item/move lists), credited per team in `provenance.authors` inside
 `data/meta-pool-v0/meta-pool.json`. Sources, tiers, and raw excerpts:

@@ -32,7 +32,7 @@ use crate::config::{PsAccountConfig, DEFAULT_PS_FORMAT};
 use crate::logger::{append_jsonl, safe_eprintln, safe_println};
 use crate::runtime::{ConnectedGuard, MatchGuard, ServiceControl};
 use crate::teams::{
-    canonicalize_sets, embedded_v4_pool, load_pool_file, load_team_dir, pack_team, pick_team,
+    canonicalize_sets, embedded_v5_pool, load_pool_file, load_team_dir, pack_team, pick_team,
     unpack_team, ChosenTeam, TeamPool,
 };
 
@@ -657,7 +657,7 @@ impl RuntimeCtx {
             let pool = load_pool_file(Path::new(file))?;
             return Ok((pool, format!("pool:{file}")));
         }
-        Ok((embedded_v4_pool(), "v4".to_string()))
+        Ok((embedded_v5_pool(), "v5".to_string()))
     }
 
     fn pick_next_team(&mut self) -> Result<ChosenTeam, String> {

@@ -1,13 +1,13 @@
 //! Follow text import through canonicalization and the actual transport encoders.
 use nc2000_bot_cli::assets::{load_dex, load_learnsets};
 use nc2000_bot_cli::castle::http::prepare_castle_team;
-use nc2000_bot_cli::teams::{canonicalize_sets, embedded_v4_pool, import_showdown_txt, pack_team};
+use nc2000_bot_cli::teams::{canonicalize_sets, embedded_v5_pool, import_showdown_txt, pack_team};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::Dex;
 use nc2000_engine::rules::Ruleset;
 
 fn with_snorlax(text: &str, dex: &Dex) -> Result<(Vec<PokemonSet>, usize), String> {
-    let mut team = embedded_v4_pool().teams.remove(0).sets;
+    let mut team = embedded_v5_pool().teams.remove(0).sets;
     let slot = team.iter().position(|s| s.species == "Snorlax").unwrap();
     team[slot] = import_showdown_txt(text, dex)?.remove(0);
     Ok((team, slot))
@@ -86,7 +86,7 @@ fn partial_special_spread_is_the_same_from_json_and_text_team_files() {
 
     let dex = load_dex();
     let learnsets = load_learnsets();
-    let pool = embedded_v4_pool();
+    let pool = embedded_v5_pool();
     let mut team = pool.teams[0].sets.clone();
     // Serialize equivalent partial spreads through both --team FILE import paths.
     let mut text = String::new();

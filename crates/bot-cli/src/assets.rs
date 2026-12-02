@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 pub const EMBEDDED_DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
 pub const EMBEDDED_LEARNSETS_JSON: &str = include_str!("../../../data/learnsets-gen2.json");
 pub const EMBEDDED_I18N_JA_JSON: &str = include_str!("../../../data/i18n-ja.json");
-pub const EMBEDDED_TEAM_POOL_V4_JSON: &str =
-    include_str!("../../../data/team-pool-v4/team-pool.json");
+pub const EMBEDDED_TEAM_POOL_V5_JSON: &str =
+    include_str!("../../../data/team-pool-v5/team-pool.json");
 pub const EMBEDDED_BELIEF_POOL_V3_JSON: &str =
     include_str!("../../../data/belief-pool-v3/belief-pool.json");
 pub const EMBEDDED_LIVE_SEARCH_JSON: &str = include_str!("../../../data/live-search.json");

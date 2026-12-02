@@ -16,15 +16,15 @@ use crate::castle::page::{parse_battle_turn_html, parse_team_preview_html};
 use crate::castle::transpile::{
     build_battle_request, transpile_llog, TranspileOptions, TurnPhase,
 };
-use crate::teams::{canonicalize_sets, embedded_v4_pool, import_showdown_txt, pack_team, unpack_team};
+use crate::teams::{canonicalize_sets, embedded_v5_pool, import_showdown_txt, pack_team, unpack_team};
 
 pub fn run(bench_iters: u32) -> Result<(), String> {
     let t0 = Instant::now();
     let dex = load_dex();
     let learnsets = load_learnsets();
-    let pool = embedded_v4_pool();
+    let pool = embedded_v5_pool();
     if pool.teams.len() < 2 {
-        return Err("embedded v4 pool has fewer than 2 teams".to_string());
+        return Err("embedded v5 pool has fewer than 2 teams".to_string());
     }
     let meta_pool: MetaPool = serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON)
         .map_err(|e| format!("parse embedded belief pool: {e}"))?;
@@ -196,7 +196,7 @@ EVs: 252 HP / 252 Atk / 252 Def / 252 SpA / 252 SpD / 252 Spe
     let summary = json!({
         "ok": true,
         "version": version_info(),
-        "v4_teams": pool.teams.len(),
+        "v5_teams": pool.teams.len(),
         "castle_ruleset": castle_agent.ruleset().canonical_id(),
         "castle_preview_choice": castle_choice,
         "castle_bench_iters": castle_done,

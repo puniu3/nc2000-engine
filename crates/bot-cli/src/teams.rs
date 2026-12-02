@@ -15,7 +15,7 @@ use nc2000_engine::validate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::assets::EMBEDDED_TEAM_POOL_V4_JSON;
+use crate::assets::EMBEDDED_TEAM_POOL_V5_JSON;
 
 const STAT_KEYS: [&str; 6] = ["hp", "atk", "def", "spa", "spd", "spe"];
 
@@ -44,9 +44,9 @@ pub struct ChosenTeam {
     pub sets: Vec<PokemonSet>,
 }
 
-/// Load the embedded v4 catalog pool (10-shell equal-weight strong generalist pool).
-pub fn embedded_v4_pool() -> TeamPool {
-    serde_json::from_str(EMBEDDED_TEAM_POOL_V4_JSON).expect("embedded v4 team-pool.json")
+/// Load the embedded v5 catalog pool (10-shell equal-weight anti-cycling strong generalist pool).
+pub fn embedded_v5_pool() -> TeamPool {
+    serde_json::from_str(EMBEDDED_TEAM_POOL_V5_JSON).expect("embedded v5 team-pool.json")
 }
 
 /// Load a team pool JSON file (`{ teams: [...] }`).
