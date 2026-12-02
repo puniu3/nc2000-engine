@@ -1,70 +1,50 @@
 # nc2000-engine
 
-Rust battle engine, imperfect-information search bot, and WebAssembly/Preact client for Pokemon Showdown's `[Gen 2] Nintendo Cup 2000 No OHKO Stadium2 Strict` (`gen2stadium2nc2000`).
+Rust battle engine, imperfect-information search bot, and native Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`) + Pokémon Showdown bot binary for `[Gen 2] Nintendo Cup 2000 No OHKO Stadium2 Strict` (`gen2stadium2nc2000`) and Castle (`castle-free`).
+
+## Architecture
+
+- **`crates/engine`**: Gen 2 Stadium 2 & Gym Leader's Castle battle engine, `CompactBattle`, team validator/canonicalizer, and compact `NC2-…` replay codec.
+- **`crates/conformance`**: Bit-for-bit PS reference conformance harness (`fixtures/corpus-v1/`).
+- **`crates/bot`**: Imperfect-information search core (`BlindSearch`, `ProtocolAgent`, `ProtocolTracker`, `Observer`, `Belief`, endgame solvers, `CF-V_net` / `P_net`). Single source of truth for all Gen 2 & Castle observation rules.
+- **`crates/bot-cli`** (`nc2000-bot`): Self-contained native binary embedding all runtime data and NN weights.
+  - **Castle (`castle/`)**: 4-layer stateless boundary (`http.rs` → `page.rs` → `transpile.rs` → `session.rs` + thin `mod.rs`). Transpiles Castle `LLOG` directly into canonical protocol lines fed incrementally to a single persistent `ProtocolAgent` per match, with authoritative `<select>` + `PDAT` request / `ActionTable` binding and plaintext logs.
+  - **PS (`ps.rs`)**: Low-priority WebSocket client sharing `ProtocolAgent`.
+- **`tools/`**:
+  - [`tools/pbs-discord-bot.thin.js`](tools/pbs-discord-bot.thin.js): Minimal Discord Gateway v10 adapter (`@mention` → spawn `nc2000-bot castle` → reply room link; clean `SIGTERM` shutdown).
+  - [`tools/pbs-shadow-replay.py`](tools/pbs-shadow-replay.py): Gate B 711-real-Castle-log reference oracle.
+  - [`tools/build-bot-release.sh`](tools/build-bot-release.sh): Debian 12 / Haswell (`x86_64-unknown-linux-gnu.2.36`) release builder.
 
 ## Invariants
 
-### 1. Format & Engine (`crates/engine`, `crates/conformance`)
-- **Format regulation**: `gen2nintendocup2000noohkostadium2strict` (`data/gen2stadium2.json`, learnsets in `data/learnsets-gen2.json`). Picked team size = 3 of 6; level range 50–55; picked 3-mon level sum $\le 155$ (`battle::MAX_TOTAL_LEVEL`).
-- **Gen 2 canonicalization (`crates/engine/src/validate.rs`)**: `ability: "No Ability"`, `nature: "Serious"`, SpA DV = SpD DV, SpA EV = SpD EV, HP DV derived from Atk/Def/Spe/Spc low bits, gender/shiny/Hidden Power type derived from DVs. After team preview, active side party size truncates from 6 to the 3 picked Pokémon.
-- **Format-specific mechanics (`gen2stadium2nc2000`)**: Destiny Bond expires after the foe's move (`onFoeAfterMoveSelf`) or switch-out (`onFoeSwitchOut`); Mint/Miracle Berry triggers at `onBeforeMove` (priority 11) + `onResidual` rather than `onUpdate` (curing confusion at `BeforeMove` cleanly skips the stale confusion handler rather than crashing as upstream PS `393d5c867` does); Present uses GSC internal type indices (`attack = 10`); shared log HP uses `ceil(100 * hp / maxhp)` (`99` when damaged below `maxhp`).
-- **Operational Sleep Clause (`crates/engine/tests/sleep_clause.rs`)**: Normal engine, bot, solver, and WASM construction enforce operational sleep-forfeit: if a side already has a living sleeping Pokémon (including from Rest), an opponent action that inflicts sleep on that side causes immediate loss by the inflictor (curing berries, Encore, Metronome, or switches do not exempt it; Rest itself never forfeits). Freeze prevents a second freeze on the same side; one sleeping and one frozen Pokémon may coexist.
-- **PS reference parity (`crates/conformance`)**: Frozen PS fixtures (`fixtures/corpus-v1/`) use the older prevention-based Sleep Clause via `conformance::ps_reference_battle`. Every snapshot immediately following a log-growing choice must match PS bit-for-bit on state, `prngSeed` (Gen 5 64-bit LCG four-limb seed), and protocol log.
-- **Total-destructure drift guards**: `Battle::state_key*` (`crates/engine/src/battle/search.rs`) and `Belief::determinize` (`crates/bot/src/belief.rs`) destructure state structs exhaustively. Any new state field must fail compilation until classified for state hashing and public/hidden determinization.
-- **2-axis compatibility epochs (`crates/engine/src/replay.rs`, `crates/bot/src/compiled_preview.rs`, `web/vite.config.ts`)**:
-  - `replay::ENGINE_EPOCH` tracks structural compatibility for compact `NC2-…` replays (`crates/conformance/tests/kifu.rs`, `crates/conformance/tests/replay.rs`).
-  - `compiled_preview::POLICY_EPOCH` / `CASTLE_POLICY_EPOCH` identify policy compatibility for the server-side preview cache (`crates/wasm/src/preview_cache.rs`, `tools/preview-cache.js`) and evaluator builds (`web/vite.config.ts`).
+- **Format & Engine**: Picked team size = 3 of 6; level range 50–55; picked 3-mon level sum <= 155 (`battle::MAX_TOTAL_LEVEL`). Operational Sleep Clause enforced everywhere except `conformance::ps_reference_battle`.
+- **Total-destructure drift guards**: `Battle::state_key*` (`crates/engine/src/battle/search.rs`) and `Belief::determinize` (`crates/bot/src/belief.rs`) exhaustively destructure state structs.
+- **2-axis compatibility epochs**: `replay::ENGINE_EPOCH` (`crates/engine/src/replay.rs`) and `compiled_preview::POLICY_EPOCH` / `CASTLE_POLICY_EPOCH` (`crates/bot/src/compiled_preview.rs`).
+- **Two distinct team-data roles**:
+  1. **Catalog / Pool (`data/team-pool-v4/team-pool.json`)**: Curated 10-shell (`15`-team) strong generalist pool for bot draws.
+  2. **Opponent prior (`data/belief-pool-v3/belief-pool.json`)**: Weighted candidate set (`527` entries) used by `Belief`, augmented by bundled species supplements (`crates/bot/src/belief_supplement_v1.json`) and off-pool spread synthesis.
 
-### 2. Imperfect-Information Search & Data Roles (`crates/bot`)
-- **Blind information policy**: Live Web search receives only the submitted own team and filtered player frames. Evaluation, PS play, native `BlindAgent`, and the legacy WASM facade reconstruct their search roots through the same protocol importer (`crates/bot/tests/suite/player_boundary.rs`). `ObservedPosition` restricts the product search API to reconstructed input; full-world research APIs remain explicit. Every candidate preserves the announced HP bucket, and root exclusions in `crates/bot/src/mask.rs` are strictly limited to turn-order-independent public and own-certain facts.
-- **Retired `open` mode**: Pinned-sheet (`open`) mode exists only to replay historical fork/kifu records (`data/search-profiles.json`).
-- **Two distinct team-data roles (`web/src/data.ts`, `docs/TEAM-POOL-REBUILD-PLAN.md`)** — never substitute one for another:
-  1. **Catalog / Pool (`data/team-pool-v4/team-pool.json`)**: Curated 10-shell (`15`-team) equal-weight (`1/10` per shell) strong generalist pool used for human built-in party lists, ordinary bot draws (`drawWeight`), PDINPUT export, and `?evaluate` default opponents. Standalone Nash draw modes (`?nash` and historical mixture selectors) have been withdrawn.
-  2. **Opponent prior (`data/belief-pool-v3/belief-pool.json`)**: Weighted known-party candidate set (`527` entries) used by `Belief` across all doors and tools, augmented by bundled zero-prior Gen 2 species supplements (`crates/bot/src/belief_supplement_v1.json`) and off-pool EV/IV spread synthesis (`crates/bot/src/belief.rs`). User pool overrides never replace this prior. The optional marginal species/move/item/lead prior (`crates/bot/src/prior.rs`) and 3-of-6 team-pick prior (`crates/bot/src/pick_prior.rs`) are opt-in and inert by default (never place a file at `data/belief-prior-v0.json`).
-- **Budgets & live Team Preview**: Search coefficients and iteration budgets are read from `data/search-profiles.json` and `data/live-search.json` (never hardcoded in docs). Live battle search uses the adaptive budget for every decision; it stops when one action is stable and continues to the cap in unsettled positions. Team Preview runs live search directly on `CompactBattle` at the configured preview budget (`data/live-search.json`), with an optional server-side runtime cache interface in [`tools/preview-cache.js`](tools/preview-cache.js).
-
-### 3. WASM & Web App (`crates/wasm`, `web`)
-- **WASM bridge (`crates/wasm/src/lib.rs`)**: Exposes `Dex`, `Validator`, `Battle`, `PlayerChannel`, `Searcher`, `BlindSearcher`, `ProtocolSearcher`, `PreviewTables`, `ForkArena`, and `Kifu`. Verified against native behavior via `crates/wasm/tests-node/`.
-- **Web app (`web/src/app.tsx`, `web/src/info-mode.ts`)**: Doors are `/` (`?blind` alias), `?evaluate` (`web/src/evaluate.tsx`), `?fork` (`web/src/fork.tsx`), `?solver` (`web/src/solver.tsx`), and `?pdinput` (`web/src/pdinput-tool.tsx`). Runtime data is fetched from `<base>data/*` and copied during deploy (`.github/workflows/pages.yml`), never bundled into JS chunks.
-
-## Pointers
-
-### Codebase Map
-- Engine core & search API: [`crates/engine/src/lib.rs`](crates/engine/src/lib.rs), [`crates/engine/src/battle/search.rs`](crates/engine/src/battle/search.rs)
-- Team validator & canonicalizer: [`crates/engine/src/validate.rs`](crates/engine/src/validate.rs)
-- Compact battle state & `NC2-…` replay codec: [`crates/engine/src/compact.rs`](crates/engine/src/compact.rs), [`crates/engine/src/replay.rs`](crates/engine/src/replay.rs)
-- Conformance harness & snapshot comparator: [`crates/conformance/src/lib.rs`](crates/conformance/src/lib.rs), [`fixtures/corpus-v1/`](fixtures/corpus-v1/)
-- Bot modules (search, root policy, masks, belief, linear/certified endgame solvers, fork): [`crates/bot/src/lib.rs`](crates/bot/src/lib.rs), [`crates/bot/src/bounds.rs`](crates/bot/src/bounds.rs), [`crates/bot/src/linear.rs`](crates/bot/src/linear.rs)
-- Metagame evolution & Kodoku equilibrium pipeline: [`crates/bot/examples/meta_eco.rs`](crates/bot/examples/meta_eco.rs)
-- WASM bindings & build script: [`crates/wasm/src/lib.rs`](crates/wasm/src/lib.rs), [`crates/wasm/build.sh`](crates/wasm/build.sh), [`crates/wasm/tests-node/`](crates/wasm/tests-node/)
-- Web application & E2E suites: [`web/src/app.tsx`](web/src/app.tsx), [`web/src/data.ts`](web/src/data.ts), [`web/package.json`](web/package.json), [`web/tests/`](web/tests/)
-- PS local/websocket interop & preview cache helper: [`tools/ps-arena.js`](tools/ps-arena.js), [`tools/ps-client.js`](tools/ps-client.js), [`tools/preview-cache.js`](tools/preview-cache.js)
-- Core Engine SDK builder & deterministic position diagnosis CLI: [`tools/bundle-core-sdk.js`](tools/bundle-core-sdk.js), [`tools/diagnose-position.js`](tools/diagnose-position.js) (upstream owns engine correctness, Web client, Core SDK, and playing-strength optimization including Gym Leader's Castle unlimited rules; downstream live Castle connection adapters belong to the operational fork [`hm0615g/nc2000-engine`](https://github.com/hm0615g/nc2000-engine))
-- CI / GitHub Pages deployment contract: [`.github/workflows/pages.yml`](.github/workflows/pages.yml)
-
-### Specifications & Reference Docs
-- Playing-strength architecture, measured-null ledger & open frontiers: [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md)
-- Team catalog & opponent prior architecture: [`docs/TEAM-POOL-REBUILD-PLAN.md`](docs/TEAM-POOL-REBUILD-PLAN.md)
-- Opt-in ladder priors (`BeliefPrior` & `PickPrior`): [`docs/community-belief-prior-design.md`](docs/community-belief-prior-design.md)
-- Gym Leader's Castle (`PS.cgi`) bot design decisions: [`docs/castle-bot-design.md`](docs/castle-bot-design.md)
-- Server-side preview cache specification: [`docs/PREVIEW-CACHE.md`](docs/PREVIEW-CACHE.md) (rendered by [`tools/render-preview-cache-doc.py`](tools/render-preview-cache-doc.py))
-- Compact replay (`NC2-…`) specification: [`docs/replay.md`](docs/replay.md)
-- Engine anomaly report & triage protocol: [`.github/ISSUE_TEMPLATE/engine_anomaly_report.yml`](.github/ISSUE_TEMPLATE/engine_anomaly_report.yml)
-- License & third-party notices: [`LICENSE`](LICENSE), [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)
-
-## Canonical Verification Commands
+## Verification Commands
 
 ```bash
-# Rust workspace tests (engine, conformance, bot)
-cargo test
+# Full Rust workspace tests (engine, conformance, bot, bot-cli)
+cargo t
 
-# WASM Node build + parity/contract suites (mirrors .github/workflows/pages.yml)
-crates/wasm/build.sh nodejs
-for suite in smoke determinism parity kifu fork solver endgame destiny-bond priority-heal residual-wait own-recovery-wait preview-cache castle-ruleset; do
-  node "crates/wasm/tests-node/$suite.js"
-done
+# Minimal Discord adapter tests
+node --test tools/pbs-discord-adapter.test.cjs
 
-# Web build + worker & Playwright E2E gates
-crates/wasm/build.sh
-cd web && npm run build && npm run test:worker && npm run test:evaluate-worker && npm run test:policy && npm run test:e2e
+# Offline native binary smoke & throughput check
+cargo run --release -p nc2000-bot-cli -- self-test --bench-iters 256
+
+# Haswell Linux release bundle
+tools/build-bot-release.sh
 ```
+
+## Specs & Design Docs
+
+- Bot playing-strength architecture & measured-null ledger: [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md)
+- Native binary & Discord contract: [`docs/BOT-BINARY-BOUNDARY.md`](docs/BOT-BINARY-BOUNDARY.md)
+- Castle ruleset design (`L_TURN = 0` / `castle-free`): [`docs/castle-bot-design.md`](docs/castle-bot-design.md)
+- Team catalog & prior roles: [`docs/TEAM-POOL-REBUILD-PLAN.md`](docs/TEAM-POOL-REBUILD-PLAN.md)
+- Opt-in ladder priors: [`docs/community-belief-prior-design.md`](docs/community-belief-prior-design.md)
+- Compact replay (`NC2-…`): [`docs/replay.md`](docs/replay.md)

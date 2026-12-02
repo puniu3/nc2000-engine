@@ -1,14 +1,34 @@
 use std::process::Command;
 
+fn git_path(rel: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-path", rel])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/packed-refs");
-    if let Ok(head) = std::fs::read_to_string("../../.git/HEAD") {
-        if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
-            println!("cargo:rerun-if-changed=../../.git/{ref_path}");
+    if let Some(head_path) = git_path("HEAD") {
+        println!("cargo:rerun-if-changed={head_path}");
+        if let Ok(head) = std::fs::read_to_string(&head_path) {
+            if let Some(ref_rel) = head.trim().strip_prefix("ref: ") {
+                if let Some(ref_path) = git_path(ref_rel) {
+                    println!("cargo:rerun-if-changed={ref_path}");
+                }
+            }
         }
+    }
+    if let Some(packed_refs) = git_path("packed-refs") {
+        println!("cargo:rerun-if-changed={packed_refs}");
     }
     println!("cargo:rerun-if-changed=../../data/live-search.json");
     println!("cargo:rerun-if-changed=../../data/search-profiles.json");

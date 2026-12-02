@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Thin Discord Gateway adapter for Gym Leader's Castle (`#2000-一撃なし`).
+ * Minimal Discord Gateway adapter for Gym Leader's Castle (`PS.cgi`).
  *
- * Zero dependency on `nc2000-engine` source, WASM, `live-search.json`, or `pbs-client.js`.
- * Spawns the upstream-built native `nc2000-bot castle --events-stdout` binary and speaks
- * the language-agnostic NDJSON stdout event contract (`docs/BOT-BINARY-BOUNDARY.md`).
+ * Single responsibility: listen for @mention in the approved channel, spawn
+ * `nc2000-bot castle --events-stdout` to enter the room, and reply with the room link
+ * (or unavailable notice). Terminates any active child on SIGINT/SIGTERM.
  *
  * Dependencies: Node >= 18 + `ws` (`npm install ws`).
  */
@@ -16,64 +16,55 @@ const readline = require('readline');
 const { spawn } = require('child_process');
 const WebSocket = require('ws');
 
-const K_ROOM_URL = 'http://psense.lib.net/PBS/_/K/PS.cgi';
-const K_ROOM_LINK = 'http://psense.lib.net/PBS/_/K/PS.cgi?ACTION=TITLE';
+const DEFAULT_ROOM = 'K';
 const DEFAULT_APPROVED_CHANNEL_ID = '989231786288611388';
 const DISCORD_REST_TIMEOUT_MS = 10000;
-const GATEWAY_RECONNECT_DELAY_MS = 5000;
+const DISCORD_REST_MAX_ATTEMPTS = 3;
+const RECONNECT_BASE_MS = 5000;
+const RECONNECT_MAX_MS = 60000;
+const DEFAULT_GATEWAY_URL = 'wss://gateway.discord.gg';
 const FATAL_GATEWAY_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
+const NON_RESUMABLE_CLOSE_CODES = new Set([1000, 1001, 4007, 4009]);
+
+const ROOM_ALIASES = {
+  '第1': 'C', '第一': 'C', '第１': 'C',
+  '第2': 'D', '第二': 'D', '第２': 'D',
+  '第3': 'E', '第三': 'E', '第３': 'E',
+  '第4': 'F', '第四': 'F', '第４': 'F',
+  '第5': 'G', '第五': 'G', '第５': 'G',
+  '第6': 'H', '第六': 'H', '第６': 'H',
+};
+
+function sleepMs(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function gatewayUrlWithParams(baseUrl) {
+  const u = new URL(baseUrl || DEFAULT_GATEWAY_URL);
+  u.searchParams.set('v', '10');
+  u.searchParams.set('encoding', 'json');
+  return u.toString();
+}
+
+const VALUE_FLAGS = new Set([
+  'config', 'token', 'bot-bin', 'channel', 'room', 'name', 'pass', 'msg',
+  'greet-text', 'host-timeout-sec', 'log-dir', 'team-dir',
+]);
 
 function parseArgs(argv) {
   const out = {};
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith('--')) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
-        out[key] = next;
-        i++;
-      } else {
-        out[key] = true;
-      }
+    if (!a.startsWith('--')) continue;
+    const key = a.slice(2);
+    if (!VALUE_FLAGS.has(key)) continue;
+    const next = argv[i + 1];
+    if (next !== undefined && !next.startsWith('--')) {
+      out[key] = next;
+      i++;
     }
   }
   return out;
-}
-
-function normalizeFullwidthAscii(str) {
-  return String(str || '')
-    .replace(/\u3000/g, ' ')
-    .replace(/[Ａ-Ｚａ-ｚ０-９]/g, ch =>
-      String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
-    );
-}
-
-function detectRequestedTier(rawText) {
-  const norm = normalizeFullwidthAscii(String(rawText || '')).toLowerCase();
-  const mercyKeywords = [
-    '手加減', 'てかげん', 'ハンデ', '別パ', 'サブパ', 'サブ',
-    'tier a', 'tiera', 'tier-a', 'tier1', 'tier 1',
-    '弱め', 'やさしく', '優しく', 'mercy', 'handicap',
-  ];
-  return mercyKeywords.some(kw => norm.includes(kw)) ? 'mercy' : 'default';
-}
-
-function parseChallengeMention(msg, botUserId) {
-  if (!msg || !botUserId) return null;
-  if (msg.author?.id === botUserId || msg.author?.bot) return null;
-  const content = String(msg.content || '');
-  const mentioned =
-    (Array.isArray(msg.mentions) && msg.mentions.some(u => u && u.id === botUserId)) ||
-    content.includes(`<@${botUserId}>`) ||
-    content.includes(`<@!${botUserId}>`);
-  if (!mentioned) return null;
-  return {
-    tier: detectRequestedTier(content),
-    challengerId: msg.author?.id || null,
-    challengerName:
-      msg.member?.nick || msg.author?.global_name || msg.author?.username || 'Challenger',
-  };
 }
 
 function parseNonNegativeInt(raw, fallback) {
@@ -82,6 +73,38 @@ function parseNonNegativeInt(raw, fallback) {
   if (!/^\d+$/.test(s)) return fallback;
   const n = Number(s);
   return Number.isSafeInteger(n) ? n : fallback;
+}
+
+function roomTitleLink(room) {
+  const trimmed = String(room || DEFAULT_ROOM).trim();
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    try {
+      const u = new URL(trimmed);
+      u.hash = '';
+      u.searchParams.set('ACTION', 'TITLE');
+      return u.toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  const mapped = ROOM_ALIASES[trimmed] || trimmed;
+  const ascii = mapped.replace(/[Ａ-Ｚａ-ｚ]/g, ch =>
+    String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+  );
+  const tag = /^[A-Za-z]$/.test(ascii) ? ascii.toUpperCase() : DEFAULT_ROOM;
+  return `http://psense.lib.net/PBS/_/${tag}/PS.cgi?ACTION=TITLE`;
+}
+
+function isChallengeMention(msg, botUserId) {
+  if (!msg || !botUserId) return false;
+  if (msg.author?.id === botUserId || msg.author?.bot) return false;
+  // When Discord supplies the parsed `mentions` array, treat it as authoritative so
+  // mention syntax quoted inside code spans (`<@id>`) cannot false-trigger a match.
+  if (Array.isArray(msg.mentions)) {
+    return msg.mentions.some(u => u && u.id === botUserId);
+  }
+  const content = String(msg.content || '');
+  return content.includes(`<@${botUserId}>`) || content.includes(`<@!${botUserId}>`);
 }
 
 function loadConfig(cliArgs = {}) {
@@ -100,54 +123,58 @@ function loadConfig(cliArgs = {}) {
     }
   }
 
-  const rawChannel =
-    cliArgs.channel ??
-    process.env.APPROVED_CHANNEL_ID ??
-    fileCfg.approvedChannelId ??
-    DEFAULT_APPROVED_CHANNEL_ID;
-  const approvedChannelId = String(rawChannel).trim() || DEFAULT_APPROVED_CHANNEL_ID;
+  const strOpt = (a, b, c, def) => {
+    for (const v of [a, b, c]) {
+      if (typeof v === 'string' && v.trim() !== '') return v;
+    }
+    return def;
+  };
 
   return {
-    discordToken: cliArgs.token || process.env.DISCORD_TOKEN || fileCfg.discordToken || '',
+    discordToken: strOpt(cliArgs.token, process.env.DISCORD_TOKEN, fileCfg.discordToken, ''),
     botBin: path.resolve(
-      cliArgs['bot-bin'] || process.env.NC2000_BOT_BIN || fileCfg.botBin || './nc2000-bot'
+      strOpt(cliArgs['bot-bin'], process.env.NC2000_BOT_BIN, fileCfg.botBin, './nc2000-bot')
     ),
-    approvedChannelId,
-    pbsName: cliArgs.name || process.env.PBS_NAME || fileCfg.pbsName || 'NC2000Bot',
-    pbsPass: cliArgs.pass || process.env.PBS_PASS || fileCfg.pbsPass || 'nc2000pass',
-    pbsMsg: cliArgs.msg || process.env.PBS_MSG || fileCfg.pbsMsg || 'よろしくお願いします',
-    replyTriggerText:
-      cliArgs['reply-text'] ?? process.env.REPLY_TRIGGER_TEXT ?? fileCfg.replyTriggerText ?? '応戦します',
-    replyMode: cliArgs['reply-mode'] || process.env.REPLY_MODE || fileCfg.replyMode || 'reply',
-    roomEnterGreetText:
-      cliArgs['greet-text'] ?? process.env.ROOM_ENTER_GREET_TEXT ?? fileCfg.roomEnterGreetText ?? 'よろしくお願いします',
-    postMatchThanksText:
-      cliArgs['thanks-text'] ?? process.env.POST_MATCH_THANKS_TEXT ?? fileCfg.postMatchThanksText ?? 'ありがとうございました',
+    approvedChannelId: strOpt(
+      cliArgs.channel,
+      process.env.APPROVED_CHANNEL_ID,
+      fileCfg.approvedChannelId !== undefined ? String(fileCfg.approvedChannelId) : '',
+      DEFAULT_APPROVED_CHANNEL_ID
+    ),
+    room: strOpt(cliArgs.room, process.env.PBS_ROOM, fileCfg.room, DEFAULT_ROOM),
+    pbsName: strOpt(cliArgs.name, process.env.PBS_NAME, fileCfg.pbsName, 'NC2000Bot'),
+    pbsPass: strOpt(cliArgs.pass, process.env.PBS_PASS, fileCfg.pbsPass, 'nc2000pass'),
+    pbsMsg: strOpt(cliArgs.msg, process.env.PBS_MSG, fileCfg.pbsMsg, 'よろしくお願いします'),
+    roomEnterGreetText: strOpt(
+      cliArgs['greet-text'],
+      process.env.ROOM_ENTER_GREET_TEXT,
+      fileCfg.roomEnterGreetText,
+      'よろしくお願いします'
+    ),
     hostTimeoutSec: parseNonNegativeInt(
       cliArgs['host-timeout-sec'] ?? process.env.HOST_TIMEOUT_SEC ?? fileCfg.hostTimeoutSec,
       240
     ),
-    logDir: cliArgs['log-dir'] || process.env.NC2000_LOG_DIR || fileCfg.logDir || '',
-    stateDir: cliArgs['state-dir'] || process.env.NC2000_STATE_DIR || fileCfg.stateDir || '',
-    nameSalt: cliArgs['name-salt'] || process.env.NC2000_LOG_SALT || fileCfg.nameSalt || '',
-    teamDir: cliArgs['team-dir'] || process.env.PBS_TEAM_DIR || fileCfg.teamDir || '',
-    observeOnly: Boolean(cliArgs.observe || fileCfg.observeOnly),
-    dryRunPbs: Boolean(cliArgs['dry-run-pbs'] || fileCfg.dryRunPbs),
+    logDir: strOpt(cliArgs['log-dir'], process.env.NC2000_LOG_DIR, fileCfg.logDir, ''),
+    teamDir: strOpt(cliArgs['team-dir'], process.env.PBS_TEAM_DIR, fileCfg.teamDir, ''),
   };
 }
 
-class ThinCastleDiscordBot {
+class MinimalCastleDiscordBot {
   constructor(config) {
     this.config = config;
     this.botUserId = null;
-    this.botUsername = null;
     this.ws = null;
     this.heartbeatTimer = null;
     this.heartbeatJitterTimer = null;
     this.reconnectTimer = null;
+    this.reconnectDelayMs = RECONNECT_BASE_MS;
     this.heartbeatAcked = true;
     this.lastSeq = null;
+    this.sessionId = null;
+    this.resumeGatewayUrl = null;
     this.activeMatch = null;
+    this.shuttingDown = false;
   }
 
   log(msg) {
@@ -165,30 +192,39 @@ class ThinCastleDiscordBot {
     }
   }
 
-  scheduleReconnect(delayMs = GATEWAY_RECONNECT_DELAY_MS) {
-    if (this.reconnectTimer) return;
+  scheduleReconnect() {
+    if (this.shuttingDown || this.reconnectTimer) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(RECONNECT_MAX_MS, this.reconnectDelayMs * 2);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.startGateway();
-    }, delayMs);
+    }, delay);
+  }
+
+  safeWsSend(ws, payload) {
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      this.log(`Gateway send error: ${err.message}`);
+      this.clearHeartbeatTimers();
+      try { ws.terminate(); } catch {}
+      return false;
+    }
   }
 
   sendHeartbeat(ws) {
     if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     if (!this.heartbeatAcked) {
-      this.log('Discord Gateway heartbeat ACK missed (zombie connection); terminating socket.');
+      this.log('Gateway heartbeat ACK missed; reconnecting.');
       this.clearHeartbeatTimers();
-      ws.terminate();
+      try { ws.terminate(); } catch {}
       return;
     }
     this.heartbeatAcked = false;
-    try {
-      ws.send(JSON.stringify({ op: 1, d: this.lastSeq }));
-    } catch (err) {
-      this.log(`Discord Gateway heartbeat send error: ${err.message}`);
-      this.clearHeartbeatTimers();
-      ws.terminate();
-    }
+    this.safeWsSend(ws, { op: 1, d: this.lastSeq });
   }
 
   async sendChannelMessage(channelId, content, replyToMessageId = null) {
@@ -199,163 +235,188 @@ class ThinCastleDiscordBot {
     if (replyToMessageId) {
       body.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
     }
-    try {
-      const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bot ${this.config.discordToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(DISCORD_REST_TIMEOUT_MS),
-      });
-      if (!res.ok) {
+    const payload = JSON.stringify(body);
+    for (let attempt = 1; attempt <= DISCORD_REST_MAX_ATTEMPTS; attempt++) {
+      try {
+        const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bot ${this.config.discordToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: payload,
+          signal: AbortSignal.timeout(DISCORD_REST_TIMEOUT_MS),
+        });
+        if (res.ok) return true;
         const text = await res.text().catch(() => '');
+        if (res.status === 429 && attempt < DISCORD_REST_MAX_ATTEMPTS) {
+          let retryMs = 1000;
+          try {
+            const parsed = JSON.parse(text);
+            if (typeof parsed.retry_after === 'number' && Number.isFinite(parsed.retry_after)) {
+              retryMs = Math.ceil(parsed.retry_after * 1000);
+            }
+          } catch {
+            const hdr = Number(res.headers?.get?.('retry-after'));
+            if (Number.isFinite(hdr) && hdr > 0) retryMs = Math.ceil(hdr * 1000);
+          }
+          retryMs = Math.max(100, Math.min(120000, retryMs));
+          this.log(`Discord REST 429 rate-limited; retrying in ${retryMs}ms (attempt ${attempt}/${DISCORD_REST_MAX_ATTEMPTS}).`);
+          await sleepMs(retryMs);
+          continue;
+        }
+        if (res.status >= 500 && attempt < DISCORD_REST_MAX_ATTEMPTS) {
+          this.log(`Discord REST POST ${res.status}; retrying (attempt ${attempt}/${DISCORD_REST_MAX_ATTEMPTS}).`);
+          await sleepMs(500 * attempt);
+          continue;
+        }
         this.log(`Discord REST POST failed (${res.status}): ${text.slice(0, 200)}`);
+        return false;
+      } catch (err) {
+        this.log(`Discord REST error (attempt ${attempt}/${DISCORD_REST_MAX_ATTEMPTS}): ${err.message}`);
+        if (attempt < DISCORD_REST_MAX_ATTEMPTS) {
+          await sleepMs(500 * attempt);
+          continue;
+        }
+        return false;
       }
-    } catch (err) {
-      this.log(`Discord REST error: ${err.message}`);
     }
+    return false;
   }
 
   async handleMessage(msg) {
-    if (!msg) return;
+    if (this.shuttingDown || !msg) return;
     const channelId = String(msg.channel_id || '');
     if (channelId !== this.config.approvedChannelId) return;
-    if (msg.author?.id && msg.author.id === this.botUserId) return;
-
-    if (this.config.observeOnly) {
-      this.log(`[OBSERVE] ch=${channelId} tier=${detectRequestedTier(msg.content)}`);
-      return;
-    }
-
-    const challenge = parseChallengeMention(msg, this.botUserId);
-    if (!challenge) return;
+    if (!isChallengeMention(msg, this.botUserId)) return;
 
     if (this.activeMatch) {
       await this.sendChannelMessage(
         channelId,
-        `現在 ${this.activeMatch.roomLabel}で対戦中です。終了後にまたお声がけください！`,
+        '現在対戦中です。終了後にまたお声がけください！',
         msg.id
       );
       return;
     }
 
-    // Reserve synchronously before awaiting Discord REST to prevent concurrent double-accepts.
-    const matchState = { channelId, tier: challenge.tier, roomLabel: '第K', child: null };
+    // Reserve synchronously to block concurrent double-launches.
+    const matchState = { channelId, replyToId: msg.id, child: null };
     this.activeMatch = matchState;
-
-    this.log(`Challenge accepted (tier=${challenge.tier}); launching native nc2000-bot castle in Room K.`);
-    try {
-      if (this.config.replyTriggerText) {
-        if (this.config.replyMode === 'mention' && challenge.challengerId) {
-          await this.sendChannelMessage(channelId, `<@${challenge.challengerId}> ${this.config.replyTriggerText}`);
-        } else if (this.config.replyMode === 'plain') {
-          await this.sendChannelMessage(channelId, this.config.replyTriggerText);
-        } else {
-          await this.sendChannelMessage(channelId, this.config.replyTriggerText, msg.id);
-        }
-      }
-      this.launchCastleMatch(matchState);
-    } catch (err) {
-      if (this.activeMatch === matchState && !matchState.child) {
-        this.activeMatch = null;
-      }
-      throw err;
-    }
+    this.launchCastleMatch(matchState);
   }
 
   launchCastleMatch(matchState) {
-    const { channelId, tier } = matchState;
+    const { channelId, replyToId } = matchState;
     const cliArgs = [
       'castle',
-      '--room', K_ROOM_URL,
+      '--room', this.config.room,
+      '--mode', 'host',
+      '--games', '1',
       '--name', this.config.pbsName,
       '--pass', this.config.pbsPass,
       '--msg', this.config.pbsMsg,
-      '--tier', tier,
-      '--games', '1',
-      '--mode', 'host',
       '--host-timeout-sec', String(this.config.hostTimeoutSec),
       '--events-stdout',
     ];
     if (this.config.logDir) cliArgs.push('--log-dir', this.config.logDir);
-    if (this.config.stateDir) cliArgs.push('--state-dir', this.config.stateDir);
-    if (this.config.nameSalt) cliArgs.push('--name-salt', this.config.nameSalt);
     if (this.config.teamDir) cliArgs.push('--team-dir', this.config.teamDir);
 
-    if (this.config.dryRunPbs) {
-      this.log(`[DRY-RUN] Would spawn: ${this.config.botBin} ${cliArgs.join(' ')}`);
-      if (this.activeMatch === matchState) this.activeMatch = null;
-      return;
-    }
-
+    this.log(`Spawning nc2000-bot castle (room=${this.config.room}).`);
     const child = spawn(this.config.botBin, cliArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     matchState.child = child;
 
     let entryReplied = false;
-    let entryReplyPromise = Promise.resolve();
-    let matchSummary = null;
-
-    const respondEntry = (status, reason) => {
-      if (entryReplied) return entryReplyPromise;
-      entryReplied = true;
+    let entryStatusReceived = false;
+    let entryReplyInFlight = null;
+    const respondEntry = (status, reason, roomUrl = null) => {
+      if (entryReplied) return Promise.resolve(true);
+      if (entryReplyInFlight) return entryReplyInFlight;
       this.log(`Castle entry_status=${status} reason=${reason || 'none'}`);
-      entryReplyPromise = (async () => {
-        if (status === 'success') {
-          await this.sendChannelMessage(channelId, `${this.config.roomEnterGreetText}\n${K_ROOM_LINK}`);
-        } else {
-          await this.sendChannelMessage(channelId, '現在部屋が利用できません');
-        }
-      })();
-      return entryReplyPromise;
+      const linkTarget = roomUrl || this.config.room;
+      const text =
+        status === 'success'
+          ? `${this.config.roomEnterGreetText}\n${roomTitleLink(linkTarget)}`
+          : '現在部屋が利用できません';
+      const p = this.sendChannelMessage(channelId, text, replyToId)
+        .then(ok => {
+          if (ok) entryReplied = true;
+          return ok;
+        })
+        .finally(() => {
+          if (entryReplyInFlight === p) entryReplyInFlight = null;
+        });
+      entryReplyInFlight = p;
+      return p;
     };
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', line => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) return;
       let ev;
-      try {
-        ev = JSON.parse(line);
-      } catch {
-        return;
-      }
+      try { ev = JSON.parse(trimmed); } catch { return; }
       if (ev.event === 'entry_status') {
-        void respondEntry(ev.status, ev.reason);
-      } else if (ev.event === 'match_end') {
-        matchSummary = ev;
+        entryStatusReceived = true;
+        void respondEntry(ev.status, ev.reason, ev.room_url || null);
       }
     });
 
     child.stderr.on('data', chunk => process.stderr.write(chunk));
 
-    child.on('error', err => {
+    let settled = false;
+    const finish = async reason => {
+      if (settled) return;
+      settled = true;
       rl.close();
+      if (entryReplyInFlight) {
+        await entryReplyInFlight;
+      }
+      if (!entryReplied && !entryStatusReceived) {
+        await respondEntry('failed', reason);
+      }
       if (this.activeMatch === matchState) this.activeMatch = null;
+    };
+
+    child.on('error', err => {
       this.log(`nc2000-bot process error: ${err.message}`);
-      void respondEntry('failed', 'process_error');
+      void finish('process_error');
     });
 
-    child.on('close', async code => {
-      rl.close();
-      if (this.activeMatch === matchState) this.activeMatch = null;
-      if (!entryReplied) {
-        await respondEntry('failed', 'process_closed_before_entry');
-      } else {
-        await entryReplyPromise;
-      }
-      const decisions = matchSummary?.decisions ?? 0;
-      const timedOut = Boolean(matchSummary?.timed_out);
-      const outcome = matchSummary?.outcome ?? 'UNKNOWN';
-      this.log(`nc2000-bot exited code=${code} outcome=${outcome} decisions=${decisions} timedOut=${timedOut}`);
-      if (decisions > 0 && !timedOut && this.config.postMatchThanksText) {
-        await this.sendChannelMessage(channelId, this.config.postMatchThanksText);
-      }
+    child.on('close', code => {
+      this.log(`nc2000-bot exited (code=${code}).`);
+      void finish('process_closed_before_entry');
     });
   }
 
+  shutdown(signal, exitCode = 0) {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+    this.log(`Received ${signal}; shutting down.`);
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.clearHeartbeatTimers();
+    if (this.ws) {
+      try { this.ws.close(1000); } catch {}
+      this.ws = null;
+    }
+    if (this.activeMatch?.child && !this.activeMatch.child.killed) {
+      try { this.activeMatch.child.kill('SIGTERM'); } catch {}
+    }
+    setTimeout(() => process.exit(exitCode), 200).unref();
+  }
+
+  clearSession() {
+    this.sessionId = null;
+    this.resumeGatewayUrl = null;
+    this.lastSeq = null;
+  }
+
   startGateway() {
+    if (this.shuttingDown) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -367,11 +428,11 @@ class ThinCastleDiscordBot {
       try { prev.terminate(); } catch {}
     }
 
-    // Fresh IDENTIFY session: never carry over a sequence number from a prior socket.
-    this.lastSeq = null;
+    const canResume = Boolean(this.sessionId && this.lastSeq !== null);
     this.heartbeatAcked = true;
 
-    const ws = new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json');
+    const url = gatewayUrlWithParams(canResume ? this.resumeGatewayUrl : DEFAULT_GATEWAY_URL);
+    const ws = new WebSocket(url);
     this.ws = ws;
 
     ws.on('message', raw => {
@@ -392,42 +453,64 @@ class ThinCastleDiscordBot {
               this.heartbeatTimer = setInterval(() => this.sendHeartbeat(ws), intervalMs);
             }
           }, jitterMs);
-          ws.send(JSON.stringify({
-            op: 2,
-            d: {
-              token: this.config.discordToken,
-              intents: (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15),
-              properties: { os: process.platform, browser: 'nc2000-thin-discord', device: 'nc2000-thin-discord' },
-            },
-          }));
+          if (this.sessionId && this.lastSeq !== null) {
+            this.log(`Sending RESUME (session=${this.sessionId}, seq=${this.lastSeq}).`);
+            this.safeWsSend(ws, {
+              op: 6,
+              d: {
+                token: this.config.discordToken,
+                session_id: this.sessionId,
+                seq: this.lastSeq,
+              },
+            });
+          } else {
+            // GUILD_MESSAGES (1 << 9) alone delivers `msg.mentions` for direct @mentions
+            // without requiring the privileged MESSAGE_CONTENT intent (avoids 4014 fatal close).
+            this.safeWsSend(ws, {
+              op: 2,
+              d: {
+                token: this.config.discordToken,
+                intents: 1 << 9,
+                properties: { os: process.platform, browser: 'nc2000-bot', device: 'nc2000-bot' },
+              },
+            });
+          }
           break;
         }
         case 11:
           this.heartbeatAcked = true;
           break;
         case 1:
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ op: 1, d: this.lastSeq }));
-          }
+          this.safeWsSend(ws, { op: 1, d: this.lastSeq });
           break;
         case 7:
-        case 9:
-          this.log(`Discord Gateway requested reconnect (op ${pkt.op}); resetting socket.`);
+          this.log('Gateway requested RESUME reconnect (op 7).');
           this.clearHeartbeatTimers();
-          ws.terminate();
+          try { ws.close(4000); } catch {}
+          break;
+        case 9:
+          this.log(`Gateway INVALID_SESSION (resumable=${Boolean(pkt.d)}).`);
+          if (!pkt.d) {
+            this.clearSession();
+          }
+          this.clearHeartbeatTimers();
+          try { ws.terminate(); } catch {}
           break;
         case 0:
           if (pkt.t === 'READY') {
+            this.reconnectDelayMs = RECONNECT_BASE_MS;
             this.botUserId = pkt.d?.user?.id || null;
-            this.botUsername = pkt.d?.user?.username || 'Bot';
+            this.sessionId = pkt.d?.session_id || null;
+            this.resumeGatewayUrl = pkt.d?.resume_gateway_url || null;
             this.log(
-              `READY as ${this.botUsername} (id=${this.botUserId}) watching channel=${this.config.approvedChannelId} botBin=${this.config.botBin}.`
+              `READY as ${pkt.d?.user?.username || 'Bot'} (id=${this.botUserId}) channel=${this.config.approvedChannelId} room=${this.config.room}.`
             );
+          } else if (pkt.t === 'RESUMED') {
+            this.reconnectDelayMs = RECONNECT_BASE_MS;
+            this.log('Gateway session RESUMED.');
           } else if (pkt.t === 'MESSAGE_CREATE') {
             this.handleMessage(pkt.d).catch(err => this.log(`Error: ${err.message}`));
           }
-          break;
-        default:
           break;
       }
     });
@@ -439,8 +522,12 @@ class ThinCastleDiscordBot {
       const reason = reasonBuf ? reasonBuf.toString('utf8') : '';
       this.log(`Gateway closed (code=${code}${reason ? `, reason=${reason}` : ''}).`);
       if (FATAL_GATEWAY_CLOSE_CODES.has(code)) {
-        console.error(`[discord-bot] FATAL gateway close code ${code}; check token and MESSAGE CONTENT intent.`);
-        process.exit(1);
+        console.error(`[discord-bot] FATAL gateway close code ${code}; terminating active child and exiting.`);
+        this.shutdown(`fatal_gateway_${code}`, 1);
+        return;
+      }
+      if (NON_RESUMABLE_CLOSE_CODES.has(code)) {
+        this.clearSession();
       }
       this.scheduleReconnect();
     });
@@ -453,14 +540,22 @@ class ThinCastleDiscordBot {
 }
 
 if (require.main === module) {
-  const cliArgs = parseArgs(process.argv);
-  const config = loadConfig(cliArgs);
+  const config = loadConfig(parseArgs(process.argv));
   if (!config.discordToken) {
-    console.error('[discord-bot] Missing discordToken (set DISCORD_TOKEN or pbs-bot.config.json).');
+    console.error('[discord-bot] ERROR: discordToken not configured.');
     process.exit(1);
   }
-  const bot = new ThinCastleDiscordBot(config);
+  const bot = new MinimalCastleDiscordBot(config);
+  process.on('SIGINT', () => bot.shutdown('SIGINT'));
+  process.on('SIGTERM', () => bot.shutdown('SIGTERM'));
   bot.startGateway();
 }
 
-module.exports = { detectRequestedTier, parseChallengeMention, loadConfig, ThinCastleDiscordBot };
+module.exports = {
+  MinimalCastleDiscordBot,
+  parseArgs,
+  parseNonNegativeInt,
+  roomTitleLink,
+  isChallengeMention,
+  loadConfig,
+};

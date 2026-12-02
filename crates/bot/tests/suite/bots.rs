@@ -6,7 +6,7 @@
 use conformance::fixture::{corpus_files, repo_root, Fixture};
 use nc2000_bot::mcts::Playout;
 use nc2000_bot::{
-    eval, play_game, Agent, BrAgent, EvalWeights, GameResult, MaxDamageAgent, MctsAgent,
+    eval, play_game, Agent, EvalWeights, GameResult, MaxDamageAgent, MctsAgent,
     MctsConfig, RandomAgent, RmAgent, RmConfig, SplitMix64,
 };
 use nc2000_engine::battle::{Outcome, PokemonSet};
@@ -127,23 +127,6 @@ fn rm_smoke_and_determinism() {
     let s2 = duel(&build, &|seed| Box::new(RandomAgent::new(seed)), 2, 3);
     assert!(s1.is_finite() && (0.0..=1.0).contains(&s1));
     assert_eq!(s1, s2, "rm agent must be deterministic per seed");
-}
-
-#[test]
-fn exploit_smoke() {
-    let build = |seed: u64| -> Box<dyn Agent> {
-        let model: Box<dyn Agent> = Box::new(MaxDamageAgent::new());
-        Box::new(BrAgent::new(
-            model,
-            2,
-            MctsConfig { iterations: 32, ..Default::default() },
-            seed,
-        ))
-    };
-    let s1 = duel(&build, &|_| Box::new(MaxDamageAgent::new()), 2, 5);
-    let s2 = duel(&build, &|_| Box::new(MaxDamageAgent::new()), 2, 5);
-    assert!(s1.is_finite() && (0.0..=1.0).contains(&s1));
-    assert_eq!(s1, s2, "br agent must be seed-deterministic");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Offline smoke verification & optional Haswell throughput benchmark.
+//! Offline smoke verification & optional throughput benchmark.
 
 use std::time::Instant;
 
@@ -11,7 +11,11 @@ use serde_json::json;
 use crate::assets::{
     load_dex, load_learnsets, search_profiles, version_info, EMBEDDED_BELIEF_POOL_V3_JSON,
 };
-use crate::logger::{Pseudonymizer, PsProtocolSanitizer};
+use crate::castle::http::prepare_castle_team;
+use crate::castle::page::{parse_battle_turn_html, parse_team_preview_html};
+use crate::castle::transpile::{
+    build_battle_request, transpile_llog, TranspileOptions, TurnPhase,
+};
 use crate::teams::{canonicalize_sets, embedded_v4_pool, import_showdown_txt, pack_team, unpack_team};
 
 pub fn run(bench_iters: u32) -> Result<(), String> {
@@ -25,7 +29,7 @@ pub fn run(bench_iters: u32) -> Result<(), String> {
     let meta_pool: MetaPool = serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON)
         .map_err(|e| format!("parse embedded belief pool: {e}"))?;
 
-    // 1. Team pack / unpack / txt import round-trip
+    // 1. Team pack / unpack / txt import + Castle PD0 preparation smoke
     let t_own = &pool.teams[0].sets;
     let t_opp = &pool.teams[1].sets;
     let packed = pack_team(t_own);
@@ -37,6 +41,10 @@ pub fn run(bench_iters: u32) -> Result<(), String> {
             canon.len(),
             t_own.len()
         ));
+    }
+    let (_, pd0) = prepare_castle_team(t_own, &dex, &learnsets, Ruleset::castle_free())?;
+    if !pd0.starts_with("1_x_") {
+        return Err("PD0 cookie encoding failed".to_string());
     }
 
     let sample_txt = "\
@@ -53,60 +61,106 @@ EVs: 252 HP / 252 Atk / 252 Def / 252 SpA / 252 SpD / 252 Spe
         return Err("showdown .txt import smoke failed".to_string());
     }
 
-    // 2. Pseudonymizer & PS protocol sanitizer check
-    let pseudo = Pseudonymizer::new("selftest-salt");
-    let tok1 = pseudo.ps_token("Alice_123");
-    let tok2 = pseudo.ps_token("alice123");
-    if tok1 != tok2 || !tok1.starts_with("p_") || tok1.len() != 14 {
-        return Err(format!("pseudonymizer unstable: {tok1} vs {tok2}"));
+    // 2. Castle LLOG transpiler + live ProtocolAgent producer/consumer smoke (including Rest status preservation)
+    let mini_llog = r#"
+<table><tr><td>Alice</td><td rowspan=2>vs</td><td>Bob</td></tr>
+<tr><td valign=middle><tt>カビゴン♂ LV55 ○</tt><br><tt>ポリゴン2 LV50 ○</tt><br><tt>ニドラン♂ LV50 ○</tt></td>
+<td valign=middle><tt>サンダー LV55 ○</tt><br><tt>サンダース♂ LV50 ○</tt><br><tt>ニドラン♀ LV50 ○</tt></td></tr></table>
+<hr>
+<P ALIGN="left"><B>Alice</B>は<B>カビゴン</B>を繰り出した！</P>
+<P ALIGN="right"><B>Bob</B>は<B>サンダー</B>を繰り出した！</P>
+<hr>
+<P ALIGN="right"><IMG ALT="Bobの"><B>サンダー</B>の<B>10まんボルト</B>！</P>
+<P ALIGN="right"><IMG ALT="Aliceの"><B>カビゴン</B>の HP 292→ 210</P>
+<P ALIGN="left"><IMG ALT="Aliceの"><B>カビゴン</B>の<B>ねむる</B>！<BR><B>カビゴン</B>は眠りはじめた！<BR><B>カビゴン</B>の HP 210→ 292</P>
+"#;
+    let parsed_prev = parse_team_preview_html(mini_llog)?;
+    let transpiled = transpile_llog(
+        mini_llog,
+        Some(&parsed_prev),
+        &TranspileOptions {
+            emit_next_turn_on_tail: true,
+            ..Default::default()
+        },
+    )?;
+    if !transpiled.unrecognized_lines.is_empty() {
+        return Err(format!(
+            "castle transpiler smoke had unrecognized lines: {:?}",
+            transpiled.unrecognized_lines
+        ));
     }
-    let mut san = PsProtocolSanitizer::new();
-    let p_line = san
-        .sanitize_line("|player|p1|Alice_123|1|1500", &pseudo)
-        .ok_or("player line dropped")?;
-    if p_line.contains("Alice") || !p_line.contains(&tok1) {
-        return Err(format!("player line not pseudonymized: {p_line}"));
+    let mut tr_agent = ProtocolAgent::new_with_ruleset(
+        &dex,
+        0,
+        meta_pool.clone(),
+        RmConfig {
+            c: search_profiles().blind.c,
+            ..RmConfig::default()
+        },
+        41,
+        Ruleset::castle_free(),
+    );
+    let mini_own = vec![
+        imported[0].clone(),
+        import_showdown_txt("Porygon2 @ Miracle Berry\nLevel: 50\n- Ice Beam\n- Recover\n", &dex)?
+            .pop()
+            .unwrap(),
+        import_showdown_txt("Nidoran-M (M) @ Gold Berry\nLevel: 50\n- Horn Attack\n", &dex)?
+            .pop()
+            .unwrap(),
+    ];
+    tr_agent.set_own_team(mini_own.clone());
+    for line in &transpiled.lines {
+        tr_agent.push_line(&dex, line);
     }
-    if san.sanitize_line("|c|Alice|hello", &pseudo).is_some() {
-        return Err("chat line leaked through sanitizer".to_string());
+    if tr_agent.tracker().mon_status(0, 0) != nc2000_engine::state::Status::Slp {
+        return Err("castle transpiler Rest turn lost sleep status in ProtocolTracker".to_string());
+    }
+    let mini_bt_html = r#"
+<table><tr><td>Alice</td><td>Bob</td></tr>
+<tr><td>カビゴン♂ L55</td><td>サンダー L55</td></tr>
+<tr><td>HP 292/292</td><td>HP 197/197</td></tr>
+<tr><td>眠</td><td>通常</td></tr></table>
+<select name="MOVE">
+<option value="W1">すてみタックル[24]</option>
+<option value="W2">のろい[16]</option>
+<option value="W3">ねむる[16]</option>
+<option value="W4">ねごと[16]</option>
+<option value="C2">ポリゴン2[192/192]</option>
+<option value="C3">ニドラン♂[153/153]</option>
+</select><input type="hidden" name="NOW" value="1">
+"#;
+    let mini_bt = parse_battle_turn_html(mini_bt_html);
+    let (mini_req, mini_table) = build_battle_request(
+        &dex,
+        0,
+        &mini_own,
+        &parsed_prev.p1_mons,
+        &[0, 1, 2],
+        &mini_bt,
+        None,
+        Some(&transpiled),
+        tr_agent.tracker(),
+        TurnPhase::Input,
+    )?;
+    if !tr_agent.on_request(&dex, &mini_req).map_err(|e| format!("mini on_request: {e}"))? {
+        return Err("mini castle battle frame did not owe a decision".to_string());
+    }
+    tr_agent.step(&dex, 32).map_err(|e| format!("mini step: {e}"))?;
+    let mini_choice = tr_agent.best(&dex).ok_or("mini castle battle returned no choice")?;
+    if mini_table.resolve(&mini_choice).is_none() {
+        return Err(format!("mini choice `{mini_choice}` failed ActionTable lookup"));
     }
 
-    // 3. PS Stadium 2 ProtocolAgent preview + battle search smoke
+    // 3. Castle (`castle-free`) ProtocolAgent preview + benchmark smoke
     let cfg = RmConfig {
         c: search_profiles().blind.c,
         ..RmConfig::default()
     };
-    let mut ps_b = Battle::from_fixture(&dex, "1,2,3,4", t_own, t_opp)
-        .map_err(|e| format!("ps battle init: {e:?}"))?;
-    let mut ps_agent = ProtocolAgent::new(&dex, 0, meta_pool.clone(), cfg.clone(), 42);
-    ps_agent.set_own_team(t_own.clone());
-    let mut ch = nc2000_bot::player::PlayerChannel::new(0);
-    let frame = ch
-        .frame(&mut ps_b, &dex)
-        .map_err(|e| format!("player frame: {e}"))?;
-    for line in &frame.lines {
-        ps_agent.push_line(&dex, line);
-    }
-    let req_str = frame.request.to_string();
-    let owes = ps_agent
-        .on_request(&dex, &req_str)
-        .map_err(|e| format!("ps on_request: {e}"))?;
-    if !owes {
-        return Err("ps preview did not owe a decision".to_string());
-    }
-    let bench_start = Instant::now();
-    let done = ps_agent
-        .step(&dex, bench_iters.max(64))
-        .map_err(|e| format!("ps step: {e}"))?;
-    let bench_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
-    let ps_choice = ps_agent
-        .best(&dex)
-        .ok_or("ps preview returned no choice")?;
-
-    // 4. Castle (`castle-free`) ProtocolAgent preview smoke
-    let castle_ruleset = Ruleset::parse_id("castle-free").ok_or("castle-free ruleset missing")?;
-    let mut castle_b = Battle::from_fixture_with_ruleset(&dex, "1,2,3,4", t_own, t_opp, castle_ruleset)
-        .map_err(|e| format!("castle battle init: {e:?}"))?;
+    let castle_ruleset = Ruleset::castle_free();
+    let mut castle_b =
+        Battle::from_fixture_with_ruleset(&dex, "1,2,3,4", t_own, t_opp, castle_ruleset)
+            .map_err(|e| format!("castle battle init: {e:?}"))?;
     let mut castle_agent =
         ProtocolAgent::new_with_ruleset(&dex, 0, meta_pool, cfg, 43, castle_ruleset);
     castle_agent.set_own_team(t_own.clone());
@@ -124,15 +178,17 @@ EVs: 252 HP / 252 Atk / 252 Def / 252 SpA / 252 SpD / 252 Spe
     if !castle_owes {
         return Err("castle preview did not owe a decision".to_string());
     }
+    let bench_start = Instant::now();
     let castle_done = castle_agent
-        .step(&dex, 64)
+        .step(&dex, bench_iters.max(64))
         .map_err(|e| format!("castle step: {e}"))?;
+    let bench_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
     let castle_choice = castle_agent
         .best(&dex)
         .ok_or("castle preview returned no choice")?;
 
     let iters_per_sec = if bench_ms > 0.0 {
-        (done as f64) / (bench_ms / 1000.0)
+        (castle_done as f64) / (bench_ms / 1000.0)
     } else {
         0.0
     };
@@ -141,13 +197,12 @@ EVs: 252 HP / 252 Atk / 252 Def / 252 SpA / 252 SpD / 252 Spe
         "ok": true,
         "version": version_info(),
         "v4_teams": pool.teams.len(),
-        "ps_preview_choice": ps_choice,
-        "ps_bench_iters": done,
-        "ps_bench_ms": (bench_ms * 10.0).round() / 10.0,
-        "ps_iters_per_sec": iters_per_sec.round() as u64,
         "castle_ruleset": castle_agent.ruleset().canonical_id(),
         "castle_preview_choice": castle_choice,
-        "castle_iters": castle_done,
+        "castle_bench_iters": castle_done,
+        "castle_bench_ms": (bench_ms * 10.0).round() / 10.0,
+        "castle_iters_per_sec": iters_per_sec.round() as u64,
+        "transpile_lines": transpiled.lines.len(),
         "total_ms": t0.elapsed().as_millis(),
     });
     println!("{summary}");

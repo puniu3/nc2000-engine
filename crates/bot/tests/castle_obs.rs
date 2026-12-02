@@ -4,17 +4,14 @@ use conformance::load_dex;
 use nc2000_bot::belief::supplemental_prior_count;
 use nc2000_bot::blind::resample_hidden_timers;
 use nc2000_bot::duel::DuelSpec;
-use nc2000_bot::fork::ForkSpec;
 use nc2000_bot::import::{announce_hp_mode, impute_hp_mode, ProtocolAgent, ProtocolTracker};
 use nc2000_bot::player_state::{HiddenTimerKind, HiddenTimerSpec};
 use nc2000_bot::position::{max_pp_for_ruleset, PositionSpec};
 use nc2000_bot::preview::{BakeCfg, MetaPool, MetaTeam};
 use nc2000_bot::runner::{effective_turn_cap, judge_castle_turn_limit};
-use nc2000_bot::teamgen::TeamGen;
 use nc2000_bot::{Belief, Observer, RmConfig, SplitMix64};
 use nc2000_engine::battle::{Outcome, PokemonSet};
 use nc2000_engine::dex::{toid, Dex};
-use nc2000_engine::replay::Recorder;
 use nc2000_engine::rules::Ruleset;
 use nc2000_engine::state::{ActionKind, Battle, Scalar, Status, DK};
 
@@ -486,70 +483,6 @@ fn import_castle_den_100_exact_hp_and_ruleset_preservation() {
 }
 
 #[test]
-fn teamgen_castle_item_swaps_and_dummy_items() {
-    let dex = load_dex();
-    let ls_text = include_str!("../../../data/learnsets-gen2.json");
-    let pool_text = include_str!("../../../data/meta-pool-v0/meta-pool.json");
-
-    let gen_ps = TeamGen::new(&dex, ls_text, pool_text).unwrap();
-    let gen_castle = TeamGen::new(&dex, ls_text, pool_text)
-        .unwrap()
-        .with_ruleset(Ruleset::castle_tournament());
-    assert_eq!(gen_ps.ruleset(), Ruleset::PsStadium2);
-    assert_eq!(gen_castle.ruleset(), Ruleset::castle_tournament());
-
-    // Team with Dragonite (Outrage -> Dragon damaging move) and a teammate holding Miracle Berry
-    let raw = vec![
-        serde_json::json!({
-            "species": "Dragonite",
-            "level": 55,
-            "item": "",
-            "moves": ["Outrage", "Thunderbolt", "Fire Blast", "Wing Attack"]
-        }),
-        serde_json::json!({
-            "species": "Snorlax",
-            "level": 50,
-            "item": "Miracle Berry",
-            "moves": ["Body Slam", "Earthquake", "Curse", "Rest"]
-        }),
-    ];
-
-    let ps_items: BTreeSet<String> = gen_ps
-        .non_dominated_items(&dex, &raw, 0, true)
-        .into_iter()
-        .map(|s| toid(&s))
-        .collect();
-    assert!(ps_items.contains("dragonfang"));
-    assert!(!ps_items.contains("dragonscale"));
-    assert!(ps_items.contains("bitterberry"));
-    assert!(!ps_items.contains("iceberry"));
-    assert!(!ps_items.contains("mail"));
-    assert!(!ps_items.contains("fastball"));
-    assert!(!ps_items.contains("firestone"));
-
-    let castle_items: BTreeSet<String> = gen_castle
-        .non_dominated_items(&dex, &raw, 0, true)
-        .into_iter()
-        .map(|s| toid(&s))
-        .collect();
-    assert!(castle_items.contains("dragonscale"), "Castle must offer Dragon Scale for Dragon moves");
-    assert!(!castle_items.contains("dragonfang"), "Castle must NOT offer inert Dragon Fang");
-    assert!(castle_items.contains("iceberry"), "Castle must offer Ice Berry (ID 81) when Miracle Berry is held");
-    assert!(!castle_items.contains("bitterberry"), "Castle must NOT offer inert Bitter Berry (ID 84)");
-    assert!(castle_items.contains("mail"), "Castle must permit Mail as dummy Thief-bait item");
-    assert!(castle_items.contains("fastball"), "Castle must permit Apricorn balls as dummy items");
-    assert!(castle_items.contains("firestone"), "Castle must permit stones as dummy items");
-
-    // Non-Dragon move holder must NOT receive Dragon Scale in Castle
-    let castle_lax_items: BTreeSet<String> = gen_castle
-        .non_dominated_items(&dex, &raw, 1, true)
-        .into_iter()
-        .map(|s| toid(&s))
-        .collect();
-    assert!(!castle_lax_items.contains("dragonscale"));
-}
-
-#[test]
 fn runner_duel_preview_castle_turn_limit_and_probe_12a_judge() {
     let dex = load_dex();
 
@@ -848,60 +781,7 @@ fn belief_castle_legality_filtering_and_warning_tolerance() {
 }
 
 #[test]
-fn teamgen_castle_canonize_learnsets_and_jp_events() {
-    let dex = load_dex();
-    let ls_text = include_str!("../../../data/learnsets-gen2.json");
-    let pool_text = include_str!("../../../data/meta-pool-v0/meta-pool.json");
-    let gen_castle = TeamGen::new(&dex, ls_text, pool_text)
-        .unwrap()
-        .with_ruleset(Ruleset::castle_tournament());
-    let gen_ps = TeamGen::new(&dex, ls_text, pool_text).unwrap();
-
-    // Castle non_dominated_moves excludes NYPC Snorlax Lovely Kiss and allows JP-event Donphan Encore
-    let castle_lax_moves: BTreeSet<String> = gen_castle
-        .non_dominated_moves(&dex, "snorlax", 55, &[])
-        .into_iter()
-        .map(|m| toid(&m))
-        .collect();
-    assert!(!castle_lax_moves.contains("lovelykiss"), "Castle teamgen must exclude NYPC Lovely Kiss");
-
-    let castle_donphan_moves: BTreeSet<String> = gen_castle
-        .non_dominated_moves(&dex, "donphan", 50, &[])
-        .into_iter()
-        .map(|m| toid(&m))
-        .collect();
-    assert!(
-        castle_donphan_moves.contains("encore"),
-        "Castle teamgen must explore Castle-legal JP-event Donphan Encore"
-    );
-    let ps_donphan_moves: BTreeSet<String> = gen_ps
-        .non_dominated_moves(&dex, "donphan", 50, &[])
-        .into_iter()
-        .map(|m| toid(&m))
-        .collect();
-    assert!(!ps_donphan_moves.contains("encore"), "PS teamgen must NOT emit Donphan Encore");
-
-    // TeamGen::canonize accepts warning-only Castle team (inert Bitter Berry) + JP-event Donphan Encore
-    let raw_castle_legal = vec![
-        serde_json::json!({"species": "Donphan", "level": 50, "item": "Bitter Berry", "moves": ["Encore", "Earthquake", "Rest", "Sleep Talk"]}),
-        serde_json::json!({"species": "Snorlax", "level": 55, "item": "Leftovers", "moves": ["Body Slam", "Earthquake", "Curse", "Rest"]}),
-        serde_json::json!({"species": "Zapdos", "level": 50, "item": "Mint Berry", "moves": ["Thunderbolt", "Drill Peck", "Rest", "Sleep Talk"]}),
-        serde_json::json!({"species": "Starmie", "level": 50, "item": "Miracle Berry", "moves": ["Surf", "Psychic", "Recover", "Rapid Spin"]}),
-        serde_json::json!({"species": "Raikou", "level": 50, "item": "Magnet", "moves": ["Thunderbolt", "Roar", "Rest", "Sleep Talk"]}),
-        serde_json::json!({"species": "Exeggutor", "level": 50, "item": "Gold Berry", "moves": ["Psychic", "Giga Drain", "Stun Spore", "Explosion"]}),
-    ];
-    assert!(
-        gen_castle.canonize(&dex, &raw_castle_legal).is_some(),
-        "Castle TeamGen::canonize must accept warning-only + JP-event teams"
-    );
-    assert!(
-        gen_ps.canonize(&dex, &raw_castle_legal).is_none(),
-        "PS TeamGen::canonize must reject JP-event Donphan Encore"
-    );
-}
-
-#[test]
-fn position_spec_and_replay_origin_preserve_castle_ruleset() {
+fn position_spec_preserves_castle_ruleset() {
     let dex = load_dex();
 
     // Base-40 PP move (Splash): 64 on Castle vs 61 on PS
@@ -977,49 +857,6 @@ fn position_spec_and_replay_origin_preserve_castle_ruleset() {
     assert_eq!(agent.battle().unwrap().sides[1].roster[0].hp, 37);
     let roundtrip = agent.to_position_spec(&dex).unwrap();
     assert_eq!(roundtrip.ruleset.as_deref(), Some("castle-tournament"));
-
-    // ReplayOrigin::agent & ForkSpec on a Castle NC2- replay must preserve Castle ruleset!
-    let mut b_castle = Battle::from_fixture_with_ruleset(
-        &dex,
-        "1,2,3,4",
-        &own,
-        &foe,
-        Ruleset::castle_tournament(),
-    )
-    .unwrap();
-    let mut rec = Recorder::new(&dex, &b_castle, [own.clone(), foe.clone()], "1,2,3,4");
-    rec.replay.open = false;
-    rec.replay.bot_side = 0;
-    let mut alt_input = String::new();
-    let mut fork_round = 0usize;
-    for r in 0..4 {
-        if b_castle.outcome().is_some() {
-            break;
-        }
-        let needs = b_castle.needs_choice();
-        let mut step_picks = Vec::new();
-        for side in 0..2 {
-            if needs[side] {
-                let legal = b_castle.legal_choices(&dex, side);
-                if side == 0 && b_castle.turn > 0 && alt_input.is_empty() {
-                    fork_round = r;
-                    alt_input = legal.last().unwrap().to_input(&dex);
-                }
-                step_picks.push((side, legal[0].to_input(&dex)));
-            }
-        }
-        for (side, c) in &step_picks {
-            rec.choose(&dex, &mut b_castle, *side, c).unwrap();
-        }
-    }
-    let code = rec.replay.encode(&dex).unwrap();
-    let fork = ForkSpec::from_replay(&dex, &code, fork_round, &alt_input, &pool).unwrap();
-    assert_eq!(fork.position.resolved_ruleset().unwrap(), Ruleset::castle_tournament());
-    let fork_agent = fork.bot_agent(&dex, pool, RmConfig::default(), 11).unwrap();
-    assert_eq!(fork_agent.ruleset(), Ruleset::castle_tournament());
-    assert_eq!(fork_agent.battle().unwrap().ruleset, Ruleset::castle_tournament());
-    let fork_battle = fork.battle(&dex, 99).unwrap();
-    assert_eq!(fork_battle.ruleset, Ruleset::castle_tournament());
 }
 
 #[test]

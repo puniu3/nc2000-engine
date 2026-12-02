@@ -1,17 +1,11 @@
-mod assets;
-mod castle;
-mod logger;
-mod ps;
-mod selftest;
-mod teams;
-
 use clap::{Parser, Subcommand};
+use nc2000_bot_cli::{assets, castle, ps, selftest};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "nc2000-bot",
     version,
-    about = "Self-contained native Pokemon Showdown & Gym Leader's Castle bot for Gen 2 NC2000"
+    about = "Self-contained native Gym Leader's Castle & PS bot for Gen 2 NC2000"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -20,13 +14,13 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Play on a Pokemon Showdown server over WebSocket
-    Ps(ps::PsArgs),
     /// Play on Gym Leader's Castle (PS.cgi / PDINPUT.cgi)
     Castle(castle::CastleArgs),
-    /// Run offline smoke verification and optional Haswell throughput benchmark
+    /// Play on a Pokemon Showdown server over WebSocket
+    Ps(ps::PsArgs),
+    /// Run offline smoke verification and optional throughput benchmark
     SelfTest {
-        /// Iterations for the PS preview throughput benchmark
+        /// Iterations for the preview throughput benchmark
         #[arg(long, default_value_t = 256)]
         bench_iters: u32,
     },
@@ -37,8 +31,8 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
-        Command::Ps(args) => ps::run(args),
         Command::Castle(args) => castle::run(args),
+        Command::Ps(args) => ps::run(args),
         Command::SelfTest { bench_iters } => selftest::run(bench_iters),
         Command::Version => {
             println!("{}", assets::version_info());

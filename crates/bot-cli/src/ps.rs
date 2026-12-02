@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use nc2000_bot::preview::MetaPool;
-use nc2000_bot::{BeliefPrior, PickPrior, ProtocolAgent, RmConfig};
+use nc2000_bot::{BeliefPrior, PickPrior, ProtocolAgent, RmConfig, SplitMix64};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex};
 use nc2000_engine::rules::Ruleset;
@@ -28,12 +28,10 @@ use crate::assets::{
     live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso, EMBEDDED_BELIEF_POOL_V3_JSON,
 };
-use crate::logger::{
-    append_jsonl, normalize_set_nicknames, sanitize_ps_request, PsProtocolSanitizer, Pseudonymizer,
-};
+use crate::logger::append_jsonl;
 use crate::teams::{
     canonicalize_sets, embedded_v4_pool, load_pool_file, load_team_dir, pack_team, pick_team,
-    unpack_team, ChosenTeam, SmallRng, TeamPool,
+    unpack_team, ChosenTeam, TeamPool,
 };
 
 const DYNAMIC_OPEN_FORMAT_ID: &str = "gen2nintendocup2000noohkostadium2strict";
@@ -117,12 +115,9 @@ pub struct PsArgs {
     /// Optional team preview pick prior JSON path
     #[arg(long)]
     pub pick_prior: Option<String>,
-    /// Directory for pseudonymized decision and match JSONL logs
+    /// Directory for plaintext decision and match JSONL logs
     #[arg(long)]
     pub log_dir: Option<String>,
-    /// Salt for player name pseudonymization
-    #[arg(long, env = "NC2000_LOG_SALT", default_value = "nc2000-default-salt")]
-    pub name_salt: String,
     /// Minimal console logging
     #[arg(long, default_value_t = false)]
     pub quiet: bool,
@@ -247,7 +242,7 @@ fn parse_level_from_details(details: &str) -> u32 {
     100
 }
 
-fn random_choice(req: &Value, rng: &mut SmallRng) -> String {
+fn random_choice(req: &Value, rng: &mut SplitMix64) -> String {
     if req.get("teamPreview").and_then(Value::as_bool).unwrap_or(false) {
         let mons = req
             .get("side")
@@ -269,7 +264,7 @@ fn random_choice(req: &Value, rng: &mut SmallRng) -> String {
             for _ in 0..200 {
                 let mut order: Vec<usize> = (1..=mons.len()).collect();
                 for i in (1..order.len()).rev() {
-                    let j = rng.next_usize(i + 1);
+                    let j = rng.below(i + 1);
                     order.swap(i, j);
                 }
                 let pick = &order[..size.min(order.len())];
@@ -308,7 +303,7 @@ fn random_choice(req: &Value, rng: &mut SmallRng) -> String {
                 .map(|(i, _)| i + 1)
                 .collect();
             if !can.is_empty() {
-                return format!("switch {}", can[rng.next_usize(can.len())]);
+                return format!("switch {}", can[rng.below(can.len())]);
             }
         }
         return "default".to_string();
@@ -323,11 +318,17 @@ fn random_choice(req: &Value, rng: &mut SmallRng) -> String {
         let can: Vec<usize> = moves
             .iter()
             .enumerate()
-            .filter(|(_, m)| !m.get("disabled").and_then(Value::as_bool).unwrap_or(false))
+            .filter(|(_, m)| {
+                !match m.get("disabled") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => !s.is_empty(),
+                    _ => false,
+                }
+            })
             .map(|(i, _)| i + 1)
             .collect();
         if !can.is_empty() {
-            return format!("move {}", can[rng.next_usize(can.len())]);
+            return format!("move {}", can[rng.below(can.len())]);
         }
         return "move 1".to_string();
     }
@@ -417,9 +418,8 @@ struct BattleDriver {
     dynamic_opp_sets: Option<Vec<PokemonSet>>,
     line_buffer: Vec<String>,
     visible_lines: Vec<String>,
-    sanitized_lines: Vec<String>,
-    sanitizer: PsProtocolSanitizer,
     logged_line_count: usize,
+    agent_seed: u64,
     protocol_reset: bool,
     logged_rqids: HashSet<String>,
     pending_req: Option<String>,
@@ -458,9 +458,8 @@ impl BattleDriver {
             dynamic_opp_sets: None,
             line_buffer: Vec::new(),
             visible_lines: Vec::new(),
-            sanitized_lines: Vec::new(),
-            sanitizer: PsProtocolSanitizer::new(),
             logged_line_count: 0,
+            agent_seed: 0,
             protocol_reset: false,
             logged_rqids: HashSet::new(),
             pending_req: None,
@@ -490,8 +489,6 @@ impl BattleDriver {
         self.agent = None;
         self.line_buffer.clear();
         self.visible_lines.clear();
-        self.sanitized_lines.clear();
-        self.sanitizer = PsProtocolSanitizer::new();
         self.logged_line_count = 0;
         self.protocol_reset = true;
         self.pending_req = None;
@@ -568,8 +565,7 @@ struct RuntimeCtx {
     meta_pool: MetaPool,
     belief_prior: Option<Arc<BeliefPrior>>,
     pick_prior: Option<Arc<PickPrior>>,
-    pseudo: Pseudonymizer,
-    rng: SmallRng,
+    rng: SplitMix64,
     dynamic_open: bool,
     static_opp_sets: Option<Vec<PokemonSet>>,
     adaptive_battle: bool,
@@ -742,7 +738,6 @@ pub fn run(args: PsArgs) -> Result<(), String> {
 
     let seed_pinned = args.seed.is_some();
     let base_seed = args.seed.unwrap_or_else(os_entropy_u64);
-    let pseudo = Pseudonymizer::new(args.name_salt.clone());
     let mut ctx = RuntimeCtx {
         args,
         dex,
@@ -750,8 +745,7 @@ pub fn run(args: PsArgs) -> Result<(), String> {
         meta_pool,
         belief_prior,
         pick_prior,
-        pseudo,
-        rng: SmallRng::new(base_seed),
+        rng: SplitMix64::new(base_seed),
         dynamic_open,
         static_opp_sets,
         adaptive_battle,
@@ -1081,11 +1075,7 @@ pub fn run(args: PsArgs) -> Result<(), String> {
                             let packed = pack_team(&team.sets);
                             send_ws(&mut ws, &format!("|/utm {packed}"));
                             send_ws(&mut ws, &format!("|/accept {from}"));
-                            ctx.log(&format!(
-                                "accepting {} (team {})",
-                                ctx.pseudo.ps_token(&from),
-                                team.label
-                            ));
+                            ctx.log(&format!("accepting {from} (team {})", team.label));
                             current_team = Some(team);
                             pending_challenges.remove(&from);
                         }
@@ -1387,9 +1377,6 @@ fn handle_battle_line(
     }
     driver.line_buffer.push(line.to_string());
     driver.visible_lines.push(line.to_string());
-    if let Some(san) = driver.sanitizer.sanitize_line(line, &ctx.pseudo) {
-        driver.sanitized_lines.push(san);
-    }
     if cmd == "win" || cmd == "tie" {
         finalize_battle(ctx, driver, ws);
     }
@@ -1486,6 +1473,7 @@ fn act_battle(
         } else {
             os_entropy_u64()
         };
+        driver.agent_seed = seed;
         let mut agent = ProtocolAgent::new(&ctx.dex, side, ctx.meta_pool.clone(), cfg, seed);
         agent.set_own_team(driver.own_team.sets.clone());
         if let Some(opp) = driver
@@ -1616,21 +1604,14 @@ fn record_ps_decision(
     if !driver.logged_rqids.insert(rqid_key) {
         return;
     }
-    let delta = driver.sanitized_lines[driver.logged_line_count..].to_vec();
-    driver.logged_line_count = driver.sanitized_lines.len();
-    let foe_token = driver
-        .foe_name
-        .as_deref()
-        .map(|n| ctx.pseudo.ps_token(n))
-        .unwrap_or_else(|| "p_unknown".to_string());
+    let delta = driver.visible_lines[driver.logged_line_count..].to_vec();
+    driver.logged_line_count = driver.visible_lines.len();
     let opp_team = driver
         .dynamic_opp_sets
         .as_ref()
-        .or(ctx.static_opp_sets.as_ref())
-        .map(|s| normalize_set_nicknames(s));
+        .or(ctx.static_opp_sets.as_ref());
 
     let row = json!({
-        "version": 4,
         "type": "decision",
         "ts": utc_now_iso(),
         "match_id": driver.match_id,
@@ -1639,18 +1620,18 @@ fn record_ps_decision(
         "rqid": req.get("rqid"),
         "side": driver.side.unwrap_or(0),
         "turn": driver.turn,
-        "foe_token": foe_token,
+        "foe": driver.foe_name,
         "format": ctx.args.format,
         "mode": ctx.args.mode,
         "driver": driver_kind,
         "search_c": ctx.search_c,
         "iterations": iterations,
         "think_ms": think_ms,
-        "seed": ctx.base_seed.wrapping_mul(1000).wrapping_add(driver.battle_idx),
+        "seed": driver.agent_seed,
         "team_label": driver.own_team.label,
-        "own_team": normalize_set_nicknames(&driver.own_team.sets),
+        "own_team": driver.own_team.sets,
         "opp_team": opp_team,
-        "request": sanitize_ps_request(req, &ctx.pseudo),
+        "request": req,
         "protocol_reset": driver.protocol_reset,
         "protocol_delta": delta,
         "submitted": choice,
@@ -1685,25 +1666,19 @@ fn finalize_battle(
     ctx.total_turns += driver.turn as u64;
 
     if let Some(path) = ctx.log_matches_path() {
-        let foe_token = driver
-            .foe_name
-            .as_deref()
-            .map(|n| ctx.pseudo.ps_token(n))
-            .unwrap_or_else(|| "p_unknown".to_string());
-        let tail = driver.sanitized_lines[driver.logged_line_count..].to_vec();
+        let tail = driver.visible_lines[driver.logged_line_count..].to_vec();
         let row = json!({
-            "version": 2,
             "type": "match",
             "ts": utc_now_iso(),
             "match_id": driver.match_id,
             "battle": driver.battle_idx,
             "side": driver.side.unwrap_or(0),
-            "foe_token": foe_token,
+            "foe": driver.foe_name,
             "result": result,
             "turns": driver.turn,
             "decisions": driver.decisions,
             "team_label": driver.own_team.label,
-            "own_team": normalize_set_nicknames(&driver.own_team.sets),
+            "own_team": driver.own_team.sets,
             "mode": ctx.args.mode,
             "protocol_reset": driver.protocol_reset,
             "protocol_tail": tail,

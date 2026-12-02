@@ -78,6 +78,14 @@ pub fn action_input(dex: &Dex, choice: SearchChoice) -> String {
     }
 }
 
+pub fn find_choice(dex: &Dex, legal: &[SearchChoice], input: &str) -> Option<SearchChoice> {
+    let input = input.trim();
+    legal
+        .iter()
+        .copied()
+        .find(|&c| c.to_input(dex) == input || action_input(dex, c) == input)
+}
+
 fn player_request(battle: &Battle, dex: &Dex, side: usize, choices: &[SearchChoice]) -> Value {
     let sd = &battle.sides[side];
     let pokemon: Vec<Value> = sd

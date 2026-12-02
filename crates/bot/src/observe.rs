@@ -330,9 +330,13 @@ impl Observer {
             let max_possible_maxhp = crate::hp_evidence::calc_maxhp(base_hp, m.level, 15, 63);
             let den_is_plausible_maxhp =
                 m.hp_den >= min_possible_maxhp && m.hp_den <= max_possible_maxhp;
-            let is_scaled_placeholder = (m.hp_den == crate::import::HP_DEN_PERCENT
-                || m.hp_den == crate::import::HP_DEN_PIXELS)
-                && !den_is_plausible_maxhp;
+            let unknown_max_exact = m.hp_exact.is_some()
+                && (m.hp_den == crate::import::HP_DEN_PIXELS
+                    || m.hp_den == crate::import::HP_DEN_PERCENT);
+            let is_scaled_placeholder = unknown_max_exact
+                || ((m.hp_den == crate::import::HP_DEN_PERCENT
+                    || m.hp_den == crate::import::HP_DEN_PIXELS)
+                    && !den_is_plausible_maxhp);
             let observed_maxhp = if !m.fainted
                 && m.hp_den > 0
                 && !is_scaled_placeholder
@@ -398,6 +402,11 @@ impl Observer {
             if slot < obs.mons.len() {
                 obs.opp_hp[slot] = if ms.fainted {
                     Some((0, crate::import::HP_DEN_PERCENT as u32))
+                } else if ms.hp_exact.is_some()
+                    && (ms.hp_den == crate::import::HP_DEN_PIXELS
+                        || ms.hp_den == crate::import::HP_DEN_PERCENT)
+                {
+                    None
                 } else if ms.hp_den > 0 {
                     Some((ms.hp_num.max(0) as u32, ms.hp_den as u32))
                 } else {
@@ -885,11 +894,13 @@ impl Observer {
                     let slot = self.opp_subject(subj).or_else(|| self.opp_switch_slot(det, dex));
                     self.opp_active = slot;
                     if let Some(m) = slot {
-                        let (hp, st, has_frac) = Self::parse_hp_status(hp_s);
-                        if let Some(pair) = hp {
-                            dirty |= self.record_observed_hp(m, pair, has_frac);
+                        if !hp_s.trim().is_empty() {
+                            let (hp, st, has_frac) = Self::parse_hp_status(hp_s);
+                            if let Some(pair) = hp {
+                                dirty |= self.record_observed_hp(m, pair, has_frac);
+                            }
+                            self.opp_status[m] = st;
                         }
-                        self.opp_status[m] = st;
                     }
                 } else if self.subject_is_own_side(subj) {
                     let sp_name = det.split(',').next().unwrap_or("");
@@ -972,7 +983,8 @@ impl Observer {
             }
             "-cureteam" => {
                 let subj = parts.get(1).copied().unwrap_or("");
-                if self.subject_is_opp_side(subj) {
+                let opp_tag = if self.opp() == 0 { "p1" } else { "p2" };
+                if self.subject_is_opp_side(subj) || subj == opp_tag {
                     self.opp_status.iter_mut().for_each(|s| *s = Status::None);
                 }
             }

@@ -715,12 +715,13 @@ fn validate_set(
             out.push(err("move-unknown", mon_with(json!({ "move": id }))));
             continue;
         }
-        if seen_moves.contains(&id.as_str()) {
+        // learnset membership (typed Hidden Power collapses onto the base id)
+        let base = if hidden_power_type(id).is_some() { "hiddenpower" } else { id.as_str() };
+        let dup_hp_alias = base == "hiddenpower" && base_moves.contains(&"hiddenpower");
+        if seen_moves.contains(&id.as_str()) || dup_hp_alias {
             out.push(err("move-duplicate", mon_with(json!({ "move": id }))));
         }
         seen_moves.push(id);
-        // learnset membership (typed Hidden Power collapses onto the base id)
-        let base = if hidden_power_type(id).is_some() { "hiddenpower" } else { id.as_str() };
         if !base_moves.contains(&base) {
             base_moves.push(base);
         }
@@ -1312,7 +1313,8 @@ fn canonicalize_set(
         }
     }
 
-    // moves: drop empties, dedupe by id, normalize to dex display names
+    // moves: drop empties, dedupe by id (including typed + untyped Hidden Power aliases),
+    // normalize to dex display names. Conflicting typed HPs are kept so validator flags `hp-type-conflict`.
     let mut move_names: Vec<String> = Vec::new();
     let mut move_ids: Vec<String> = Vec::new();
     let mut hp_move_type: Option<String> = None;
@@ -1322,9 +1324,22 @@ fn canonicalize_set(
             note(fix("move-duplicate", mon_with(json!({ "move": id }))));
             continue;
         }
+        if id == "hiddenpower" && move_ids.iter().any(|prev| hidden_power_type(prev).is_some()) {
+            note(fix("move-duplicate", mon_with(json!({ "move": id }))));
+            continue;
+        }
         if let Some(t) = hidden_power_type(&id) {
             if hp_move_type.is_none() {
                 hp_move_type = Some(t.to_string());
+            }
+            if let Some(plain_idx) = move_ids.iter().position(|prev| prev == "hiddenpower") {
+                note(fix("move-duplicate", mon_with(json!({ "move": "hiddenpower" }))));
+                move_names[plain_idx] = match dex.moves.id(&id) {
+                    Some(mid) => dex.moves.get(mid).name.clone(),
+                    None => m.clone(),
+                };
+                move_ids[plain_idx] = id;
+                continue;
             }
         }
         move_names.push(match dex.moves.id(&id) {
