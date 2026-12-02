@@ -7,7 +7,6 @@
 #   dist/nc2000-bot-linux-x86_64-haswell/nc2000-bot
 #   dist/nc2000-bot-linux-x86_64-haswell/manifest.json
 #   dist/nc2000-bot-linux-x86_64-haswell/pbs-discord-bot.js
-#   dist/nc2000-bot-linux-x86_64-haswell/OPERATOR-MIGRATION-HANDOFF.md
 #   dist/nc2000-bot-linux-x86_64-haswell/BOT-BINARY-BOUNDARY.md
 #   dist/nc2000-bot-linux-x86_64-haswell/SHA256SUMS
 #   dist/nc2000-bot-linux-x86_64-haswell.tar.gz
@@ -43,7 +42,8 @@ if command -v rustup >/dev/null 2>&1; then
 fi
 
 export CFLAGS_x86_64_unknown_linux_gnu="-O3 -march=${TARGET_CPU} -mtune=${TARGET_CPU}"
-export RUSTFLAGS="-C target-cpu=${TARGET_CPU} -C panic=abort"
+export RUSTFLAGS="-C target-cpu=${TARGET_CPU}"
+export CARGO_PROFILE_RELEASE_PANIC="abort"
 export CARGO_INCREMENTAL=0
 
 t0="$(python3 -c 'import time; print(time.time())')"
@@ -61,6 +61,7 @@ if [ ! -f "$BIN_SRC" ]; then
   exit 1
 fi
 
+rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 BIN_DST="$OUT_DIR/nc2000-bot"
 cp "$BIN_SRC" "$BIN_DST"
@@ -68,9 +69,6 @@ chmod 0755 "$BIN_DST"
 cp "$ROOT/tools/pbs-discord-bot.thin.js" "$OUT_DIR/pbs-discord-bot.js"
 chmod 0755 "$OUT_DIR/pbs-discord-bot.js"
 cp "$ROOT/docs/BOT-BINARY-BOUNDARY.md" "$OUT_DIR/BOT-BINARY-BOUNDARY.md"
-if [ -f "$ROOT/docs/OPERATOR-MIGRATION-HANDOFF.md" ]; then
-  cp "$ROOT/docs/OPERATOR-MIGRATION-HANDOFF.md" "$OUT_DIR/OPERATOR-MIGRATION-HANDOFF.md"
-fi
 
 # Verify ELF64, dynamic linker, DT_NEEDED, and max GLIBC symbol version <= 2.36
 python3 - "$BIN_DST" "$OUT_DIR/manifest.json" "$t0" "$TARGET_TRIPLE" "$TARGET_CPU" "$GLIBC_CAP" <<'PY'
