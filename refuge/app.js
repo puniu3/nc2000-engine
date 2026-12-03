@@ -354,6 +354,7 @@
   }
 
   async function startMatchWithParty(mons, returnScreen) {
+    if (app.waitingBot) return;
     app.returnToPartyScreen = returnScreen || "PD_LIST";
     let normalized;
     try {
@@ -376,9 +377,11 @@
     app.checkDraft = null;
     app.pendingPickOrder = null;
     app.waitingBot = true;
-    app.screen = "PS_PREPARING";
     const seq = ++app.matchSeq;
-    render();
+    if (BACKEND.getStatus().mode !== "wasm") {
+      app.screen = "PS_PREPARING";
+      render();
+    }
 
     try {
       const match = await BACKEND.createMatch(
@@ -1395,17 +1398,20 @@
         `<input type="button" id="btn-select-cancel" value="CANCEL">` +
         `</p>`;
 
-      document.getElementById("btn-select-ok").addEventListener("click", async () => {
+      const okBtn = document.getElementById("btn-select-ok");
+      const cancelBtn = document.getElementById("btn-select-cancel");
+      okBtn.addEventListener("click", async () => {
         if (app.waitingBot || !app.match) return;
         const seq = app.matchSeq;
         app.waitingBot = true;
-        app.screen = "PS_BATTLE";
-        render();
+        okBtn.disabled = true;
+        cancelBtn.disabled = true;
         try {
           await app.match.selectTeams(app.pendingPickOrder);
           if (seq !== app.matchSeq) return;
           app.errorMsg = "";
           app.waitingBot = false;
+          app.screen = "PS_BATTLE";
           render();
         } catch (err) {
           if (seq !== app.matchSeq) return;
@@ -1419,7 +1425,8 @@
           render();
         }
       });
-      document.getElementById("btn-select-cancel").addEventListener("click", () => {
+      cancelBtn.addEventListener("click", () => {
+        if (app.waitingBot) return;
         app.screen = "PS_CHECK";
         render();
       });
@@ -1427,12 +1434,6 @@
     }
 
     if (app.screen === "PS_BATTLE") {
-      if (app.waitingBot) {
-        setTitle("PokemonBattleシミュレーター　入力待ち");
-        root.innerHTML = `<br><br><center>相手の入力を待っています...</center>`;
-        return;
-      }
-
       if (!app.match) {
         enterFatalScreen(new Error("対戦セッションが見つかりませんでした。"));
         return;
@@ -1467,10 +1468,13 @@
         document.getElementById("form-change").addEventListener("submit", async (e) => {
           e.preventDefault();
           if (app.waitingBot || !app.match) return;
-          const val = e.target.elements.MOVE.value;
+          const formEl = e.target;
+          const val = formEl.elements.MOVE.value;
           const seq = app.matchSeq;
           app.waitingBot = true;
-          render();
+          const submitEl = formEl.querySelector('input[type="submit"]');
+          if (submitEl) submitEl.disabled = true;
+          if (formEl.elements.MOVE) formEl.elements.MOVE.disabled = true;
           try {
             await app.match.submitPlayerOption(val);
             if (seq !== app.matchSeq) return;
@@ -1531,10 +1535,13 @@
       document.getElementById("form-move").addEventListener("submit", async (e) => {
         e.preventDefault();
         if (app.waitingBot || !app.match) return;
-        const val = e.target.elements.MOVE.value;
+        const formEl = e.target;
+        const val = formEl.elements.MOVE.value;
         const seq = app.matchSeq;
         app.waitingBot = true;
-        render();
+        const submitEl = formEl.querySelector('input[type="submit"]');
+        if (submitEl) submitEl.disabled = true;
+        if (formEl.elements.MOVE) formEl.elements.MOVE.disabled = true;
         try {
           await app.match.submitPlayerOption(val);
           if (seq !== app.matchSeq) return;
@@ -1554,12 +1561,14 @@
       });
       document.getElementById("lnk-pdat").addEventListener("click", (e) => {
         e.preventDefault();
+        if (app.waitingBot) return;
         app.prevBattleScreen = "PS_BATTLE";
         app.screen = "PS_PDAT";
         render();
       });
       document.getElementById("lnk-llog").addEventListener("click", (e) => {
         e.preventDefault();
+        if (app.waitingBot) return;
         app.prevBattleScreen = "PS_BATTLE";
         openLlogScreen();
       });
