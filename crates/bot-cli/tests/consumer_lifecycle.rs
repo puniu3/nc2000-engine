@@ -28,7 +28,7 @@ fn commented_config_accepts_carriage_return_line_endings() {
     let cfg = dir.path().join("nc2000-bot.json");
     fs::write(
         &cfg,
-        "{\r// one offline account\r\"ps\":[{\"name\":\"Test\"},],\r}",
+        "{\r// offline discord config\r\"discord\":{\"token\":\"test-token\",},\r}",
     )
     .unwrap();
     let output = check_config(&cfg);
@@ -38,17 +38,18 @@ fn commented_config_accepts_carriage_return_line_endings() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["ps_accounts"], 1);
+    assert_eq!(result["discord_enabled"], true);
 }
 
 #[test]
-fn config_gate_rejects_an_unstartable_sole_open_mode_account() {
+fn config_gate_rejects_config_without_discord_token() {
     let dir = TempDir::new();
     let cfg = dir.path().join("nc2000-bot.json");
     fs::write(
         &cfg,
         json!({
-            "ps": [{"name":"Test", "mode":"open", "dynamic_open_token":"short"}]
+            "discord": {"token": ""},
+            "ps": [{"name": "LegacyIgnored"}]
         })
         .to_string(),
     )
@@ -56,7 +57,7 @@ fn config_gate_rejects_an_unstartable_sole_open_mode_account() {
     let output = check_config(&cfg);
     assert!(
         !output.status.success(),
-        "candidate approved a configuration that PS rejects before login: {}",
+        "candidate approved a configuration with no Discord token: {}",
         String::from_utf8_lossy(&output.stdout)
     );
 }
@@ -68,7 +69,11 @@ fn config_gate_checks_effective_write_access_to_an_existing_log_directory() {
 
     let dir = TempDir::new();
     let cfg = dir.path().join("nc2000-bot.json");
-    fs::write(&cfg, r#"{"ps":[{"name":"Test"}],"log_dir":"logs"}"#).unwrap();
+    fs::write(
+        &cfg,
+        r#"{"discord":{"token":"test-token"},"log_dir":"logs"}"#,
+    )
+    .unwrap();
     let logs = dir.path().join("logs");
     fs::create_dir(&logs).unwrap();
     let original_permissions = fs::metadata(&logs).unwrap().permissions();
@@ -182,22 +187,22 @@ fn rollback_reports_failure_if_quarantine_cannot_be_saved() {
 fn retention_counts_rotated_match_summaries_toward_the_total_cap() {
     const MIB: u64 = 1024 * 1024;
     let dir = TempDir::new();
-    let ps = dir.path().join("ps");
-    fs::create_dir_all(ps.join("decisions")).unwrap();
-    let decisions = ps.join("decisions/game.jsonl");
+    let castle = dir.path().join("castle");
+    fs::create_dir_all(castle.join("decisions")).unwrap();
+    let decisions = castle.join("decisions/game.jsonl");
     File::create(&decisions)
         .unwrap()
         .set_len(500 * MIB)
         .unwrap();
-    File::create(ps.join("matches.jsonl"))
+    File::create(castle.join("matches.jsonl"))
         .unwrap()
         .set_len(21 * MIB)
         .unwrap();
     prune_logs(dir.path());
     let total: u64 = [
         decisions,
-        ps.join("matches.jsonl"),
-        ps.join("matches.jsonl.1"),
+        castle.join("matches.jsonl"),
+        castle.join("matches.jsonl.1"),
     ]
     .iter()
     .filter_map(|p| match fs::metadata(p) {

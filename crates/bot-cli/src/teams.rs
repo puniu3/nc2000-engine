@@ -1,5 +1,5 @@
-//! Showdown `.txt` team importer, PS packed-team codec (`pack`/`unpack`),
-//! mandatory native canonicalization, and pool/team-dir selection.
+//! Showdown `.txt` team importer, mandatory native canonicalization,
+//! and pool/team-dir selection.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -240,7 +240,7 @@ pub fn pick_team(
 
 /// Canonicalize `PokemonSet`s via the native engine validator.
 /// Ensures EVs, IVs, Hidden Power DVs, gender, happiness, and Castle rules are resolved
-/// identically for both external transport (PD0 cookie / PS `/utm`) and `ProtocolAgent`.
+/// identically for both external transport (PD0 cookie) and `ProtocolAgent`.
 pub fn canonicalize_sets(
     sets: &[PokemonSet],
     dex: &Dex,
@@ -553,199 +553,12 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
     Ok(teams)
 }
 
-/// Encode `PokemonSet`s into Pokemon Showdown's canonical packed team string (`|/utm <packed>`).
-pub fn pack_team(sets: &[PokemonSet]) -> String {
-    let mut out = Vec::with_capacity(sets.len());
-    for s in sets {
-        let clean_name: String = s
-            .name
-            .chars()
-            .filter(|&c| c != '|' && c != ']')
-            .collect();
-        let name = if clean_name.is_empty() || clean_name == s.species {
-            String::new()
-        } else {
-            clean_name
-        };
-        let species = if name.is_empty() {
-            String::new()
-        } else {
-            toid(&s.species)
-        };
-        let field0 = if name.is_empty() {
-            s.species.clone()
-        } else {
-            name
-        };
-        let item = toid(&s.item);
-        let ability = String::new();
-        let moves = s
-            .moves
-            .iter()
-            .map(|m| toid(m))
-            .collect::<Vec<_>>()
-            .join(",");
-        let nature = String::new();
-        let evs = match &s.evs {
-            Some(map) => STAT_KEYS
-                .iter()
-                .map(|k| map.get(*k).copied().unwrap_or(0).to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-            None => "255,255,255,255,255,255".to_string(),
-        };
-        let gender = match s.gender.as_deref() {
-            Some("M") => "M",
-            Some("F") => "F",
-            _ => "",
-        };
-        let ivs = match &s.ivs {
-            Some(map) => {
-                let all_31 = STAT_KEYS
-                    .iter()
-                    .all(|k| map.get(*k).copied().unwrap_or(31) == 31);
-                if all_31 {
-                    String::new()
-                } else {
-                    STAT_KEYS
-                        .iter()
-                        .map(|k| {
-                            let v = map.get(*k).copied().unwrap_or(31);
-                            if v == 31 {
-                                String::new()
-                            } else {
-                                v.to_string()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                }
-            }
-            None => String::new(),
-        };
-        let is_gen2_shiny = s.ivs.as_ref().is_some_and(|m| {
-            let dv = |k: &str, fb: Option<&str>| -> u8 {
-                (m.get(k)
-                    .copied()
-                    .or_else(|| fb.and_then(|fk| m.get(fk).copied()))
-                    .unwrap_or(31)
-                    / 2)
-                    .min(15)
-            };
-            let atk = dv("atk", None);
-            let def = dv("def", None);
-            let spe = dv("spe", None);
-            let spc = dv("spa", Some("spd"));
-            def == 10 && spe == 10 && spc == 10 && matches!(atk, 2 | 3 | 6 | 7 | 10 | 11 | 14 | 15)
-        });
-        let shiny = if is_gen2_shiny { "S" } else { "" };
-        let level = if s.level == 100 {
-            String::new()
-        } else {
-            s.level.to_string()
-        };
-        let misc = match s.happiness {
-            Some(h) if h != 255 => h.to_string(),
-            _ => String::new(),
-        };
-        out.push(format!(
-            "{field0}|{species}|{item}|{ability}|{moves}|{nature}|{evs}|{gender}|{ivs}|{shiny}|{level}|{misc}"
-        ));
-    }
-    out.join("]")
-}
-
-/// Decode a Pokemon Showdown packed team string (e.g. from `|nc2000openteam|<packed>`).
-pub fn unpack_team(packed: &str, dex: &Dex) -> Result<Vec<PokemonSet>, String> {
-    let mut sets = Vec::new();
-    for entry in packed.split(']') {
-        if entry.trim().is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = entry.split('|').collect();
-        let f = |idx: usize| -> &str { fields.get(idx).copied().unwrap_or("") };
-        let raw_name = f(0).trim();
-        let raw_species = if f(1).trim().is_empty() {
-            raw_name
-        } else {
-            f(1).trim()
-        };
-        let species = resolve_species_name(raw_species, dex);
-        let name = if raw_name.is_empty() {
-            species.clone()
-        } else {
-            raw_name.to_string()
-        };
-        let item = resolve_item_name(f(2), dex);
-        let moves: Vec<String> = f(4)
-            .split(',')
-            .filter(|m| !m.trim().is_empty())
-            .map(|m| resolve_move_name(m, dex))
-            .collect();
-        let evs = if f(6).trim().is_empty() {
-            None
-        } else {
-            let mut map = BTreeMap::new();
-            let ev_parts: Vec<&str> = f(6).split(',').collect();
-            for (i, k) in STAT_KEYS.iter().enumerate() {
-                let v = ev_parts
-                    .get(i)
-                    .and_then(|s| s.trim().parse::<u16>().ok())
-                    .unwrap_or(0);
-                map.insert((*k).to_string(), v);
-            }
-            Some(map)
-        };
-        let gender = match f(7).trim() {
-            "M" => Some("M".to_string()),
-            "F" => Some("F".to_string()),
-            _ => None,
-        };
-        let ivs = if f(8).trim().is_empty() {
-            None
-        } else {
-            let mut map = BTreeMap::new();
-            let iv_parts: Vec<&str> = f(8).split(',').collect();
-            for (i, k) in STAT_KEYS.iter().enumerate() {
-                let v = iv_parts
-                    .get(i)
-                    .and_then(|s| s.trim().parse::<u8>().ok())
-                    .unwrap_or(31);
-                map.insert((*k).to_string(), v);
-            }
-            Some(map)
-        };
-        let level = f(10).trim().parse::<u8>().unwrap_or(100);
-        let happiness = f(11)
-            .split(',')
-            .next()
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .or(Some(255));
-        sets.push(PokemonSet {
-            name,
-            species,
-            item,
-            ability: "No Ability".to_string(),
-            moves,
-            level,
-            evs,
-            ivs,
-            happiness,
-            gender,
-        });
-    }
-    if sets.is_empty() {
-        return Err("packed team decoded to zero pokemon".to_string());
-    }
-    Ok(sets)
-}
-
 #[cfg(test)]
 mod showdown_import_tests {
     use super::*;
 
     #[test]
-    fn partial_spreads_and_happiness_survive_packing_at_both_set_boundaries() {
+    fn partial_spreads_and_happiness_survive_import_at_both_set_boundaries() {
         let dex = crate::assets::load_dex();
         let cases = [
             ("EVs: 0 Atk / 7 SpD\n- fRuStRaTiOn", [255, 0, 255, 7, 7, 255], 0),
@@ -759,13 +572,12 @@ mod showdown_import_tests {
             for (first, second, slot) in [(&*subject, control, 0), (control, &*subject, 1)] {
                 let text = format!("{first}\n  \n\n{second}").replace('\n', "\r\n");
                 let imported = import_showdown_txt(&text, &dex).unwrap();
-                let decoded = unpack_team(&pack_team(&imported), &dex).unwrap();
-                assert_eq!(decoded.len(), 2);
-                let set = &decoded[slot];
+                assert_eq!(imported.len(), 2);
+                let set = &imported[slot];
                 let evs = set.evs.as_ref().unwrap();
                 assert_eq!(STAT_KEYS.map(|k| evs[k]), expected_evs, "{text}");
                 assert_eq!(set.happiness, Some(happiness), "{text}");
-                assert_eq!(decoded[1 - slot].happiness, Some(73));
+                assert_eq!(imported[1 - slot].happiness, Some(73));
             }
         }
     }

@@ -1,8 +1,8 @@
 # NC2000 Bot — Consumer Single-Binary Appliance Contract
 
-`nc2000-bot` is a **single, 100% statically linked native binary** embedding the battle engine, search core, NN weights, team/belief pools, native Discord Gateway v10 client, Gym Leader's Castle runner, Pokémon Showdown client, watchdog supervisor, and autonomous self-updater.
+`nc2000-bot` is a **single, 100% statically linked native binary** embedding the battle engine, search core, NN weights, team/belief pools, native Discord Gateway v10 client, Gym Leader's Castle runner, watchdog supervisor, and autonomous self-updater.
 
-No Node.js, no `npm`, no `tar`, no `PS_ROOT`, no git fork sync, and no operator subcommands are required.
+No Node.js, no `npm`, no `tar`, no git fork sync, and no operator subcommands are required.
 
 ---
 
@@ -13,9 +13,9 @@ curl -fLo nc2000-bot https://github.com/puniu3/nc2000-engine/releases/latest/dow
 ```
 
 - On first launch without a config file, `./nc2000-bot` automatically creates a clean `nc2000-bot.json` template next to itself and exits with instructions.
-- Fill in your local secrets/paths (`discord.token`, `ps`, `log_dir`, etc.) and run `./nc2000-bot` again.
+- Fill in your local secrets/paths (`discord.token`, `log_dir`, etc.) and run `./nc2000-bot` again.
 - Once running, **all future updates apply automatically** (zero manual `curl`, zero `update` command, zero fork merges).
-- Optional `--config <PATH>` overrides auto-discovery; `--version` prints build metadata as JSON. Legacy subcommands (`castle`, `ps`, `update`) are abolished.
+- Optional `--config <PATH>` overrides auto-discovery; `--version` prints build metadata as JSON. Legacy subcommands (`castle`, `update`) are abolished.
 
 ---
 
@@ -45,24 +45,12 @@ Only host-local secrets, identities, and paths live in `nc2000-bot.json`. All se
     "msg": "よろしくお願いします",
     "greet_text": "よろしくお願いします",
     "team_dir": ""
-  },
-  "ps": [
-    {
-      "name": "puniu3gati",
-      "server": "ws://127.0.0.1:8000/showdown/websocket"
-    },
-    {
-      "name": "puniu3mazi",
-      "server": "ws://127.0.0.1:8000/showdown/websocket",
-      "team_dir": "./teams-nc2000"
-    }
-  ]
+  }
 }
 ```
 
 - Auto-discovery checks `nc2000-bot.json` and legacy `pbs-bot.config.json` (both next to the binary, in CWD, and under `private/`).
 - Forgiving parser ignores unknown keys, `//` / `/* */` comments, and trailing commas. Relative paths resolve from the config file's directory.
-- Discord and PS accounts run in isolated threads; an unconfigured or disconnected service never crashes the others.
 
 ---
 
@@ -70,12 +58,12 @@ Only host-local secrets, identities, and paths live in `nc2000-bot.json`. All se
 
 Inside the single binary, a lightweight **Parent Supervisor** manages the **Child Worker** (`--internal-worker`):
 
-1. **Single-instance lock (`flock`)**: Prevents accidental double-launches from colliding on Room K or PS accounts (auto-released by kernel even on `SIGKILL`).
+1. **Single-instance lock (`flock`)**: Prevents accidental double-launches from colliding on Room K (auto-released by kernel even on `SIGKILL`).
 2. **Release polling**: Checks `https://github.com/puniu3/nc2000-engine/releases/latest/download/manifest.json` on startup and every 15 minutes (direct release redirect; no GitHub REST API rate limit).
 3. **Strict verification before touching disk**:
    - Validates `target`, safe asset filename, size bounds, and exact streaming **SHA-256**.
    - Runs candidate `--internal-selftest` AND `--internal-check-config` against the host's live config file (zero network side effects).
-4. **Match-safe drain**: Pauses new PS challenge acceptance and replies "アップデート準備中です..." to Discord `@mention`s until all active matches complete (never drops a live game).
+4. **Match-safe drain**: Replies "アップデート準備中です..." to Discord `@mention`s until any active Castle match completes (never drops a live game).
 5. **Atomic swap + `execv`**: Backs up current binary to `nc2000-bot.prev`, writes pending-update state, atomically renames candidate in place, and `execv`s in place (same PID; works seamlessly under `systemd`, `tmux`, or bare shell).
 6. **Automatic rollback & quarantine**: If the new binary fails to stay healthy for 60 seconds after restart, the supervisor automatically restores `nc2000-bot.prev`, quarantines the bad SHA-256 in `.nc2000-bot.state.json`, and re-execs the known-good binary.
 7. **Live external observability**: Sets Discord Bot Presence to `NC2000 <policy_epoch> (<short_sha>)` so live deployed version is visible without host SSH access.
@@ -86,6 +74,5 @@ Inside the single binary, a lightweight **Parent Supervisor** manages the **Chil
 
 Logs are written in plaintext for full post-mortem reproducibility and automatically bounded so unattended operation never fills disk (30-day retention, 512 MiB cap, 20 MiB JSONL rotation):
 
-- `<log_dir>/status.json`: live version, git SHA, PID, enabled services, active matches (refreshed every 60s).
+- `<log_dir>/status.json`: live version, git SHA, PID, Discord status, active matches (refreshed every 60s).
 - `<log_dir>/castle/decisions/<match_id>.jsonl`, `matches.jsonl`, `llog/<match_id>.html`, `anomalies.jsonl`, `html/*.html`.
-- `<log_dir>/ps/decisions/<match_id>.jsonl`, `matches.jsonl`.

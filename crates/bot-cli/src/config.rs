@@ -18,9 +18,6 @@ pub const DEFAULT_PBS_PASS: &str = "nc2000pass";
 pub const DEFAULT_PBS_MSG: &str = "よろしくお願いします";
 pub const DEFAULT_GREET_TEXT: &str = "よろしくお願いします";
 pub const DEFAULT_HOST_TIMEOUT_SEC: u64 = 240;
-pub const DEFAULT_PS_SERVER: &str = "ws://127.0.0.1:8000/showdown/websocket";
-pub const DEFAULT_PS_FORMAT: &str = "gen2nintendocup2000noohkostadium2strict";
-pub const DEFAULT_PS_LOBBY: &str = "lobby";
 
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"{
   "log_dir": "./logs",
@@ -33,15 +30,7 @@ const DEFAULT_CONFIG_TEMPLATE: &str = r#"{
     "msg": "よろしくお願いします",
     "greet_text": "よろしくお願いします",
     "team_dir": ""
-  },
-  "ps": [
-    {
-      "enabled": false,
-      "name": "MyPSBot",
-      "server": "ws://127.0.0.1:8000/showdown/websocket",
-      "team_dir": ""
-    }
-  ]
+  }
 }
 "#;
 
@@ -59,29 +48,16 @@ pub struct DiscordConfig {
 }
 
 #[derive(Clone, Debug)]
-pub struct PsAccountConfig {
-    pub name: String,
-    pub server: String,
-    pub password: String,
-    pub team_dir: Option<PathBuf>,
-    pub lobby: String,
-    pub accept: String,
-    pub mode: String,
-    pub dynamic_open_token: String,
-}
-
-#[derive(Clone, Debug)]
 pub struct AppConfig {
     pub config_path: PathBuf,
     pub base_dir: PathBuf,
     pub log_dir: PathBuf,
     pub discord: Option<DiscordConfig>,
-    pub ps: Vec<PsAccountConfig>,
 }
 
 impl AppConfig {
     pub fn has_any_service(&self) -> bool {
-        self.discord.is_some() || !self.ps.is_empty()
+        self.discord.is_some()
     }
 }
 
@@ -318,15 +294,11 @@ pub fn load_config(path: &Path) -> Result<AppConfig, String> {
     // Parse Discord section (supports nested `discord: { ... }` OR legacy flat `pbs-bot.config.json`)
     let discord = parse_discord_section(root, &base_dir);
 
-    // Parse PS accounts array (`ps: [ ... ]`)
-    let ps = parse_ps_section(root, &base_dir);
-
     Ok(AppConfig {
         config_path: abs_path,
         base_dir,
         log_dir,
         discord,
-        ps,
     })
 }
 
@@ -414,53 +386,6 @@ fn parse_discord_section(root: &Map<String, Value>, base_dir: &Path) -> Option<D
         host_timeout_sec,
         team_dir,
     })
-}
-
-fn parse_ps_section(root: &Map<String, Value>, base_dir: &Path) -> Vec<PsAccountConfig> {
-    let Some(arr) = root.get("ps").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let env_open_token = env_non_empty("NC2000_DYNAMIC_OPEN_TOKEN").unwrap_or_default();
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let Some(name) = get_str(obj, &["name", "username"]) else {
-            continue;
-        };
-        if is_placeholder_secret(&name) {
-            continue;
-        }
-        let server = get_str(obj, &["server", "url"]).unwrap_or_else(|| DEFAULT_PS_SERVER.to_string());
-        let password = get_str(obj, &["password", "pass"]).unwrap_or_default();
-        let team_dir = get_str(obj, &["team_dir", "teamDir"]).map(|s| resolve_rel(base_dir, &s));
-        let lobby = get_str(obj, &["lobby"]).unwrap_or_else(|| DEFAULT_PS_LOBBY.to_string());
-        let accept = get_str(obj, &["accept"]).unwrap_or_else(|| "any".to_string());
-        let mode_raw = get_str(obj, &["mode"]).unwrap_or_else(|| "blind".to_string());
-        let mode = if mode_raw.eq_ignore_ascii_case("open") {
-            "open".to_string()
-        } else {
-            "blind".to_string()
-        };
-        let dynamic_open_token = get_str(obj, &["dynamic_open_token", "dynamicOpenToken"])
-            .unwrap_or_else(|| env_open_token.clone());
-
-        out.push(PsAccountConfig {
-            name,
-            server,
-            password,
-            team_dir,
-            lobby,
-            accept,
-            mode,
-            dynamic_open_token,
-        });
-    }
-    out
 }
 
 fn extract_legacy_channel_ids(obj: &Map<String, Value>) -> Option<String> {

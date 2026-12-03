@@ -14,7 +14,7 @@ use crate::assets::{
 };
 use crate::castle::bridge::build_battle_request;
 use crate::castle::transport::prepare_castle_team;
-use crate::teams::{canonicalize_sets, embedded_v5_pool, import_showdown_txt, pack_team, unpack_team};
+use crate::teams::{embedded_v5_pool, import_showdown_txt};
 
 pub fn run(bench_iters: u32) -> Result<(), String> {
     let t0 = Instant::now();
@@ -27,19 +27,9 @@ pub fn run(bench_iters: u32) -> Result<(), String> {
     let meta_pool: MetaPool = serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON)
         .map_err(|e| format!("parse embedded belief pool: {e}"))?;
 
-    // 1. Team pack / unpack / txt import + Castle PD0 preparation smoke
+    // 1. Team txt import + Castle PD0 preparation smoke
     let t_own = &pool.teams[0].sets;
     let t_opp = &pool.teams[1].sets;
-    let packed = pack_team(t_own);
-    let unpacked = unpack_team(&packed, &dex)?;
-    let canon = canonicalize_sets(&unpacked, &dex, &learnsets, Ruleset::PsStadium2)?;
-    if canon.len() != t_own.len() {
-        return Err(format!(
-            "pack/unpack length mismatch: {} vs {}",
-            canon.len(),
-            t_own.len()
-        ));
-    }
     let (_, pd0) = prepare_castle_team(t_own, &dex, &learnsets, Ruleset::castle_free())?;
     if !pd0.starts_with("1_x_") {
         return Err("PD0 cookie encoding failed".to_string());

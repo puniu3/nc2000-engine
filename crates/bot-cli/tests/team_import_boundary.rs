@@ -1,7 +1,7 @@
 //! Follow text import through canonicalization and the actual transport encoders.
 use nc2000_bot_cli::assets::{load_dex, load_learnsets};
 use nc2000_bot_cli::castle::transport::prepare_castle_team;
-use nc2000_bot_cli::teams::{canonicalize_sets, embedded_v5_pool, import_showdown_txt, pack_team};
+use nc2000_bot_cli::teams::{canonicalize_sets, embedded_v5_pool, import_showdown_txt};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::Dex;
 use nc2000_engine::rules::Ruleset;
@@ -62,19 +62,20 @@ fn typed_and_untyped_hidden_power_cannot_occupy_two_castle_slots() {
 }
 
 #[test]
-fn shiny_gen2_dvs_survive_canonicalization_and_showdown_upload() {
+fn shiny_gen2_dvs_survive_canonicalization_and_castle_encoding() {
     let dex = load_dex();
     let (team, slot) = with_snorlax(
         "Snorlax\nLevel: 50\nShiny: Yes\nIVs: 4 Atk / 20 Def / 20 SpA / 20 Spe\n- Rest",
         &dex,
     )
     .unwrap();
-    let prepared = canonicalize_sets(&team, &dex, &load_learnsets(), Ruleset::PsStadium2).unwrap();
-    let packed = pack_team(&prepared);
-    let fields: Vec<_> = packed.split(']').nth(slot).unwrap().split('|').collect();
+    let (prepared, _) =
+        prepare_castle_team(&team, &dex, &load_learnsets(), Ruleset::castle_free()).unwrap();
+    let ivs = prepared[slot].ivs.as_ref().unwrap();
     assert_eq!(
-        fields[9], "S",
-        "Gen 2 shiny DVs need the matching packed shiny flag"
+        (ivs["atk"] / 2, ivs["def"] / 2, ivs["spa"] / 2, ivs["spe"] / 2),
+        (2, 10, 10, 10),
+        "Gen 2 shiny DVs must survive canonicalization"
     );
 }
 

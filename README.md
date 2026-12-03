@@ -1,6 +1,6 @@
 # nc2000-engine
 
-Rust battle engine, imperfect-information search bot, and native Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`) + Pokémon Showdown bot binary for `[Gen 2] Nintendo Cup 2000 No OHKO Stadium2 Strict` (`gen2stadium2nc2000`) and Castle (`castle-free`).
+Rust battle engine, imperfect-information search bot, and native Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`) + Discord bot binary for `[Gen 2] Nintendo Cup 2000 No OHKO Stadium2 Strict` (`gen2stadium2nc2000`) and Castle (`castle-free`).
 
 ## Architecture
 
@@ -8,9 +8,9 @@ Rust battle engine, imperfect-information search bot, and native Gym Leader's Ca
 - **`crates/conformance`**: Bit-for-bit PS reference conformance harness (`fixtures/corpus-v1/`).
 - **`crates/bot`**: Imperfect-information search core (`BlindSearch`, `ProtocolAgent`, `ProtocolTracker`, `Observer`, `Belief`, endgame solvers, `CF-V_net` / `P_net`). Single source of truth for all Gen 2 & Castle observation rules.
 - **`crates/castle-wire`** (`castle-wire`): Standalone, engine-free clean-room wire codec & parser for Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`). Implements pure `Wire/HTML -> State` (`decode_http`, `decode_page`, `decode_pdat`, `decode_llog`, `sync_llog`) and `(State, ActionCommit) -> HttpOp` (`commit_action`, `encode_pd0_cookie`) functions plus a standalone `castle-wire` CLI for offline E2E log/capture verification ([`docs/castle-wire-spec.md`](docs/castle-wire-spec.md)).
-- **`crates/bot-cli`** (`nc2000-bot`): Self-contained, 100% static consumer appliance binary embedding all runtime data, NN weights, native Discord Gateway v10 + Castle runner, PS client, watchdog supervisor, log retention, and no-brick auto-updater.
+- **`crates/bot-cli`** (`nc2000-bot`): Self-contained, 100% static consumer appliance binary embedding all runtime data, NN weights, native Discord Gateway v10 + Castle runner, watchdog supervisor, log retention, and no-brick auto-updater.
   - **Castle (`castle/`)**: Razor-thin adapter (`transport.rs` → `bridge.rs` → `session.rs` + `mod.rs`) built directly on `castle-wire` and an injectable `CastleTransport` trait. Feeds `castle-wire` protocol deltas incrementally to a single persistent `ProtocolAgent` per match, with authoritative `<select>` + `PDAT` request / `ActionTable` binding and plaintext logs.
-  - **Discord (`discord.rs`) & PS (`ps.rs`)**: Native Rust `tungstenite`/`ureq` clients sharing `ProtocolAgent`, orchestrated by `supervisor.rs` + `updater.rs` + forgiving `config.rs` (`./nc2000-bot` with zero operator subcommands).
+  - **Discord (`discord.rs`)**: Native Rust `tungstenite`/`ureq` Gateway v10 client driving in-process Castle matches, orchestrated by `supervisor.rs` + `updater.rs` + forgiving `config.rs` (`./nc2000-bot` with zero operator subcommands).
 - **`tools/`**:
   - [`tools/pbs-shadow-replay.py`](tools/pbs-shadow-replay.py): Gate B 711-real-Castle-log reference oracle.
   - [`tools/build-bot-release.sh`](tools/build-bot-release.sh): Portable 100% static `x86_64-unknown-linux-musl` release builder (also automated via [`.github/workflows/release.yml`](.github/workflows/release.yml)).

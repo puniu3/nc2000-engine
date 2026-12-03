@@ -489,6 +489,10 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
     let match_busy = Arc::new(AtomicBool::new(false));
     let inflight_replies = Arc::new(AtomicUsize::new(0));
     let mut match_thread: Option<std::thread::JoinHandle<()>> = None;
+    let env_gateway_url = std::env::var("NC2000_DISCORD_GATEWAY_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     while !control.is_shutdown() {
         control.set_discord_connected(false);
@@ -496,7 +500,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
         let ws_url = gateway_url_with_params(if can_resume {
             resume_gateway_url.as_deref()
         } else {
-            None
+            env_gateway_url.as_deref()
         });
 
         let (mut ws, _) = match connect(&ws_url) {

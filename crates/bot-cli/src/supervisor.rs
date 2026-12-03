@@ -28,7 +28,6 @@ use crate::assets::{
 use crate::config::{self, AppConfig, ConfigResolution};
 use crate::discord;
 use crate::logger::{create_unique_file, safe_eprintln, safe_println, write_text_atomic};
-use crate::ps;
 use crate::runtime::{
     install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
 };
@@ -235,24 +234,6 @@ fn acquire_instance_locks(
     Ok(locks)
 }
 
-fn ps_account_is_startable(acct: &config::PsAccountConfig) -> Result<(), String> {
-    if acct.mode == "open" {
-        if acct.accept.trim().is_empty() {
-            return Err(format!(
-                "PS account `{}` in open mode requires non-empty `accept`",
-                acct.name
-            ));
-        }
-        if acct.dynamic_open_token.trim().len() < 32 {
-            return Err(format!(
-                "PS account `{}` in open mode requires dynamic_open_token (>= 32 chars)",
-                acct.name
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn verify_dir_writable(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("create log_dir {}: {e}", dir.display()))?;
     let (mut f, probe) = create_unique_file(dir, ".nc2000-write-check", None)
@@ -268,26 +249,9 @@ fn verify_dir_writable(dir: &Path) -> Result<(), String> {
 /// with zero network side effects.
 pub fn run_check_config(config_path: &Path) -> Result<(), String> {
     let cfg = config::load_config(config_path)?;
-    if !cfg.has_any_service() {
-        return Err("有効な Discord または PS 設定がありません".to_string());
-    }
-
-    let mut startable_ps = 0usize;
-    let mut ps_errors = Vec::new();
-    for acct in &cfg.ps {
-        match ps_account_is_startable(acct) {
-            Ok(()) => startable_ps += 1,
-            Err(e) => ps_errors.push(e),
-        }
-    }
-    if cfg.discord.is_none() && startable_ps == 0 {
-        let detail = if ps_errors.is_empty() {
-            "起動可能な PS アカウントがありません".to_string()
-        } else {
-            ps_errors.join("; ")
-        };
-        return Err(detail);
-    }
+    let Some(disc) = cfg.discord.as_ref() else {
+        return Err("有効な Discord 設定がありません".to_string());
+    };
 
     verify_dir_writable(&cfg.log_dir)?;
 
@@ -300,19 +264,16 @@ pub fn run_check_config(config_path: &Path) -> Result<(), String> {
     let _: Value = serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON)
         .map_err(|e| format!("embedded belief pool json: {e}"))?;
 
-    for acct in &cfg.ps {
-        if let Some(dir) = &acct.team_dir {
-            if dir.exists() {
-                let _ = load_team_dir(dir, &dex, &learnsets, Ruleset::PsStadium2, false);
-            }
+    if let Some(dir) = &disc.team_dir {
+        if dir.exists() {
+            let _ = load_team_dir(dir, &dex, &learnsets, Ruleset::castle_free(), false);
         }
     }
 
     safe_println(
         &json!({
             "ok": true,
-            "discord_enabled": cfg.discord.is_some(),
-            "ps_accounts": startable_ps,
+            "discord_enabled": true,
             "log_dir": cfg.log_dir.display().to_string(),
         })
         .to_string(),
@@ -370,8 +331,7 @@ pub fn run_supervisor(
         ConfigResolution::Bootstrapped(path) => {
             safe_println(&format!(
                 "[nc2000-bot] 初回設定ファイルを作成しました: {}\n\
-                 Discord Bot Token や PS アカウントを記入してから、もう一度 ./nc2000-bot を起動してください。\n\
-                 使わない機能（discord / ps）は空欄または enabled: false のままで問題ありません。",
+                 Discord Bot Token (discord.token) を記入してから、もう一度 ./nc2000-bot を起動してください。",
                 path.display()
             ));
             return Ok(());
@@ -381,8 +341,8 @@ pub fn run_supervisor(
 
     if !cfg.has_any_service() {
         return Err(format!(
-            "有効な Discord Token または PS アカウントが設定されていません ({})。\n\
-             ファイル内の discord.token または ps を設定してから再起動してください。",
+            "有効な Discord Token が設定されていません ({})。\n\
+             ファイル内の discord.token を設定してから再起動してください。",
             cfg.config_path.display()
         ));
     }
@@ -482,12 +442,11 @@ pub fn run_supervisor(
     }
 
     sup_log(&format!(
-        "startup ok: {} sha={} config={} discord={} ps_accounts={}",
+        "startup ok: {} sha={} config={} discord={}",
         presence_label(),
         &current_sha[..current_sha.len().min(12)],
         cfg.config_path.display(),
         if cfg.discord.is_some() { "on" } else { "off" },
-        cfg.ps.len(),
     ));
 
     // 4. Spawn background update checker thread (paused while pending_update_active or draining)
@@ -847,7 +806,7 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
 
     let cfg = config::load_config(config_path)?;
     if !cfg.has_any_service() {
-        return Err("有効な Discord または PS 設定がありません".to_string());
+        return Err("有効な Discord 設定がありません".to_string());
     }
 
     verify_dir_writable(&cfg.log_dir)?;
@@ -903,7 +862,6 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
         let log_dir = cfg.log_dir.clone();
         let ctrl = control.clone();
         let disc_on = cfg.discord.is_some();
-        let ps_names: Vec<String> = cfg.ps.iter().map(|a| a.name.clone()).collect();
         let started_iso = utc_now_iso();
         threads.push(std::thread::spawn(move || {
             prune_logs(&log_dir);
@@ -917,8 +875,6 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                     "discord_enabled": disc_on,
                     "discord_connected": ctrl.is_discord_connected(),
                     "discord_fatal": ctrl.is_discord_fatal(),
-                    "ps_accounts": ps_names,
-                    "ps_connected": ctrl.ps_connected_count(),
                     "active_matches": ctrl.active_matches(),
                     "draining": ctrl.is_draining(),
                 });
@@ -966,15 +922,6 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                     }
                 }
             }
-        }));
-    }
-
-    // PS service threads (1 isolated thread per configured account)
-    for acct in cfg.ps.clone() {
-        let log_dir = cfg.log_dir.clone();
-        let ctrl = control.clone();
-        threads.push(std::thread::spawn(move || {
-            ps::run_service(acct, log_dir, ctrl);
         }));
     }
 

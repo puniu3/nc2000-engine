@@ -21,13 +21,10 @@ fn installation(dir: &TempDir) -> PathBuf {
 fn offline_config(base: &Path) -> PathBuf {
     fs::create_dir_all(base).unwrap();
     let cfg = base.join("nc2000-bot.json");
-    // The missing team directory keeps the PS worker in its local retry loop.
-    // The malformed socket URL also prevents DNS or connection attempts.
     fs::write(
         &cfg,
         json!({
-            "discord": {"enabled": false},
-            "ps": [{"name":"Test", "server":"ws://[", "team_dir":"missing-teams"}]
+            "discord": {"token": "offline-test-token"}
         })
         .to_string(),
     )
@@ -42,6 +39,8 @@ impl Supervisor {
         let child = Command::new(exe)
             .env_clear()
             .env("NC2000_DISABLE_AUTO_UPDATE", "1")
+            // Closed loopback port fails immediately without DNS or external network traffic.
+            .env("NC2000_DISCORD_GATEWAY_URL", "ws://127.0.0.1:1")
             .current_dir(exe.parent().unwrap())
             .arg("--config")
             .arg(config)
@@ -110,7 +109,7 @@ fn same_installation_cannot_launch_duplicate_accounts_via_another_config_directo
     let exit = second.wait_for_worker_or_exit(&b);
     assert!(
         exit.is_some_and(|s| !s.success()),
-        "the same executable started a second worker for the same PS account"
+        "the same executable started a second worker"
     );
 }
 

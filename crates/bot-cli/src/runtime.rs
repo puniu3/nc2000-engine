@@ -36,7 +36,7 @@ pub fn signal_stop_requested() -> bool {
     SIGNAL_STOP.load(Ordering::SeqCst)
 }
 
-/// Shared lifecycle state for worker threads (PS bots + Discord/Castle).
+/// Shared lifecycle state for worker threads (Discord/Castle).
 #[derive(Clone, Default)]
 pub struct ServiceControl {
     draining: Arc<AtomicBool>,
@@ -45,7 +45,6 @@ pub struct ServiceControl {
     discord_connected: Arc<AtomicBool>,
     discord_fatal: Arc<AtomicBool>,
     unhealthy: Arc<AtomicBool>,
-    ps_connected_count: Arc<AtomicUsize>,
 }
 
 impl ServiceControl {
@@ -103,17 +102,6 @@ impl ServiceControl {
         self.unhealthy.load(Ordering::SeqCst)
     }
 
-    pub fn enter_ps_connected(&self) -> ConnectedGuard {
-        self.ps_connected_count.fetch_add(1, Ordering::SeqCst);
-        ConnectedGuard {
-            counter: Arc::clone(&self.ps_connected_count),
-        }
-    }
-
-    pub fn ps_connected_count(&self) -> usize {
-        self.ps_connected_count.load(Ordering::SeqCst)
-    }
-
     /// Increment active match count; decrements automatically when guard drops.
     pub fn enter_match(&self) -> MatchGuard {
         self.active_matches.fetch_add(1, Ordering::SeqCst);
@@ -137,23 +125,12 @@ impl ServiceControl {
     }
 }
 
-/// RAII guard tracking an in-flight PS or Castle match (or accepted challenge awaiting room init).
+/// RAII guard tracking an in-flight Castle match.
 pub struct MatchGuard {
     counter: Arc<AtomicUsize>,
 }
 
 impl Drop for MatchGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// RAII guard tracking an active logged-in PS connection.
-pub struct ConnectedGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for ConnectedGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
     }
@@ -267,7 +244,6 @@ pub fn prune_logs(log_dir: &Path) {
 
     // 1. Rotate oversized append-only summary/anomaly logs (.jsonl -> .jsonl.1, .1 -> .2)
     let rotate_targets = [
-        log_dir.join("ps").join("matches.jsonl"),
         log_dir.join("castle").join("matches.jsonl"),
         log_dir.join("castle").join("anomalies.jsonl"),
     ];
@@ -327,7 +303,6 @@ pub fn prune_logs(log_dir: &Path) {
 
     // 4. Collect per-match decision / html / llog files for age + size pruning.
     let prune_dirs = [
-        log_dir.join("ps").join("decisions"),
         log_dir.join("castle").join("decisions"),
         log_dir.join("castle").join("llog"),
         log_dir.join("castle").join("html"),
