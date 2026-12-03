@@ -1,0 +1,79 @@
+name: Deploy Refuge (AlphaRed) to GitHub Pages
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'refuge/**'
+      - 'crates/refuge-wasm/**'
+      - 'crates/engine/**'
+      - 'crates/bot/**'
+      - 'data/gen2stadium2.json'
+      - 'data/i18n-ja.json'
+      - 'data/belief-pool-v3/belief-pool.json'
+      - 'data/team-pool-v5/team-pool.json'
+      - 'data/live-search.json'
+      - 'data/search-profiles.json'
+      - '.github/workflows/pages-refuge.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (with wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        run: curl -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
+
+      - name: Test refuge-wasm natively
+        run: cargo test -p refuge-wasm --release
+
+      - name: Build refuge-wasm for web
+        run: wasm-pack build crates/refuge-wasm --target web --release --no-pack --out-dir ../../refuge/pkg
+
+      - name: Stage static Pages artifact
+        run: |
+          mkdir -p pages-dist/pkg
+          cp refuge/index.html refuge/app.js refuge/data.js refuge/pd0.js refuge/mock-engine.js refuge/wasm-backend.js refuge/worker.js pages-dist/
+          cp refuge/pkg/refuge_wasm.js refuge/pkg/refuge_wasm_bg.wasm pages-dist/pkg/
+          touch pages-dist/.nojekyll
+          ls -lh pages-dist pages-dist/pkg
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages-dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

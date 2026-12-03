@@ -9,7 +9,7 @@
 
   const STORAGE_PARTIES_KEY = "nc2000_refuge_parties_v1";
   const STORAGE_NAME_KEY = "nc2000_refuge_trainer_name_v1";
-  const BOT_NAME = "NC2000Bot";
+  const BOT_NAME = "AlphaRed";
 
   const app = {
     screen: "TITLE",
@@ -296,7 +296,7 @@
         renderNoticeBanner() +
         `<center>` +
         `<font size="+1">${esc(BOT_NAME)}さんがエントリーしています。</font><br>` +
-        `<table border><tr><td>メッセージ</td><td>よろしくお願いします（本館混雑時の避難所です）</td></tr></table>` +
+        `<table border><tr><td>メッセージ</td><td>…… ……（本館混雑時の避難所です）</td></tr></table>` +
         `</center>` +
         `<form id="form-entry">` +
         `名前 <input name="NAME" type="text" size="14" maxlength="24" value="${esc(app.playerName)}"><br>` +

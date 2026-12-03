@@ -1,6 +1,8 @@
-# 避難所（静的 + WASM クローン UI）
+# 避難所 — AlphaRed（静的 + WASM クローン UI）
 
-本館（`psense.lib.net`）の部屋が混雑している際のバックアップとして案内する、`PS.cgi` / `PDINPUT.cgi` / `PDINPUT2.cgi` 忠実クローン UI です。ブラウザ上の Web Worker で `nc2000-engine`（`castle-free`）と `nc2000-bot`（`BlindAgent`）の実 WASM を直接動かします。
+本館（`psense.lib.net`）の部屋が混雑している際のバックアップとして案内する、`PS.cgi` / `PDINPUT.cgi` / `PDINPUT2.cgi` 忠実クローン UI です。ブラウザ上の Web Worker で `nc2000-engine`（`castle-free`）と `nc2000-bot`（`BlindAgent` / `AlphaRed`）の本番フルパワー WASM を直接動かします。
+
+- **GitHub Pages 公開先**：`https://puniu3.github.io/nc2000-engine/`（`.github/workflows/pages-refuge.yml` で自動ビルド・配信）
 
 ## 設計原則
 
