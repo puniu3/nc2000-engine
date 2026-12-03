@@ -2,7 +2,7 @@
 // Never falls back silently to a mock engine; surfaces explicit Japanese environment diagnostics.
 (function (root) {
   const PUBLIC_URL = "https://puniu3.github.io/nc2000-engine/";
-  const EXPECTED_SCHEMA_VERSION = 2;
+  const EXPECTED_SCHEMA_VERSION = 3;
 
   // 0 = embedded production live-search.json / search-profiles.json full-power config
   // (adaptive battle cap 243,000 + unknownPreview 720,000 + blind c = 0.4).
@@ -253,6 +253,11 @@
       currentWorker.onmessage = (ev) => {
         if (myGen !== generation) return;
         const data = ev && ev.data ? ev.data : {};
+        if (data.id === undefined && data.fatal) {
+          const formatted = formatRuntimeError(data.error, "WASM_FATAL", true);
+          resetWorker("WASM_FATAL", formatted, true);
+          return;
+        }
         const entry = pending.get(data.id);
         if (!entry) return;
         clearTimeout(entry.timer);
@@ -294,7 +299,12 @@
             resolve(backendStatus);
             return;
           }
-          if (!info || !info.ok || info.schemaVersion !== EXPECTED_SCHEMA_VERSION) {
+          if (
+            !info ||
+            !info.ok ||
+            info.schemaVersion !== EXPECTED_SCHEMA_VERSION ||
+            info.workerSchemaVersion !== EXPECTED_SCHEMA_VERSION
+          ) {
             const msg =
               "ブラウザに古いデータが残っているため起動できません。ページの再読み込み（キャッシュ消去・スーパーリロード）を行ってください。";
             resetWorker("SCHEMA_MISMATCH", msg, true);
@@ -397,7 +407,7 @@
         currentSnap = out.snapshot;
         cachedFinalTurnLogs = null;
         console.info(
-          `[refuge] preview thinkMs=${out.thinkMs} rematchActive=${Boolean(currentSnap.rematchActive)}`
+          `[refuge] preview thinkMs=${out.thinkMs} ponderedIters=${out.ponderedIters || 0} rematchActive=${Boolean(currentSnap.rematchActive)}`
         );
         return currentSnap;
       },
@@ -412,7 +422,7 @@
           saveRematchLog(playerName, out.protocolLog);
         }
         console.info(
-          `[refuge] turn=${currentSnap.turn} thinkMs=${out.thinkMs} rematchActive=${Boolean(currentSnap.rematchActive)}`
+          `[refuge] turn=${currentSnap.turn} thinkMs=${out.thinkMs} ponderedIters=${out.ponderedIters || 0} rematchActive=${Boolean(currentSnap.rematchActive)}`
         );
         return currentSnap;
       },

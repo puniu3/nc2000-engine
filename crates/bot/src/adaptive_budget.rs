@@ -97,7 +97,6 @@ impl AdaptiveBattleBudget {
     }
 
     /// Whether the driver has certified a decision (or exhausted `BATTLE_CAP`).
-    #[cfg(test)]
     pub(crate) fn stopped(&self) -> bool {
         self.stopped
     }

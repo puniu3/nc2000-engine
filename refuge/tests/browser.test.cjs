@@ -24,7 +24,14 @@ function backend() {
   const browser = vm.createContext({ Worker, setTimeout, clearTimeout });
   vm.runInContext(read("wasm-backend.js"), browser);
   const api = browser.RefugeBackend;
-  const ready = { ok: true, result: { ok: true, schemaVersion: api.EXPECTED_SCHEMA_VERSION } };
+  const ready = {
+    ok: true,
+    result: {
+      ok: true,
+      schemaVersion: api.EXPECTED_SCHEMA_VERSION,
+      workerSchemaVersion: api.EXPECTED_SCHEMA_VERSION,
+    },
+  };
   return { workers, ready, api };
 }
 
@@ -92,7 +99,11 @@ function loadPage(rawParties) {
   class Worker {
     postMessage({ id }) {
       queueMicrotask(() => this.onmessage({ data: {
-        id, ok: true, result: { ok: true, schemaVersion: browser.RefugeBackend.EXPECTED_SCHEMA_VERSION },
+        id, ok: true, result: {
+          ok: true,
+          schemaVersion: browser.RefugeBackend.EXPECTED_SCHEMA_VERSION,
+          workerSchemaVersion: browser.RefugeBackend.EXPECTED_SCHEMA_VERSION,
+        },
       } }));
     }
   }

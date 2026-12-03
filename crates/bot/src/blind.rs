@@ -94,6 +94,168 @@ struct AdaptiveMixture {
     rng: SplitMix64,
 }
 
+/// Progress snapshot for an incrementally stepped `BlindAgent` decision (pondering).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PonderStatus {
+    /// Iterations completed so far for the active decision point.
+    pub iterations: u32,
+    /// Configured iteration budget/cap (`0` when no search is needed or no decision is active).
+    pub target: u32,
+    /// `true` once the decision is finalized (or no decision is active).
+    pub done: bool,
+    /// `true` when the active decision is a Team Preview search.
+    pub is_preview: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DecisionKey {
+    ruleset: nc2000_engine::rules::Ruleset,
+    side: usize,
+    turn: u16,
+    log_len: usize,
+    request_state: Option<nc2000_engine::state::RequestKind>,
+    mid_turn: bool,
+    ended: bool,
+    active_slots: [Option<u8>; 2],
+    own_party: nc2000_engine::smallvec::SmallVec<[u8; 6]>,
+    public_sig: u64,
+    choices: Vec<SearchChoice>,
+}
+
+impl DecisionKey {
+    fn of(battle: &Battle, side: usize, choices: &[SearchChoice]) -> Self {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for cap in battle.preview_level_caps {
+            mix(&mut h, cap.map_or(u64::MAX, u64::from));
+        }
+        mix(&mut h, battle.field.weather.map_or(u64::MAX, |c| u64::from(c.0)));
+        for s in 0..2 {
+            mix(&mut h, battle.sides[s].roster.len() as u64);
+            for mon in &battle.sides[s].roster {
+                mix(&mut h, u64::from(mon.species.0));
+                mix(&mut h, u64::from(mon.level));
+                mix(&mut h, mon.gender as u64);
+            }
+        }
+        // Own-side private state is public to `side`; never read opponent hidden fields.
+        mix(&mut h, battle.sides[side].side_conditions.len() as u64);
+        for (cid, _) in &battle.sides[side].side_conditions {
+            mix(&mut h, u64::from(cid.0));
+        }
+        for mon in &battle.sides[side].roster {
+            mix(&mut h, u64::from(mon.base_species.0));
+            mix(&mut h, u64::from(mon.happiness));
+            for v in mon.set_ivs {
+                mix(&mut h, v as u64);
+            }
+            for v in mon.set_evs {
+                mix(&mut h, v as u64);
+            }
+            mix(&mut h, u64::from(mon.hp_type.0));
+            mix(&mut h, mon.hp_power as u64);
+            mix(&mut h, u64::from(mon.base_hp_type.0));
+            mix(&mut h, mon.base_hp_power as u64);
+            for v in mon.base_stored_stats {
+                mix(&mut h, v as u64);
+            }
+            for v in mon.stored_stats {
+                mix(&mut h, v as u64);
+            }
+            mix(&mut h, mon.base_maxhp as u64);
+            mix(&mut h, mon.hp as u64);
+            mix(&mut h, mon.maxhp as u64);
+            mix(&mut h, mon.status as u64);
+            mix(&mut h, u64::from(mon.fainted));
+            mix(&mut h, u64::from(mon.transformed));
+            mix(&mut h, u64::from(mon.trapped));
+            mix(&mut h, u64::from(mon.maybe_trapped));
+            mix(&mut h, mon.item.map_or(u64::MAX, |id| u64::from(id.0)));
+            mix(&mut h, mon.last_item.map_or(u64::MAX, |id| u64::from(id.0)));
+            for b in mon.boosts {
+                mix(&mut h, b as u64);
+            }
+            mix(&mut h, mon.volatiles.len() as u64);
+            for (cid, _) in &mon.volatiles {
+                mix(&mut h, u64::from(cid.0));
+            }
+            mix(&mut h, mon.base_move_slots.len() as u64);
+            for ms in &mon.base_move_slots {
+                mix(&mut h, u64::from(ms.id.0));
+                mix(&mut h, ms.pp as u64);
+                mix(&mut h, ms.maxpp as u64);
+            }
+            mix(&mut h, mon.move_slots.len() as u64);
+            for ms in &mon.move_slots {
+                mix(&mut h, u64::from(ms.id.0));
+                mix(&mut h, ms.pp as u64);
+                mix(&mut h, ms.maxpp as u64);
+                mix(&mut h, u64::from(ms.disabled));
+            }
+        }
+        Self {
+            ruleset: battle.ruleset,
+            side,
+            turn: battle.turn,
+            log_len: battle.log.len(),
+            request_state: battle.sides[side].request_state(),
+            mid_turn: battle.mid_turn,
+            ended: battle.ended,
+            active_slots: [battle.sides[0].active, battle.sides[1].active],
+            own_party: battle.sides[side].party.clone(),
+            public_sig: h,
+            choices: choices.to_vec(),
+        }
+    }
+}
+
+enum PendingState {
+    Ready {
+        choice: SearchChoice,
+        policy: Option<Vec<f64>>,
+        rng_after: SplitMix64,
+        iterations: u32,
+        target: u32,
+        counted_search: bool,
+    },
+    Searching {
+        search: Box<BlindSearch>,
+        adaptive: Option<crate::adaptive_budget::AdaptiveBattleBudget>,
+        target: u32,
+        counted_search: bool,
+    },
+}
+
+struct PendingDecision {
+    key: DecisionKey,
+    is_preview: bool,
+    state: PendingState,
+}
+
+impl PendingDecision {
+    fn status(&self) -> PonderStatus {
+        match &self.state {
+            PendingState::Ready {
+                iterations, target, ..
+            } => PonderStatus {
+                iterations: *iterations,
+                target: *target,
+                done: true,
+                is_preview: self.is_preview,
+            },
+            PendingState::Searching { search, target, .. } => PonderStatus {
+                iterations: search.iterations(),
+                target: *target,
+                done: false,
+                is_preview: self.is_preview,
+            },
+        }
+    }
+}
+
 struct ImperfectInfoCore {
     cfg: RmConfig,
     rng: SplitMix64,
@@ -111,6 +273,7 @@ struct ImperfectInfoCore {
     adaptive_battle_budget: bool,
     decision_policy: Option<Vec<f64>>,
     root_stats: RootSearchStats,
+    pending: Option<PendingDecision>,
 }
 
 impl ImperfectInfoCore {
@@ -136,12 +299,18 @@ impl ImperfectInfoCore {
             adaptive_battle_budget: false,
             decision_policy: None,
             root_stats: RootSearchStats::default(),
+            pending: None,
         }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.pending = None;
     }
 
     fn set_adaptive_mixture(&mut self, probe_iterations: u32) {
         assert!(!self.adaptive_battle_budget, "adaptive battle budget requires legacy root selection");
         assert!(probe_iterations < self.cfg.iterations);
+        self.cancel_pending();
         self.adaptive_mixture = Some(AdaptiveMixture {
             probe_iterations,
             rng: SplitMix64::new(self.rng.0 ^ 0xa24baed4963ee407),
@@ -153,11 +322,13 @@ impl ImperfectInfoCore {
             preview_iterations > 0,
             "preview search budget must be positive"
         );
+        self.cancel_pending();
         self.preview_iterations = Some(preview_iterations);
     }
 
     fn set_iterations(&mut self, iterations: u32) {
         assert!(iterations > 0, "search budget must be positive");
+        self.cancel_pending();
         self.cfg.iterations = iterations;
     }
 
@@ -175,126 +346,31 @@ impl ImperfectInfoCore {
         name
     }
 
-    fn search(
-        &mut self,
-        dex: &Dex,
-        side: usize,
+    fn extract_search_outcome(
+        bs: &BlindSearch,
         choices: &[SearchChoice],
-    ) -> SearchChoice {
-        let is_preview = matches!(choices[0], SearchChoice::Team(_));
-        let (position, has_belief_preview_prior) = {
-            let g = self.game.as_mut().expect("search after lifecycle setup");
-            g.belief.sync(dex, &g.observer);
-            let pos = g
-                .local
-                .position(dex, &mut g.belief, &g.observer, &mut self.rng)
-                .expect("player reconstruction failed");
-            let has_prior = g.belief.has_preview_prior(&g.observer);
-            (pos, has_prior)
-        };
-        let opp_prior = self.opp_pick_policy.is_some() || has_belief_preview_prior;
-        if !is_preview {
-            self.root_stats.searches += 1;
-            if let Some(mixture) = self.adaptive_mixture.as_mut() {
-                let mut search = BlindSearch::from_observation_with_rng(
-                    &position,
-                    dex,
-                    self.cfg.clone(),
-                    side,
-                    self.rng.clone(),
-                );
-                search.prune_preview_aliases(dex);
-                if opp_prior {
-                    search.set_opponent_preview_prior(true);
-                }
-                debug_assert_eq!(search.actions(), choices);
-                let g = self.game.as_ref().expect("search after lifecycle setup");
-                let probes = search.finish_with_typed_mixed_probes(
-                    dex,
-                    &g.belief,
-                    &g.observer,
-                    self.cfg.iterations,
-                    mixture.probe_iterations,
-                );
-                self.root_stats.probed_searches += u64::from(probes > 0);
-                self.root_stats.probe_iterations += u64::from(probes);
-                self.rng = search.rng.clone();
-                self.decision_policy = search.mixed_policy().map(|mixed| mixed.policy);
-                let draw = mixture.rng.next_f64();
-                let picked = if let Some(policy) = &self.decision_policy {
-                    self.root_stats.mixed_searches += 1;
-                    draw_policy(choices, policy, draw).unwrap()
-                } else {
-                    search
-                        .best()
-                        .expect("search called with a non-empty choice list")
-                };
-                return picked;
-            }
-        }
-        let mut cfg = self.cfg.clone();
-        if is_preview {
-            if let Some(p_iters) = self.preview_iterations {
-                cfg.iterations = p_iters;
-            }
-        }
-        let mut bs = BlindSearch::from_observation_with_rng(
-            &position,
-            dex,
-            cfg.clone(),
-            side,
-            self.rng.clone(),
-        );
-        bs.prune_preview_aliases(dex);
-        if opp_prior {
-            bs.set_opponent_preview_prior(true);
-        }
-        debug_assert_eq!(
-            bs.actions(),
-            choices,
-            "root action set drifted from caller's choices"
-        );
-        let (picked, policy_vec) = {
-            let g = self.game.as_ref().expect("search after lifecycle setup");
-            if self.adaptive_battle_budget && !is_preview {
-                crate::adaptive_budget::AdaptiveBattleBudget::with_cap(cfg.iterations)
-                    .step(&mut bs, dex, &g.belief, &g.observer, cfg.iterations);
-            } else {
-                bs.step(dex, &g.belief, &g.observer, cfg.iterations);
-            }
-            let picked = bs
-                .best()
-                .expect("search called with a non-empty choice list");
-            let policy_vec = bs
-                .decision_policy(crate::decision::PolicyMode::Legacy)
-                .map(|dp| {
-                    choices
-                        .iter()
-                        .map(|c| {
-                            dp.actions()
-                                .iter()
-                                .filter(|row| row.input == *c)
-                                .map(|row| row.probability)
-                                .sum::<f64>()
-                        })
-                        .collect::<Vec<f64>>()
-                });
-            (picked, policy_vec)
-        };
-        self.decision_policy = policy_vec;
-        self.rng = bs.rng.clone();
-        picked
+    ) -> (SearchChoice, Option<Vec<f64>>) {
+        let picked = bs
+            .best()
+            .expect("search called with a non-empty choice list");
+        let policy_vec = bs
+            .decision_policy(crate::decision::PolicyMode::Legacy)
+            .map(|dp| {
+                choices
+                    .iter()
+                    .map(|c| {
+                        dp.actions()
+                            .iter()
+                            .filter(|row| row.input == *c)
+                            .map(|row| row.probability)
+                            .sum::<f64>()
+                    })
+                    .collect::<Vec<f64>>()
+            });
+        (picked, policy_vec)
     }
 
-    fn choose(
-        &mut self,
-        battle: &Battle,
-        dex: &Dex,
-        side: usize,
-        choices: &[SearchChoice],
-    ) -> SearchChoice {
-        let is_preview = matches!(choices[0], SearchChoice::Team(_));
-        self.decision_policy = None;
+    fn sync_game(&mut self, battle: &Battle, dex: &Dex, side: usize, is_preview: bool) {
         let stale = match &self.game {
             None => true,
             Some(g) => {
@@ -329,27 +405,82 @@ impl ImperfectInfoCore {
                 belief,
             });
         }
-        {
-            let g = self.game.as_mut().unwrap();
-            g.last_turn = battle.turn;
-            g.local
-                .observe(battle, dex, &mut g.observer)
-                .expect("player observation failed");
-            g.belief.sync(dex, &g.observer);
-            if let Some(ref pick_prior) = self.pick_prior {
-                let own_preview = g.local.own_preview_mons(dex);
-                g.belief
-                    .condition_pick_prior(dex, pick_prior, &own_preview, &g.observer);
-            }
-            if let Some((ref pol, smoothing)) = self.opp_pick_policy {
-                g.belief
-                    .condition_canonical_pick_policy(pol, smoothing, &g.observer);
+        let g = self.game.as_mut().unwrap();
+        g.last_turn = battle.turn;
+        g.local
+            .observe(battle, dex, &mut g.observer)
+            .expect("player observation failed");
+        g.belief.sync(dex, &g.observer);
+        if let Some(ref pick_prior) = self.pick_prior {
+            let own_preview = g.local.own_preview_mons(dex);
+            g.belief
+                .condition_pick_prior(dex, pick_prior, &own_preview, &g.observer);
+        }
+        if let Some((ref pol, smoothing)) = self.opp_pick_policy {
+            g.belief
+                .condition_canonical_pick_policy(pol, smoothing, &g.observer);
+        }
+    }
+
+    fn prepare_decision(
+        &mut self,
+        battle: &Battle,
+        dex: &Dex,
+        side: usize,
+        choices: &[SearchChoice],
+    ) -> PonderStatus {
+        if choices.is_empty() {
+            self.cancel_pending();
+            return PonderStatus {
+                iterations: 0,
+                target: 0,
+                done: true,
+                is_preview: false,
+            };
+        }
+        let is_preview = matches!(choices[0], SearchChoice::Team(_));
+        if !is_preview && self.adaptive_mixture.is_some() {
+            self.cancel_pending();
+            return PonderStatus {
+                iterations: 0,
+                target: 0,
+                done: true,
+                is_preview: false,
+            };
+        }
+        let key = DecisionKey::of(battle, side, choices);
+        if let Some(ref pending) = self.pending {
+            if pending.key == key
+                && self
+                    .game
+                    .as_ref()
+                    .is_some_and(|g| g.side == side && g.local.is_compatible(battle))
+            {
+                return pending.status();
             }
         }
 
+        self.cancel_pending();
+        self.sync_game(battle, dex, side, is_preview);
+
         if choices.len() == 1 {
-            return choices[0];
+            let pending = PendingDecision {
+                key,
+                is_preview,
+                state: PendingState::Ready {
+                    choice: choices[0],
+                    policy: None,
+                    rng_after: self.rng.clone(),
+                    iterations: 0,
+                    target: 0,
+                    counted_search: false,
+                },
+            };
+            let st = pending.status();
+            self.pending = Some(pending);
+            return st;
         }
+
         if is_preview {
             if let Some(ref own_pol) = self.own_preview_policy {
                 let canon_acts = crate::preview::preview_actions();
@@ -369,25 +500,287 @@ impl ImperfectInfoCore {
                         for p in &mut legal_probs {
                             *p /= p_sum;
                         }
-                        self.decision_policy = Some(
-                            choices
-                                .iter()
-                                .map(|c| {
-                                    legal_choices
-                                        .iter()
-                                        .zip(legal_probs.iter())
-                                        .filter(|&(lc, _)| lc == c)
-                                        .map(|(_, &p)| p)
-                                        .sum()
-                                })
-                                .collect(),
-                        );
-                        return legal_choices[sample_mixed(&legal_probs, &mut self.rng)];
+                        let policy = choices
+                            .iter()
+                            .map(|c| {
+                                legal_choices
+                                    .iter()
+                                    .zip(legal_probs.iter())
+                                    .filter(|&(lc, _)| lc == c)
+                                    .map(|(_, &p)| p)
+                                    .sum()
+                            })
+                            .collect();
+                        let mut rng_after = self.rng.clone();
+                        let choice = legal_choices[sample_mixed(&legal_probs, &mut rng_after)];
+                        let pending = PendingDecision {
+                            key,
+                            is_preview,
+                            state: PendingState::Ready {
+                                choice,
+                                policy: Some(policy),
+                                rng_after,
+                                iterations: 0,
+                                target: 0,
+                                counted_search: false,
+                            },
+                        };
+                        let st = pending.status();
+                        self.pending = Some(pending);
+                        return st;
                     }
                 }
             }
         }
-        self.search(dex, side, choices)
+
+        let mut pos_rng = self.rng.clone();
+        let (position, has_belief_preview_prior) = {
+            let g = self.game.as_mut().expect("search after lifecycle setup");
+            g.belief.sync(dex, &g.observer);
+            let pos = g
+                .local
+                .position(dex, &mut g.belief, &g.observer, &mut pos_rng)
+                .expect("player reconstruction failed");
+            let has_prior = g.belief.has_preview_prior(&g.observer);
+            (pos, has_prior)
+        };
+        let opp_prior = self.opp_pick_policy.is_some() || has_belief_preview_prior;
+
+        let mut cfg = self.cfg.clone();
+        if is_preview {
+            if let Some(p_iters) = self.preview_iterations {
+                cfg.iterations = p_iters;
+            }
+        }
+        let mut bs = BlindSearch::from_observation_with_rng(
+            &position,
+            dex,
+            cfg.clone(),
+            side,
+            pos_rng,
+        );
+        bs.prune_preview_aliases(dex);
+        if opp_prior {
+            bs.set_opponent_preview_prior(true);
+        }
+        debug_assert_eq!(
+            bs.actions(),
+            choices,
+            "root action set drifted from caller's choices"
+        );
+        let adaptive = (self.adaptive_battle_budget && !is_preview)
+            .then(|| crate::adaptive_budget::AdaptiveBattleBudget::with_cap(cfg.iterations));
+        let target = if adaptive.is_some() {
+            cfg.iterations.min(crate::adaptive_budget::BATTLE_CAP)
+        } else {
+            cfg.iterations
+        };
+        let pending = PendingDecision {
+            key,
+            is_preview,
+            state: PendingState::Searching {
+                search: Box::new(bs),
+                adaptive,
+                target,
+                counted_search: !is_preview,
+            },
+        };
+        let st = pending.status();
+        self.pending = Some(pending);
+        st
+    }
+
+    fn step_decision(&mut self, dex: &Dex, budget: u32) -> PonderStatus {
+        let Some(pending) = self.pending.as_mut() else {
+            return PonderStatus {
+                iterations: 0,
+                target: 0,
+                done: true,
+                is_preview: false,
+            };
+        };
+        let finish_now = match &mut pending.state {
+            PendingState::Ready { .. } => return pending.status(),
+            PendingState::Searching {
+                search,
+                adaptive,
+                target,
+                ..
+            } => {
+                let g = self.game.as_ref().expect("search after lifecycle setup");
+                if budget > 0 {
+                    if let Some(ab) = adaptive.as_mut() {
+                        ab.step(search, dex, &g.belief, &g.observer, budget);
+                    } else {
+                        let rem = target.saturating_sub(search.iterations());
+                        if rem > 0 {
+                            search.step(dex, &g.belief, &g.observer, budget.min(rem));
+                        }
+                    }
+                }
+                match adaptive.as_ref() {
+                    Some(ab) => ab.stopped(),
+                    None => search.iterations() >= *target,
+                }
+            }
+        };
+        if finish_now {
+            if let PendingState::Searching {
+                search,
+                target,
+                counted_search,
+                ..
+            } = &pending.state
+            {
+                let (choice, policy) = Self::extract_search_outcome(search, &pending.key.choices);
+                let rng_after = search.rng.clone();
+                let iterations = search.iterations();
+                let target = *target;
+                let counted_search = *counted_search;
+                pending.state = PendingState::Ready {
+                    choice,
+                    policy,
+                    rng_after,
+                    iterations,
+                    target,
+                    counted_search,
+                };
+            }
+        }
+        pending.status()
+    }
+
+    fn ponder_status(&self) -> PonderStatus {
+        self.pending.as_ref().map_or(
+            PonderStatus {
+                iterations: 0,
+                target: 0,
+                done: true,
+                is_preview: false,
+            },
+            PendingDecision::status,
+        )
+    }
+
+    fn search_adaptive_mixture(
+        &mut self,
+        dex: &Dex,
+        side: usize,
+        choices: &[SearchChoice],
+    ) -> SearchChoice {
+        let (position, has_belief_preview_prior) = {
+            let g = self.game.as_mut().expect("search after lifecycle setup");
+            g.belief.sync(dex, &g.observer);
+            let pos = g
+                .local
+                .position(dex, &mut g.belief, &g.observer, &mut self.rng)
+                .expect("player reconstruction failed");
+            let has_prior = g.belief.has_preview_prior(&g.observer);
+            (pos, has_prior)
+        };
+        let opp_prior = self.opp_pick_policy.is_some() || has_belief_preview_prior;
+        self.root_stats.searches += 1;
+        let mixture = self
+            .adaptive_mixture
+            .as_mut()
+            .expect("adaptive_mixture configured");
+        let mut search = BlindSearch::from_observation_with_rng(
+            &position,
+            dex,
+            self.cfg.clone(),
+            side,
+            self.rng.clone(),
+        );
+        search.prune_preview_aliases(dex);
+        if opp_prior {
+            search.set_opponent_preview_prior(true);
+        }
+        debug_assert_eq!(search.actions(), choices);
+        let g = self.game.as_ref().expect("search after lifecycle setup");
+        let probes = search.finish_with_typed_mixed_probes(
+            dex,
+            &g.belief,
+            &g.observer,
+            self.cfg.iterations,
+            mixture.probe_iterations,
+        );
+        self.root_stats.probed_searches += u64::from(probes > 0);
+        self.root_stats.probe_iterations += u64::from(probes);
+        self.rng = search.rng.clone();
+        self.decision_policy = search.mixed_policy().map(|mixed| mixed.policy);
+        let draw = mixture.rng.next_f64();
+        if let Some(policy) = &self.decision_policy {
+            self.root_stats.mixed_searches += 1;
+            draw_policy(choices, policy, draw).unwrap()
+        } else {
+            search
+                .best()
+                .expect("search called with a non-empty choice list")
+        }
+    }
+
+    fn choose(
+        &mut self,
+        battle: &Battle,
+        dex: &Dex,
+        side: usize,
+        choices: &[SearchChoice],
+    ) -> SearchChoice {
+        let is_preview = matches!(choices[0], SearchChoice::Team(_));
+        self.decision_policy = None;
+        if !is_preview && self.adaptive_mixture.is_some() {
+            self.cancel_pending();
+            self.sync_game(battle, dex, side, false);
+            if choices.len() == 1 {
+                return choices[0];
+            }
+            return self.search_adaptive_mixture(dex, side, choices);
+        }
+
+        self.prepare_decision(battle, dex, side, choices);
+        let pending = self.pending.take().expect("pending decision prepared");
+        match pending.state {
+            PendingState::Ready {
+                choice,
+                policy,
+                rng_after,
+                counted_search,
+                ..
+            } => {
+                self.rng = rng_after;
+                self.decision_policy = policy;
+                if counted_search {
+                    self.root_stats.searches += 1;
+                }
+                choice
+            }
+            PendingState::Searching {
+                mut search,
+                mut adaptive,
+                target,
+                counted_search,
+            } => {
+                let g = self.game.as_ref().expect("search after lifecycle setup");
+                if let Some(ab) = adaptive.as_mut() {
+                    if !ab.stopped() {
+                        let rem = target.saturating_sub(search.iterations()).max(1);
+                        ab.step(&mut search, dex, &g.belief, &g.observer, rem);
+                    }
+                } else {
+                    let rem = target.saturating_sub(search.iterations());
+                    if rem > 0 {
+                        search.step(dex, &g.belief, &g.observer, rem);
+                    }
+                }
+                let (choice, policy) = Self::extract_search_outcome(&search, choices);
+                self.rng = search.rng.clone();
+                self.decision_policy = policy;
+                if counted_search {
+                    self.root_stats.searches += 1;
+                }
+                choice
+            }
+        }
     }
 
     fn root_policy(
@@ -441,11 +834,13 @@ impl BlindAgent {
     }
 
     pub fn with_own_preview_policy(mut self, policy: Vec<f64>) -> Self {
+        self.core.cancel_pending();
         self.core.own_preview_policy = Some(policy);
         self
     }
 
     pub fn with_opponent_pick_policy(mut self, policy: Vec<f64>, smoothing: f64) -> Self {
+        self.core.cancel_pending();
         self.core.opp_pick_policy = Some((policy, smoothing));
         self
     }
@@ -459,6 +854,7 @@ impl BlindAgent {
     /// iterations and 243k. Intended for the legacy root decision policy.
     pub fn with_adaptive_battle_budget(mut self) -> Self {
         assert!(self.core.adaptive_mixture.is_none(), "adaptive battle budget requires legacy root selection");
+        self.core.cancel_pending();
         self.core.adaptive_battle_budget = true;
         self
     }
@@ -478,6 +874,7 @@ impl BlindAgent {
     /// imputation. Takes effect from the next game/preview onward, and is
     /// inert on the open-sheet path (`OpenAgent` pins its belief).
     pub fn set_belief_prior(&mut self, prior: Arc<BeliefPrior>) {
+        self.core.cancel_pending();
         self.core.prior = Some(prior.clone());
         if let Some(g) = self.core.game.as_mut() {
             g.belief.set_prior(prior);
@@ -492,6 +889,7 @@ impl BlindAgent {
     }
 
     pub fn set_pick_prior(&mut self, prior: Arc<crate::pick_prior::PickPrior>) {
+        self.core.cancel_pending();
         self.core.pick_prior = Some(prior);
         if let Some(g) = self.core.game.as_mut() {
             g.belief.clear_pick_draws();
@@ -499,6 +897,7 @@ impl BlindAgent {
     }
 
     pub fn clear_pick_prior(&mut self) {
+        self.core.cancel_pending();
         self.core.pick_prior = None;
         if let Some(g) = self.core.game.as_mut() {
             g.belief.clear_pick_draws();
@@ -508,6 +907,7 @@ impl BlindAgent {
     /// Install a prior-match opponent observer for two-hypothesis Bayesian rematch
     /// belief (`same_prob` in `(0, 1)`, e.g. `DEFAULT_REMATCH_SAME_PROB`).
     pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>, same_prob: f64) {
+        self.core.cancel_pending();
         let prob = same_prob.clamp(0.0, 1.0);
         if prob <= 0.0 || !prev_obs.has_set_evidence() {
             self.core.rematch = None;
@@ -523,10 +923,39 @@ impl BlindAgent {
     }
 
     pub fn clear_rematch_observer(&mut self) {
+        self.core.cancel_pending();
         self.core.rematch = None;
         if let Some(g) = self.core.game.as_mut() {
             g.belief.clear_rematch_observer();
         }
+    }
+
+    /// Prepare (idempotently) an incremental decision for `(battle, side, choices)` so
+    /// subsequent `step_decision` calls can ponder while the opponent is choosing.
+    /// Produces 0-ULP identical results to synchronous `Agent::choose`.
+    pub fn prepare_decision(
+        &mut self,
+        battle: &Battle,
+        dex: &Dex,
+        side: usize,
+        choices: &[SearchChoice],
+    ) -> PonderStatus {
+        self.core.prepare_decision(battle, dex, side, choices)
+    }
+
+    /// Advance the active pending decision by up to `budget` iterations.
+    pub fn step_decision(&mut self, dex: &Dex, budget: u32) -> PonderStatus {
+        self.core.step_decision(dex, budget)
+    }
+
+    /// Current progress of the active pending decision (if any).
+    pub fn ponder_status(&self) -> PonderStatus {
+        self.core.ponder_status()
+    }
+
+    /// Discard any in-progress pending decision without mutating search RNG or stats.
+    pub fn cancel_decision(&mut self) {
+        self.core.cancel_pending();
     }
 
     pub fn search_rng_state(&self) -> u64 {

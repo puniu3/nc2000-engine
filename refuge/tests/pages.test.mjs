@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { Worker } from "node:worker_threads";
@@ -43,6 +44,21 @@ function runWorker(t, script = "./worker.js") {
   const worker = new Worker(new URL("./pages-worker.mjs", import.meta.url), { workerData: url });
   t.after(() => worker.terminate());
   return worker;
+}
+
+function runBackend(t, workerScript) {
+  class BrowserWorker {
+    constructor(script) {
+      this.worker = runWorker(t, workerScript ?? script);
+      this.worker.on("message", data => this.onmessage({ data }));
+      this.worker.on("error", error => this.onerror(error));
+    }
+    postMessage(request) { this.worker.postMessage(request); }
+    terminate() { this.worker.terminate(); }
+  }
+  const browser = vm.createContext({ Worker: BrowserWorker, setTimeout, clearTimeout });
+  vm.runInContext(fs.readFileSync(path.join(stageDir, "wasm-backend.js"), "utf8"), browser);
+  return browser.RefugeBackend;
 }
 
 function protocol(t) {
@@ -160,19 +176,66 @@ test("an invalid action containing the word wasm is recoverable", async t => {
   assert.equal((await call("submitOption", { optionValue: "W1" })).ok, true);
 });
 
-test("closing a superseded backend handle leaves the current match usable", async t => {
-  class BrowserWorker {
-    constructor(script) {
-      this.worker = runWorker(t, script);
-      this.worker.on("message", data => this.onmessage({ data }));
-      this.worker.on("error", err => this.onerror(err));
+test("staged WASM completes preview and move pondering before submitting", async t => {
+  const call = protocol(t);
+  const ready = await call("warmup");
+  assert.equal(ready.ok, true, ready.error);
+  assert.equal((await call("newMatch", { ...match, previewIters: 777 })).ok, true);
+
+  async function waitForPondering(isPreview, target) {
+    const deadline = performance.now() + 5000;
+    let previous = 0;
+    while (performance.now() < deadline) {
+      await delay(10);
+      const reply = await call("getPonderStatus");
+      assert.equal(reply.ok, true, reply.error);
+      const { active, done, iterations } = reply.result;
+      assert.ok(iterations >= previous && iterations <= target);
+      previous = iterations;
+      if (active) {
+        assert.equal(reply.result.isPreview, isPreview);
+        assert.equal(reply.result.target, target);
+      }
+      if (done) {
+        assert.equal(active, true);
+        assert.equal(iterations, target);
+        return;
+      }
     }
-    postMessage(request) { this.worker.postMessage(request); }
-    terminate() { this.worker.terminate(); }
+    assert.fail(`pondering never completed (preview=${isPreview}, iterations=${previous})`);
   }
-  const browser = vm.createContext({ Worker: BrowserWorker, setTimeout, clearTimeout });
-  vm.runInContext(fs.readFileSync(path.join(stageDir, "wasm-backend.js"), "utf8"), browser);
-  const api = browser.RefugeBackend;
+  await waitForPondering(true, 777);
+  const picked = await call("selectTeams", { order1Based: [3, 2, 1] });
+  assert.equal(picked.ok, true, picked.error);
+  assert.equal(picked.result.ponderedIters, 777);
+  assert.equal(picked.result.snapshot.phase, "INPUT");
+  await waitForPondering(false, 200);
+  const option = picked.result.snapshot.options.find(o => !o.disabled);
+  assert.ok(option);
+  const moved = await call("submitOption", { optionValue: option.value });
+  assert.equal(moved.ok, true, moved.error);
+  assert.equal(moved.result.ponderedIters, 200);
+});
+
+test("a cached pre-pondering worker cannot pass a modern WASM warmup", async t => {
+  // The schema-2 worker forwarded the WASM warmup verbatim. Reproduce that
+  // handshake against the actual current WASM package from the Pages artifact.
+  const legacyWorker = "legacy-worker.mjs";
+  fs.writeFileSync(path.join(stageDir, legacyWorker), `
+    import init, { warmup_assets } from "./pkg/refuge_wasm.js";
+    self.onmessage = async ({ data: { id, type } }) => {
+      if (type === "warmup") {
+        await init();
+        self.postMessage({ id, ok: true, result: JSON.parse(warmup_assets()) });
+      }
+    };
+  `);
+  const status = await runBackend(t, legacyWorker).warmup();
+  assert.equal(status.code, "SCHEMA_MISMATCH");
+});
+
+test("closing a superseded backend handle leaves the current match usable", async t => {
+  const api = runBackend(t);
   assert.equal((await api.warmup()).mode, "wasm");
   const old = await api.createMatch("AlphaRed", "First", team);
   const current = await api.createMatch("AlphaRed", "Second", team);

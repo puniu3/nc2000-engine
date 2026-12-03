@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 
 /// Wire schema version shared with `refuge/wasm-backend.js` to fail loud on mixed cached releases.
-pub const REFUGE_SCHEMA_VERSION: u32 = 2;
+pub const REFUGE_SCHEMA_VERSION: u32 = 3;
 
 const MAX_TOTAL_LEVEL_CAP: u32 = 155;
 
@@ -1503,6 +1503,43 @@ impl RefugeCore {
             .is_some_and(|b| b.rematch_active())
     }
 
+    /// Incrementally advance background pondering for the bot's current decision point
+    /// by up to `budget` search iterations (0-ULP identical to synchronous `choose`).
+    pub fn ponder_step(&mut self, budget: u32) -> Value {
+        let a = assets();
+        if self.battle.outcome().is_some() {
+            self.bot_agent.cancel_decision();
+            return json!({
+                "active": false,
+                "done": true,
+                "iterations": 0,
+                "target": 0,
+                "isPreview": false,
+            });
+        }
+        let bot_choices = self.battle.legal_choices(&a.dex, 0);
+        if bot_choices.is_empty() {
+            self.bot_agent.cancel_decision();
+            return json!({
+                "active": false,
+                "done": true,
+                "iterations": 0,
+                "target": 0,
+                "isPreview": false,
+            });
+        }
+        self.bot_agent
+            .prepare_decision(&self.battle, &a.dex, 0, &bot_choices);
+        let st = self.bot_agent.step_decision(&a.dex, budget);
+        json!({
+            "active": true,
+            "done": st.done,
+            "iterations": st.iterations,
+            "target": st.target,
+            "isPreview": st.is_preview,
+        })
+    }
+
     pub fn select_teams(&mut self, p1_1based: u8, p2_1based: u8, p3_1based: u8) -> Result<Value, String> {
         self.select_teams_inner(p1_1based, p2_1based, p3_1based, true)
     }
@@ -1992,6 +2029,10 @@ impl RefugeSession {
 
     pub fn export_protocol_log(&self) -> String {
         serde_json::to_string(&self.core.export_protocol_log()).unwrap_or_else(|_| "[]".into())
+    }
+
+    pub fn ponder_step(&mut self, budget: u32) -> String {
+        self.core.ponder_step(budget).to_string()
     }
 }
 
