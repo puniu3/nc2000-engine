@@ -25,9 +25,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use castle_wire::{
-    commit_action, decode_llog, decode_page, decode_pdat, decode_preview, ActionCommit, HttpWire,
-    LlogCursor, LlogOptions, OptionKind, OptionStatus, PageState, RoomContext, RoomUrl, TurnPhase,
-    Vocab,
+    commit_action, decode_llog, decode_page, decode_pdat, decode_preview, structural_fingerprint,
+    ActionCommit, HttpWire, LlogCursor, LlogOptions, OptionKind, OptionStatus, PageState,
+    RoomContext, RoomUrl, TurnPhase, Vocab,
 };
 use nc2000_bot::import::ProtocolTracker;
 use nc2000_bot_cli::assets::{load_dex, load_learnsets, sha256_hex, utc_now_iso};
@@ -57,6 +57,7 @@ struct RecordedExchange {
     html: String,
     html_file: String,
     page_tag: String,
+    page_fingerprint: String,
 }
 
 /// Transparent `CastleTransport` wrapper that records every wire exchange (redacting `PASS`)
@@ -92,14 +93,15 @@ impl<T: CastleTransport> RecordingTransport<T> {
         let seq = self.records.len();
         let rel_file = format!("captures/seq_{seq:04}.html");
         let _ = fs::write(self.capture_root.join(&rel_file), &wire.html);
-        let page_tag = if url.contains("ACTION=PDAT") {
-            "companion_pdat".to_string()
+        let (page_tag, page_fingerprint) = if url.contains("ACTION=PDAT") {
+            ("companion_pdat".to_string(), "companion_pdat".to_string())
         } else if url.contains("ACTION=LLOG") {
-            "companion_llog".to_string()
+            ("companion_llog".to_string(), "companion_llog".to_string())
         } else {
             let req_url = RoomUrl::parse(url).unwrap_or_else(|_| self.room_url.clone());
             let page = decode_page(wire, &req_url, Vocab::shared());
-            page_state_tag(&page)
+            let fp = structural_fingerprint(wire, &req_url, Vocab::shared());
+            (page_state_tag(&page), fp)
         };
         let redacted = redact_pass_in_form(req_body);
         let cookie_names: Vec<&str> = wire
@@ -124,6 +126,7 @@ impl<T: CastleTransport> RecordingTransport<T> {
                 "html_sha256": sha256_hex(wire.html.as_bytes()),
                 "html_file": rel_file,
                 "page": page_tag,
+                "page_fingerprint": page_fingerprint,
                 "elapsed_ms": elapsed_ms,
             }),
         );
@@ -137,6 +140,7 @@ impl<T: CastleTransport> RecordingTransport<T> {
             html: wire.html.clone(),
             html_file: rel_file,
             page_tag,
+            page_fingerprint,
         });
     }
 }
@@ -901,6 +905,7 @@ fn validate_all_scenarios(dex: &Dex, learnsets: &Learnsets) -> Result<usize, Str
 #[derive(Default, Debug)]
 struct CoverageStats {
     page_states: BTreeSet<String>,
+    page_fingerprints: BTreeSet<String>,
     turn_phases: BTreeSet<String>,
     option_kinds: BTreeSet<String>,
     option_statuses: BTreeSet<String>,
@@ -911,6 +916,7 @@ impl CoverageStats {
     fn to_json(&self) -> Value {
         json!({
             "page_states": self.page_states,
+            "page_fingerprints": self.page_fingerprints,
             "turn_phases": self.turn_phases,
             "option_kinds": self.option_kinds,
             "option_statuses": self.option_statuses,
@@ -994,6 +1000,7 @@ fn verify_recorded_side(
     while i < records.len() {
         let rec = &records[i];
         cov.page_states.insert(rec.page_tag.clone());
+        cov.page_fingerprints.insert(rec.page_fingerprint.clone());
         let req_url = RoomUrl::parse(&rec.url).unwrap_or_else(|_| room_url.clone());
         let wire = HttpWire {
             status_code: rec.status_code,
@@ -1422,6 +1429,7 @@ fn run_dry_run(log_root: &Path, dex: &Dex, learnsets: &Learnsets) -> Result<Valu
         poll_ms: 500,
         games: 1,
         no_human_delay: true,
+        probe_driver: true,
         log_dir: Some(side_dir.display().to_string()),
         quiet: true,
         ..CastleArgs::default()
@@ -1480,6 +1488,7 @@ fn run_live_game(
     iters: Option<u32>,
     preview_iters: Option<u32>,
     random_driver: bool,
+    probe_driver: bool,
     seed: u64,
 ) -> Result<Value, String> {
     let room_url = RoomUrl::parse(room).map_err(|e| e.to_string())?;
@@ -1524,6 +1533,7 @@ fn run_live_game(
         lturn,
         no_human_delay: true,
         random: random_driver,
+        probe_driver,
         log_dir: Some(p1_dir.display().to_string()),
         quiet: true,
         ..CastleArgs::default()
@@ -1544,6 +1554,7 @@ fn run_live_game(
         lturn: 0, // Exercise P2 host L_TURN adoption
         no_human_delay: true,
         random: random_driver,
+        probe_driver,
         log_dir: Some(p2_dir.display().to_string()),
         quiet: true,
         ..CastleArgs::default()
@@ -1668,7 +1679,10 @@ fn main() {
     let mut timeout_sec: u64 = 180;
     let mut iters: Option<u32> = None;
     let mut preview_iters: Option<u32> = Some(64);
-    let mut random_driver = true;
+    let mut random_driver = false;
+    let mut probe_driver = true;
+    let mut p1_team_override: Option<PathBuf> = None;
+    let mut p2_team_override: Option<PathBuf> = None;
     let mut log_root = PathBuf::from("/tmp/castle-live-fuzz");
 
     let mut i = 1;
@@ -1713,6 +1727,25 @@ fn main() {
             "--iters" if i + 1 < args.len() => {
                 iters = Some(args[i + 1].parse().expect("valid --iters"));
                 random_driver = false;
+                probe_driver = false;
+                i += 2;
+            }
+            "--raw-random" => {
+                random_driver = true;
+                probe_driver = false;
+                i += 1;
+            }
+            "--probe-driver" => {
+                random_driver = false;
+                probe_driver = true;
+                i += 1;
+            }
+            "--p1-team" if i + 1 < args.len() => {
+                p1_team_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--p2-team" if i + 1 < args.len() => {
+                p2_team_override = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--preview-iters" if i + 1 < args.len() => {
@@ -1773,7 +1806,12 @@ fn main() {
         let p1_team_path = game_dir.join("p1_team.txt");
         let p2_team_path = game_dir.join("p2_team.txt");
 
-        let (sc_name, p1_name, p2_name, lturn) = if scenario == "meta-pool" {
+        let (sc_name, p1_name, p2_name, lturn) =
+            if let (Some(t1), Some(t2)) = (&p1_team_override, &p2_team_override) {
+                fs::copy(t1, &p1_team_path).expect("copy --p1-team");
+                fs::copy(t2, &p2_team_path).expect("copy --p2-team");
+                ("custom-pair", "fzCov1", "fzCov2", 25u16)
+            } else if scenario == "meta-pool" {
             let i1 = (seed as usize + g * 2) % pool.teams.len();
             let i2 = (seed as usize + g * 2 + 1) % pool.teams.len();
             write_team_file(&p1_team_path, &pool.teams[i1].sets).unwrap();
@@ -1811,6 +1849,7 @@ fn main() {
             iters,
             preview_iters,
             random_driver,
+            probe_driver,
             seed.wrapping_add(g as u64 * 100),
         ) {
             Ok(r) => r,

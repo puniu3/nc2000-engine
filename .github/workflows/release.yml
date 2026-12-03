@@ -56,6 +56,11 @@ jobs:
       - name: Run full workspace tests
         run: cargo test --locked --workspace --lib --tests
 
+      - name: Run Castle wire fuzzer & Digital Twin chaos gate
+        run: |
+          cargo run --locked --release -p castle-wire --example fuzz_wire -- --iters 25000 --threads 4
+          cargo run --locked --release -p nc2000-bot-cli --example castle_twin_fuzz -- --games 40 --threads 4 --chaos
+
   build:
     name: Build Static Musl Binary
     needs: test

@@ -36,8 +36,14 @@ cargo test -p castle-wire
 # Offline corpus-mutating & property fuzzer for `castle-wire` (seeded from 737 logs + captures + probes)
 cargo run --release -p castle-wire --example fuzz_wire -- --iters 50000 --threads 4
 
+# Engine-backed Digital Twin & Chaos fuzzer (full `run_with_transport` + `RunnerFsm` + `bridge` + ground-truth engine oracle)
+cargo run --release -p nc2000-bot-cli --example castle_twin_fuzz -- --games 100 --threads 4 --chaos
+
 # Scenario-driven Castle fuzzer with recording transport & 4-way oracle (`--dry-run` offline default; pass `--live --room N` to run live)
 cargo run --release -p nc2000-bot-cli --example live_castle_fuzz -- --dry-run
+
+# Castle automated bug-hunting CLI (coverage matrix, anomaly/repro harvesting, deterministic replay, isolated worktree autofix)
+python3 tools/castle-auto-hardener.py coverage-matrix --out-json /tmp/castle-coverage-matrix.json
 
 # Offline native binary smoke & throughput check
 cargo run --release -p nc2000-bot-cli -- --internal-selftest 256
