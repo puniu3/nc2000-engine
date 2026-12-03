@@ -102,6 +102,12 @@ impl<T: CastleTransport> RecordingTransport<T> {
             page_state_tag(&page)
         };
         let redacted = redact_pass_in_form(req_body);
+        let cookie_names: Vec<&str> = wire
+            .set_cookies
+            .iter()
+            .filter_map(|c| c.split('=').next().map(str::trim))
+            .filter(|n| !n.is_empty())
+            .collect();
         let _ = append_jsonl(
             &self.capture_root.join("transcript.jsonl"),
             &json!({
@@ -114,6 +120,7 @@ impl<T: CastleTransport> RecordingTransport<T> {
                 "status_code": wire.status_code,
                 "location": wire.location,
                 "set_cookies_count": wire.set_cookies.len(),
+                "set_cookie_names": cookie_names,
                 "html_sha256": sha256_hex(wire.html.as_bytes()),
                 "html_file": rel_file,
                 "page": page_tag,
@@ -219,7 +226,7 @@ const SCENARIOS: &[ScenarioSpec] = &[
         name: "chaos-moves",
         p1_name: "fzChaos1",
         p2_name: "fzChaos2",
-        lturn: 0,
+        lturn: 25,
         p1_txt: "\
 Clefable @ Leftovers
 Level: 50
@@ -403,7 +410,7 @@ Level: 50
         name: "two-turn-and-lock",
         p1_name: "fzLock1",
         p2_name: "fzLock2",
-        lturn: 0,
+        lturn: 25,
         p1_txt: "\
 Dragonite @ Miracle Berry
 Level: 55
@@ -495,7 +502,7 @@ Level: 50
         name: "transform-sketch-thief",
         p1_name: "fzXform1",
         p2_name: "fzXform2",
-        lturn: 0,
+        lturn: 25,
         p1_txt: "\
 Ditto @ Metal Powder
 Level: 50
@@ -575,7 +582,7 @@ Level: 50
         name: "status-and-nidoran",
         p1_name: "fzStat1",
         p2_name: "fzStat2",
-        lturn: 0,
+        lturn: 25,
         p1_txt: "\
 Nidoran-M (M) @ PRZCureBerry
 Level: 50
@@ -928,10 +935,18 @@ fn verify_recorded_side(
     trainer_name: &str,
     side_dir: &Path,
     records: &[RecordedExchange],
+    random_driver: bool,
 ) -> Value {
     let castle_dir = side_dir.join("castle");
     let matches = count_jsonl(&castle_dir.join("matches.jsonl"));
-    let anomalies = count_jsonl(&castle_dir.join("anomalies.jsonl"));
+    let anomalies: Vec<Value> = count_jsonl(&castle_dir.join("anomalies.jsonl"))
+        .into_iter()
+        .filter(|a| {
+            !(random_driver
+                && a["kind"].as_str() == Some("PREVIEW_FALLBACK")
+                && a["detail"].as_str() == Some("random-driver"))
+        })
+        .collect();
 
     let mut decisions_rows = Vec::new();
     let dec_dir = castle_dir.join("decisions");
@@ -947,7 +962,9 @@ fn verify_recorded_side(
     let mut decision_unrecognized = 0usize;
     let mut battle_decisions = VecDeque::new();
     for row in &decisions_rows {
-        if !row["fallback"].is_null() {
+        if !row["fallback"].is_null()
+            && !(random_driver && row["fallback"].as_str() == Some("random-driver"))
+        {
             fallbacks.push(json!({
                 "phase": row["phase"],
                 "turn": row["turn"],
@@ -1411,7 +1428,7 @@ fn run_dry_run(log_root: &Path, dex: &Dex, learnsets: &Learnsets) -> Result<Valu
     };
 
     run_with_transport(args, &mut rec, || false, |_, _, _| {})?;
-    let report = verify_recorded_side(dex, &room_url, "nc2smoke2", &side_dir, &rec.records);
+    let report = verify_recorded_side(dex, &room_url, "nc2smoke2", &side_dir, &rec.records, false);
     let ok = report["ok"].as_bool() == Some(true)
         && report["turns_checked"].as_u64().unwrap_or(0) >= 1;
 
@@ -1606,8 +1623,8 @@ fn run_live_game(
     stop.store(true, Ordering::Relaxed);
     let _ = wd.join();
 
-    let s1 = verify_recorded_side(dex, &room_url, p1_name, &p1_dir, &rec1);
-    let s2 = verify_recorded_side(dex, &room_url, p2_name, &p2_dir, &rec2);
+    let s1 = verify_recorded_side(dex, &room_url, p1_name, &p1_dir, &rec1, random_driver);
+    let s2 = verify_recorded_side(dex, &room_url, p2_name, &p2_dir, &rec2, random_driver);
     let o1 = s1["outcomes"][0].as_str().unwrap_or("");
     let o2 = s2["outcomes"][0].as_str().unwrap_or("");
     let outcomes_consistent =

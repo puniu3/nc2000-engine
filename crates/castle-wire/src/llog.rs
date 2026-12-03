@@ -472,11 +472,18 @@ fn parse_perish_count(text: &str) -> Option<i32> {
 fn parse_two_turn_charge_line(text: &str) -> Option<&'static str> {
     if text.contains("のまわりを空気がうずまく") {
         Some("razorwind")
-    } else if text.contains("ひかりを吸収") {
+    } else if text.contains("ひかりを吸収") || text.contains("ひかりをきゅうしゅう") {
         Some("solarbeam")
-    } else if text.contains("空高く飛び上がった") || text.contains("そらたかく") {
+    } else if text.contains("空高く飛び上がった")
+        || text.contains("そらたかく")
+        || text.contains("空に飛び立った")
+    {
         Some("fly")
-    } else if text.contains("穴を掘った") || text.contains("あなをほった") || text.contains("地中に潜った") {
+    } else if text.contains("穴を掘った")
+        || text.contains("あなをほった")
+        || text.contains("地中に潜った")
+        || text.contains("ちちゅうにもぐった")
+    {
         Some("dig")
     } else if text.contains("首をひっこめた") || text.contains("くびをひっこめた") {
         Some("skullbash")
@@ -1735,7 +1742,10 @@ pub fn decode_llog(
                     }
                     continue;
                 }
-                if text.contains("神秘のベールに包まれた") || text.contains("しんぴのまもりに包まれた")
+                if text.contains("神秘のベールに包まれた")
+                    || text.contains("しんぴのまもりに包まれた")
+                    || text.contains("しんぴのヴェールにつつまれた")
+                    || text.contains("しんぴのベールにつつまれた")
                 {
                     if let Some(s) = eff_side {
                         events.push(CastleEvent::SideStart {
@@ -1745,7 +1755,10 @@ pub fn decode_llog(
                     }
                     continue;
                 }
-                if text.contains("白い霧に包まれた") || text.contains("しろいきりに包まれた") {
+                if text.contains("白い霧に包まれた")
+                    || text.contains("しろいきりに包まれた")
+                    || text.contains("しろいきりにつつまれた")
+                {
                     if let Some(s) = eff_side {
                         events.push(CastleEvent::SideStart {
                             side: s,
