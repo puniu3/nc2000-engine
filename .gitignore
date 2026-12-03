@@ -5,6 +5,7 @@ __pycache__/
 node_modules
 /tmp
 /web/
+/refuge/pkg/
 /crates/wasm/pkg-web
 /crates/wasm/pkg-node
 # external human-play logs: contain real player handles; public repo → Pages, do not redistribute

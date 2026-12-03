@@ -1,0 +1,20 @@
+[package]
+name = "refuge-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Static-hosted Gym Leader's Castle Refuge WASM runtime wrapping nc2000-engine (castle-free) and nc2000-bot (BlindAgent)"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nc2000-engine = { path = "../engine" }
+nc2000-bot = { path = "../bot", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = "0.2"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

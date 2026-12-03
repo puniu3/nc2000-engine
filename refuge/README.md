@@ -1,6 +1,6 @@
-# 避難所（静的 + WASM クローン UI モック）
+# 避難所（静的 + WASM クローン UI）
 
-本館（`psense.lib.net`）の部屋が混雑している際のバックアップとして案内する、`PS.cgi` / `PDINPUT.cgi` / `PDINPUT2.cgi` 忠実クローン UI の静的プロトタイプです。
+本館（`psense.lib.net`）の部屋が混雑している際のバックアップとして案内する、`PS.cgi` / `PDINPUT.cgi` / `PDINPUT2.cgi` 忠実クローン UI です。ブラウザ上の Web Worker で `nc2000-engine`（`castle-free`）と `nc2000-bot`（`BlindAgent`）の実 WASM を直接動かします。
 
 ## 設計原則
 
@@ -10,20 +10,23 @@
   2. `保存用ＨＴＭＬから再現`（本館の `保存用ＨＴＭＬ表示` および `wait2.cgi` の EUC-JP/UTF-8 HTML ファイルを読み込み、双方向に `保存用ＨＴＭＬ表示` 出力も可能）
   3. `レンタルパーティの使用`（`data/team-pool-v5/team-pool.json` 由来の NC2000 レンタル構築）
 
-## ローカル確認
+## ビルド・更新手順
 
-ビルド不要でそのまま開けます：
+WASM パッケージ（`refuge/pkg/`、gitignored）をビルド：
 
 ```bash
-open refuge/index.html
+PATH="$(dirname "$(rustup which rustc)"):$PATH" \
+  wasm-pack build crates/refuge-wasm --target web --release --no-pack --out-dir ../../refuge/pkg
 ```
 
-静的データ（`refuge/data.js`）を再生成する場合：
+静的データ（`refuge/data.js`）を再生成：
 
 ```bash
 python3 tools/build-refuge-data.py
 ```
 
-## WASM 本番エンジン差し替え境界
+## 構成
 
-`refuge/mock-engine.js`（`createMockMatch` → `selectTeams` / `submitPlayerOption` / `getSnapshot`）を `crates/engine` + `crates/bot` の WASM ラッパーに差し替えるだけで、UI（`refuge/app.js`）を変更せず本番化できる構成になっています。
+- `crates/refuge-wasm/`：`nc2000-engine` (`Ruleset::castle_free()`) + `nc2000-bot` (`BlindAgent`) + 城日本語ログフォーマッタ
+- `refuge/worker.js` / `refuge/wasm-backend.js`：Web Worker 経由で WASM を非同期実行（`file://` 直開き時は `mock-engine.js` に自動フォールバック）
+- `refuge/app.js` / `refuge/pd0.js` / `refuge/index.html`：城忠実 UI および 26 フィールド `PD0` コーデック

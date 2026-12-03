@@ -3,7 +3,7 @@
 (function () {
   const DATA = window.REFUGE_DATA;
   const PD0 = window.RefugePd0;
-  const ENGINE = window.RefugeMockEngine;
+  const BACKEND = window.RefugeBackend;
   const VOCAB = PD0.buildVocab(DATA);
   const esc = PD0.escapeHtml;
 
@@ -229,7 +229,7 @@
     );
   }
 
-  function startMatchWithParty(mons) {
+  async function startMatchWithParty(mons) {
     if (!mons || mons.length < 3) {
       app.errorMsg = "対戦には3匹以上のポケモンが必要です。";
       render();
@@ -238,19 +238,30 @@
     app.errorMsg = "";
     app.infoMsg = "";
     app.playerParty = mons.map((m) => PD0.normalizeMon(m, VOCAB));
-    const rentalPick = DATA.rentals[Math.floor(Math.random() * DATA.rentals.length)];
-    app.botParty = rentalPick.mons.map((m) => PD0.normalizeMon(m, VOCAB));
-    app.match = ENGINE.createMockMatch(
-      BOT_NAME,
-      app.playerName || "プレイヤー",
-      app.botParty,
-      app.playerParty,
-      VOCAB,
-      PD0
-    );
-    app.pendingPickOrder = null;
-    app.screen = "PS_CHECK";
+    app.waitingBot = true;
+    app.screen = "PS_PREPARING";
     render();
+    try {
+      const match = await BACKEND.createMatch(
+        BOT_NAME,
+        app.playerName || "プレイヤー",
+        app.playerParty,
+        VOCAB,
+        PD0,
+        DATA
+      );
+      app.match = match;
+      app.botParty = match.getSnapshot().botRoster;
+      app.pendingPickOrder = null;
+      app.waitingBot = false;
+      app.screen = "PS_CHECK";
+      render();
+    } catch (err) {
+      app.waitingBot = false;
+      app.errorMsg = err && err.message ? err.message : String(err);
+      app.screen = "PD_LIST";
+      render();
+    }
   }
 
   function renderNoticeBanner() {
@@ -274,6 +285,11 @@
 
     if (app.screen === "TITLE") {
       setTitle("PokemonBattleシミュレーター（避難所）");
+      const st = BACKEND ? BACKEND.getStatus() : { mode: "mock", detail: "" };
+      const engineNote =
+        st.mode === "wasm"
+          ? `<br><br><p align="right"><font size="-1" color="gray">WASM (${esc(st.detail)})</font></p>`
+          : "";
       root.innerHTML =
         `<font color="Goldenrod" size="+3">PokemonBattleシミュレーター（避難所）</font>` +
         `<br><br>` +
@@ -286,7 +302,8 @@
         `名前 <input name="NAME" type="text" size="14" maxlength="24" value="${esc(app.playerName)}"><br>` +
         `パス <input name="PASS" type="text" size="8" maxlength="8" value="">　　　　　　　　` +
         `<input type="submit" value="参加">` +
-        `</form>`;
+        `</form>` +
+        engineNote;
 
       document.getElementById("form-entry").addEventListener("submit", (e) => {
         e.preventDefault();
@@ -889,6 +906,12 @@
       return;
     }
 
+    if (app.screen === "PS_PREPARING") {
+      setTitle("PokemonBattleシミュレーター　準備中");
+      root.innerHTML = `<br><br><center>対戦を準備しています...</center>`;
+      return;
+    }
+
     if (app.screen === "PS_CHECK") {
       setTitle("PokemonBattleシミュレータ");
       const formRows = app.playerParty
@@ -966,10 +989,20 @@
         `<input type="button" id="btn-select-cancel" value="CANCEL">` +
         `</p>`;
 
-      document.getElementById("btn-select-ok").addEventListener("click", () => {
-        app.match.selectTeams(app.pendingPickOrder);
+      document.getElementById("btn-select-ok").addEventListener("click", async () => {
+        app.waitingBot = true;
         app.screen = "PS_BATTLE";
         render();
+        try {
+          await app.match.selectTeams(app.pendingPickOrder);
+          app.errorMsg = "";
+        } catch (err) {
+          app.errorMsg = err && err.message ? err.message : String(err);
+          app.screen = "PS_CHECK";
+        } finally {
+          app.waitingBot = false;
+          render();
+        }
       });
       document.getElementById("btn-select-cancel").addEventListener("click", () => {
         app.screen = "PS_CHECK";
@@ -979,6 +1012,13 @@
     }
 
     if (app.screen === "PS_BATTLE") {
+      if (app.waitingBot) {
+        setTitle("PokemonBattleシミュレーター　入力待ち");
+        root.innerHTML =
+          `<br><br><center>相手の入力を待っています...</center>`;
+        return;
+      }
+
       const snap = app.match.getSnapshot();
       setTitle(`PokemonBattleシミュレーター TURN-${snap.turn}`);
 
@@ -988,29 +1028,32 @@
         return;
       }
 
-      if (app.waitingBot) {
-        setTitle("PokemonBattleシミュレーター　入力待ち");
-        root.innerHTML =
-          `<br><br><center>相手の入力を待っています...</center>`;
-        return;
-      }
-
       if (snap.phase === "CHANGE") {
         const optsHtml = snap.options
           .map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`)
           .join("");
         root.innerHTML =
           `<br>` +
+          renderNoticeBanner() +
           snap.lastTurnHtml +
           `<br>次に出すポケモンを選んでください。<br><center>` +
           `<form id="form-change"><select name="MOVE">${optsHtml}</select>　　` +
           `<input type="submit" value="交換"></form></center>`;
 
-        document.getElementById("form-change").addEventListener("submit", (e) => {
+        document.getElementById("form-change").addEventListener("submit", async (e) => {
           e.preventDefault();
           const val = e.target.elements.MOVE.value;
-          app.match.submitPlayerOption(val);
+          app.waitingBot = true;
           render();
+          try {
+            await app.match.submitPlayerOption(val);
+            app.errorMsg = "";
+          } catch (err) {
+            app.errorMsg = err && err.message ? err.message : String(err);
+          } finally {
+            app.waitingBot = false;
+            render();
+          }
         });
         return;
       }
@@ -1025,6 +1068,7 @@
         .join("");
 
       root.innerHTML =
+        renderNoticeBanner() +
         `<table border width="100%">` +
         `<tr>` +
         `<td nowrap width="150" align="center">${esc(snap.botName)}</td>` +
@@ -1050,16 +1094,20 @@
         snap.lastTurnHtml +
         `<p align="right"><a href="#" id="lnk-pdat">データ</a>／<a href="#" id="lnk-llog">ログを見る</a></p>`;
 
-      document.getElementById("form-move").addEventListener("submit", (e) => {
+      document.getElementById("form-move").addEventListener("submit", async (e) => {
         e.preventDefault();
         const val = e.target.elements.MOVE.value;
         app.waitingBot = true;
         render();
-        setTimeout(() => {
+        try {
+          await app.match.submitPlayerOption(val);
+          app.errorMsg = "";
+        } catch (err) {
+          app.errorMsg = err && err.message ? err.message : String(err);
+        } finally {
           app.waitingBot = false;
-          app.match.submitPlayerOption(val);
           render();
-        }, 180);
+        }
       });
       document.getElementById("lnk-pdat").addEventListener("click", (e) => {
         e.preventDefault();
@@ -1185,9 +1233,18 @@
     }
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", render);
-  } else {
+  function boot() {
     render();
+    if (BACKEND && BACKEND.warmup) {
+      BACKEND.warmup().then(() => {
+        if (app.screen === "TITLE") render();
+      });
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
   }
 })();
