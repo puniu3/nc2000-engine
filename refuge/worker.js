@@ -40,6 +40,7 @@ self.onmessage = async (event) => {
         seedHi,
         battleIters,
         previewIters,
+        prevProtocolLog,
       } = payload;
       session = new RefugeSession(
         botName,
@@ -50,8 +51,12 @@ self.onmessage = async (event) => {
         battleIters >>> 0,
         previewIters >>> 0
       );
+      let rematchInstalled = false;
+      if (Array.isArray(prevProtocolLog) && prevProtocolLog.length > 0) {
+        rematchInstalled = session.set_rematch_log(JSON.stringify(prevProtocolLog));
+      }
       const snap = JSON.parse(session.snapshot());
-      self.postMessage({ id, ok: true, result: { snapshot: snap } });
+      self.postMessage({ id, ok: true, result: { snapshot: snap, rematchInstalled } });
       return;
     }
 
@@ -70,7 +75,11 @@ self.onmessage = async (event) => {
       const t0 = performance.now();
       const snap = JSON.parse(session.submit_option(payload.optionValue));
       const thinkMs = Math.round(performance.now() - t0);
-      self.postMessage({ id, ok: true, result: { snapshot: snap, thinkMs } });
+      let protocolLog = null;
+      if (snap.phase === "FINISHED" || snap.turn >= 1) {
+        protocolLog = JSON.parse(session.export_protocol_log());
+      }
+      self.postMessage({ id, ok: true, result: { snapshot: snap, thinkMs, protocolLog } });
       return;
     }
 

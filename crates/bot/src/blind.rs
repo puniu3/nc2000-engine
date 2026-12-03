@@ -102,6 +102,7 @@ struct ImperfectInfoCore {
     /// M18 community belief prior.
     prior: Option<Arc<BeliefPrior>>,
     pick_prior: Option<Arc<crate::pick_prior::PickPrior>>,
+    rematch: Option<(Arc<Observer>, f64)>,
     own_preview_policy: Option<Vec<f64>>,
     opp_pick_policy: Option<(Vec<f64>, f64)>,
     preview_iterations: Option<u32>,
@@ -126,6 +127,7 @@ impl ImperfectInfoCore {
             fallback_policy,
             prior: None,
             pick_prior: None,
+            rematch: None,
             own_preview_policy: None,
             opp_pick_policy: None,
             preview_iterations: None,
@@ -316,6 +318,9 @@ impl ImperfectInfoCore {
             if let Some(prior) = self.prior.clone() {
                 belief.set_prior(prior);
             }
+            if let Some((ref prev_obs, prob)) = self.rematch {
+                belief.set_rematch_observer(Arc::clone(prev_obs), prob);
+            }
             self.game = Some(PlayerGameState {
                 local,
                 side,
@@ -497,6 +502,30 @@ impl BlindAgent {
         self.core.pick_prior = None;
         if let Some(g) = self.core.game.as_mut() {
             g.belief.clear_pick_draws();
+        }
+    }
+
+    /// Install a prior-match opponent observer for two-hypothesis Bayesian rematch
+    /// belief (`same_prob` in `(0, 1)`, e.g. `DEFAULT_REMATCH_SAME_PROB`).
+    pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>, same_prob: f64) {
+        let prob = same_prob.clamp(0.0, 1.0);
+        if prob <= 0.0 || !prev_obs.has_set_evidence() {
+            self.core.rematch = None;
+            if let Some(g) = self.core.game.as_mut() {
+                g.belief.clear_rematch_observer();
+            }
+            return;
+        }
+        self.core.rematch = Some((Arc::clone(&prev_obs), prob));
+        if let Some(g) = self.core.game.as_mut() {
+            g.belief.set_rematch_observer(prev_obs, prob);
+        }
+    }
+
+    pub fn clear_rematch_observer(&mut self) {
+        self.core.rematch = None;
+        if let Some(g) = self.core.game.as_mut() {
+            g.belief.clear_rematch_observer();
         }
     }
 

@@ -5,6 +5,47 @@
   // (adaptive battle cap 243,000 + unknownPreview 720,000 + blind c = 0.4).
   const DEFAULT_BATTLE_ITERS = 0;
   const DEFAULT_PREVIEW_ITERS = 0;
+  const REMATCH_LOG_STORAGE_KEY = "nc2000_refuge_rematch_logs_v1";
+  const MAX_REMATCH_ENTRIES = 8;
+
+  function normPlayerKey(name) {
+    return String(name || "").trim().toLowerCase() || "__default__";
+  }
+
+  function loadRematchLog(playerName) {
+    try {
+      const raw = localStorage.getItem(REMATCH_LOG_STORAGE_KEY);
+      if (!raw) return null;
+      const map = JSON.parse(raw);
+      if (!map || typeof map !== "object") return null;
+      const entry = map[normPlayerKey(playerName)];
+      return entry && Array.isArray(entry.lines) && entry.lines.length > 0 ? entry.lines : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveRematchLog(playerName, lines) {
+    if (!Array.isArray(lines) || lines.length === 0) return;
+    try {
+      let map = {};
+      const raw = localStorage.getItem(REMATCH_LOG_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") map = parsed;
+      }
+      const key = normPlayerKey(playerName);
+      map[key] = { ts: Date.now(), lines };
+      const keys = Object.keys(map);
+      if (keys.length > MAX_REMATCH_ENTRIES) {
+        keys
+          .sort((a, b) => (map[a].ts || 0) - (map[b].ts || 0))
+          .slice(0, keys.length - MAX_REMATCH_ENTRIES)
+          .forEach((k) => delete map[k]);
+      }
+      localStorage.setItem(REMATCH_LOG_STORAGE_KEY, JSON.stringify(map));
+    } catch (_) {}
+  }
 
   let worker = null;
   let nextId = 1;
@@ -99,6 +140,7 @@
     const st = await initWorker();
     if (st.mode === "wasm" && worker) {
       const [seedLo, seedHi] = randomSeedPair();
+      const prevProtocolLog = loadRematchLog(playerName);
       const res = await callWorker("newMatch", {
         botName,
         playerName,
@@ -107,7 +149,11 @@
         seedHi,
         battleIters: DEFAULT_BATTLE_ITERS,
         previewIters: DEFAULT_PREVIEW_ITERS,
+        prevProtocolLog,
       });
+      if (res.rematchInstalled) {
+        console.info("[refuge] prior-match observer installed for rematch belief");
+      }
       let currentSnap = res.snapshot;
       return {
         mode: "wasm",
@@ -116,13 +162,20 @@
           const order1Based = order0Based.map((i) => i + 1);
           const out = await callWorker("selectTeams", { order1Based });
           currentSnap = out.snapshot;
-          console.info(`[refuge] preview thinkMs=${out.thinkMs}`);
+          console.info(
+            `[refuge] preview thinkMs=${out.thinkMs} rematchActive=${Boolean(currentSnap.rematchActive)}`
+          );
           return currentSnap;
         },
         async submitPlayerOption(optionValue) {
           const out = await callWorker("submitOption", { optionValue });
           currentSnap = out.snapshot;
-          console.info(`[refuge] turn=${currentSnap.turn} thinkMs=${out.thinkMs}`);
+          if (out.protocolLog) {
+            saveRematchLog(playerName, out.protocolLog);
+          }
+          console.info(
+            `[refuge] turn=${currentSnap.turn} thinkMs=${out.thinkMs} rematchActive=${Boolean(currentSnap.rematchActive)}`
+          );
           return currentSnap;
         },
       };

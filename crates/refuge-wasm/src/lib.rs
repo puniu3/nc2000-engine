@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
+use nc2000_bot::belief::DEFAULT_REMATCH_SAME_PROB;
 use nc2000_bot::preview::MetaPool;
-use nc2000_bot::{Agent, BlindAgent, RmConfig, SplitMix64};
+use nc2000_bot::{Agent, BlindAgent, Observer, ProtocolTracker, RmConfig, SplitMix64};
 use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
 use nc2000_engine::dex::{toid, Dex, MoveId};
 use nc2000_engine::rules::Ruleset;
@@ -866,6 +867,28 @@ impl CastleLogRenderer {
     }
 }
 
+fn export_p1_protocol_lines(log: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(log.len());
+    let mut i = 0usize;
+    while i < log.len() {
+        let line = &log[i];
+        if let Some(side_id) = line.strip_prefix("|split|") {
+            if side_id == "p1" {
+                if let Some(secret) = log.get(i + 1) {
+                    out.push(secret.clone());
+                }
+            } else if let Some(shared) = log.get(i + 2) {
+                out.push(shared.clone());
+            }
+            i += 3;
+            continue;
+        }
+        out.push(line.clone());
+        i += 1;
+    }
+    out
+}
+
 /// Core match controller (shared by WASM export and native Rust unit tests).
 pub struct RefugeCore {
     bot_name: String,
@@ -951,6 +974,35 @@ impl RefugeCore {
 
     pub fn bot_roster_json(&self) -> Value {
         Value::Array(self.bot_sets.iter().map(pokemon_set_to_js_roster).collect())
+    }
+
+    pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>) {
+        self.bot_agent
+            .set_rematch_observer(prev_obs, DEFAULT_REMATCH_SAME_PROB);
+    }
+
+    pub fn set_rematch_protocol_lines(&mut self, lines: &[String]) -> bool {
+        let a = assets();
+        let Some(obs) =
+            ProtocolTracker::observe_protocol_lines(&a.dex, 0, Ruleset::castle_free(), lines)
+        else {
+            return false;
+        };
+        if !obs.has_set_evidence() {
+            return false;
+        }
+        self.set_rematch_observer(Arc::new(obs));
+        true
+    }
+
+    pub fn export_protocol_log(&self) -> Vec<String> {
+        export_p1_protocol_lines(&self.battle.log)
+    }
+
+    pub fn rematch_active(&self) -> bool {
+        self.bot_agent
+            .belief()
+            .is_some_and(|b| b.rematch_active())
     }
 
     pub fn select_teams(&mut self, p1_1based: u8, p2_1based: u8, p3_1based: u8) -> Result<Value, String> {
@@ -1202,6 +1254,7 @@ impl RefugeCore {
             "engine": "wasm-castle-free",
             "policyEpoch": nc2000_bot::compiled_preview::POLICY_EPOCH,
             "botTeamId": self.bot_team_id,
+            "rematchActive": self.rematch_active(),
             "botName": self.bot_name,
             "playerName": self.player_name,
             "turn": self.battle.turn,
@@ -1279,6 +1332,17 @@ impl RefugeSession {
             .submit_option(&option_value)
             .map(|v| v.to_string())
             .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn set_rematch_log(&mut self, prev_log_json: String) -> bool {
+        let Ok(lines) = serde_json::from_str::<Vec<String>>(&prev_log_json) else {
+            return false;
+        };
+        self.core.set_rematch_protocol_lines(&lines)
+    }
+
+    pub fn export_protocol_log(&self) -> String {
+        serde_json::to_string(&self.core.export_protocol_log()).unwrap_or_else(|_| "[]".into())
     }
 }
 
@@ -1397,5 +1461,69 @@ mod tests {
         }
         assert!(snap["turn"].as_u64().unwrap() >= 1);
         assert!(!snap["turnLogs"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rematch_belief_activates_on_same_shell_and_skips_different_shell() {
+        let team_a = sample_player_mons();
+        let mut core1 = RefugeCore::new(
+            "AlphaRed".into(),
+            "テスト".into(),
+            team_a.clone(),
+            0xfeed_face_cafe_0001,
+            250,
+            250,
+        )
+        .expect("core1 init");
+        let mut snap1 = core1.select_teams(1, 2, 3).expect("select1");
+        // Play at least 2 turns so opponent reveals moves/items.
+        for _ in 0..3 {
+            if snap1["phase"] == "FINISHED" {
+                break;
+            }
+            let opt = snap1["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["disabled"] == false)
+                .unwrap()["value"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            snap1 = core1.submit_option(&opt).expect("turn1");
+        }
+        let log1 = core1.export_protocol_log();
+        assert!(!log1.is_empty());
+
+        // Match 2: same shell -> rematch belief must activate at Team Preview.
+        let mut core2 = RefugeCore::new(
+            "AlphaRed".into(),
+            "テスト".into(),
+            team_a.clone(),
+            0xfeed_face_cafe_0002,
+            250,
+            250,
+        )
+        .expect("core2 init");
+        assert!(core2.set_rematch_protocol_lines(&log1));
+        let snap2 = core2.select_teams(1, 2, 3).expect("select2");
+        assert_eq!(snap2["rematchActive"], true);
+
+        // Match 3: different shell -> rematch belief must stay inactive.
+        let mut team_b = team_a;
+        team_b[0].species_id = "raikou".into();
+        team_b[0].moves = vec!["thunderbolt".into(), "hiddenpower".into(), "rest".into(), "sleeptalk".into()];
+        let mut core3 = RefugeCore::new(
+            "AlphaRed".into(),
+            "テスト".into(),
+            team_b,
+            0xfeed_face_cafe_0003,
+            250,
+            250,
+        )
+        .expect("core3 init");
+        assert!(core3.set_rematch_protocol_lines(&log1));
+        let snap3 = core3.select_teams(1, 2, 3).expect("select3");
+        assert_eq!(snap3["rematchActive"], false);
     }
 }
