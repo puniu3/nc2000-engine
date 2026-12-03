@@ -1,0 +1,22 @@
+[package]
+name = "castle-wire"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone clean-room pure wire codec and parser for Gym Leader's Castle (PS.cgi / PDINPUT.cgi)"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "castle_wire"
+path = "src/lib.rs"
+
+[[bin]]
+name = "castle-wire"
+path = "src/bin/castle-wire.rs"
+
+[dependencies]
+encoding_rs = "0.8"
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = "2"
