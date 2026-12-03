@@ -1,6 +1,7 @@
 //! Wire-level contracts for Castle's HTTP response and six-record PD0 formats.
+use castle_wire::{decode_http, encode_form_euc_jp};
 use nc2000_bot_cli::assets::{load_dex, load_learnsets};
-use nc2000_bot_cli::castle::http::{encode_form_euc_jp, parse_http_response, prepare_castle_team};
+use nc2000_bot_cli::castle::transport::prepare_castle_team;
 use nc2000_bot_cli::teams::{embedded_v5_pool, import_showdown_txt};
 use nc2000_engine::rules::Ruleset;
 
@@ -10,22 +11,18 @@ fn euc_jp_form_and_response_use_wire_byte_lengths() {
         encode_form_euc_jp(&[("名", "あ +&=")]),
         "%CC%BE=%A4%A2+%2B%26%3D"
     );
-    let mut cookies = Vec::new();
-    let reply = parse_http_response(
+    let reply = decode_http(
         b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nSet-Cookie: id=1\r\n\r\n\xa4\xa2",
-        |v| cookies.push(v.to_owned()),
     )
     .unwrap();
     assert_eq!(reply.html, "あ");
-    assert_eq!(cookies, ["id=1"]);
-    assert!(
-        parse_http_response(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nAB", |_| {}).is_err()
-    );
+    assert_eq!(reply.set_cookies, ["id=1"]);
+    assert!(decode_http(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nAB").is_err());
 }
 
 #[test]
 fn status_line_requires_an_http_version() {
-    let result = parse_http_response(b"Castle 200 OK\r\n\r\npage", |_| {});
+    let result = decode_http(b"Castle 200 OK\r\n\r\npage");
     assert!(
         result.is_err(),
         "accepted a non-HTTP status line: {result:?}"
@@ -34,19 +31,13 @@ fn status_line_requires_an_http_version() {
 
 #[test]
 fn malformed_content_length_is_an_error() {
-    let result = parse_http_response(
-        b"HTTP/1.0 200 OK\r\nContent-Length: many\r\n\r\npage",
-        |_| {},
-    );
+    let result = decode_http(b"HTTP/1.0 200 OK\r\nContent-Length: many\r\n\r\npage");
     assert!(result.is_err(), "accepted an invalid length: {result:?}");
 }
 
 #[test]
 fn parser_does_not_deliver_bytes_beyond_declared_body() {
-    let result = parse_http_response(
-        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nokextra",
-        |_| {},
-    );
+    let result = decode_http(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nokextra");
     if let Ok(reply) = result {
         assert_eq!(reply.html, "ok");
     }
@@ -55,10 +46,7 @@ fn parser_does_not_deliver_bytes_beyond_declared_body() {
 #[test]
 fn linefeed_only_headers_end_before_blank_lines_in_html() {
     let raw = b"HTTP/1.0 200 OK\nContent-Type: text/html\n\nfirst\r\n\r\nsecond";
-    assert_eq!(
-        parse_http_response(raw, |_| {}).unwrap().html,
-        "first\r\n\r\nsecond"
-    );
+    assert_eq!(decode_http(raw).unwrap().html, "first\r\n\r\nsecond");
 }
 
 #[test]

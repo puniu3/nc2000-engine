@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 
 pub const EMBEDDED_DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
 pub const EMBEDDED_LEARNSETS_JSON: &str = include_str!("../../../data/learnsets-gen2.json");
-pub const EMBEDDED_I18N_JA_JSON: &str = include_str!("../../../data/i18n-ja.json");
 pub const EMBEDDED_TEAM_POOL_V5_JSON: &str =
     include_str!("../../../data/team-pool-v5/team-pool.json");
 pub const EMBEDDED_BELIEF_POOL_V3_JSON: &str =
@@ -59,13 +58,6 @@ pub struct SearchProfiles {
     pub open: SearchProfile,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct I18nJa {
-    pub species: HashMap<String, String>,
-    pub moves: HashMap<String, String>,
-    pub items: HashMap<String, String>,
-}
-
 pub fn live_search() -> &'static LiveSearchConfig {
     static CFG: OnceLock<LiveSearchConfig> = OnceLock::new();
     CFG.get_or_init(|| {
@@ -81,26 +73,12 @@ pub fn search_profiles() -> &'static SearchProfiles {
     })
 }
 
-pub fn i18n_ja() -> &'static I18nJa {
-    static DATA: OnceLock<I18nJa> = OnceLock::new();
-    DATA.get_or_init(|| {
-        serde_json::from_str(EMBEDDED_I18N_JA_JSON).expect("embedded i18n-ja.json")
-    })
-}
-
 pub fn load_dex() -> Dex {
     Dex::from_json(EMBEDDED_DEX_JSON).expect("embedded gen2stadium2.json")
 }
 
 pub fn load_learnsets() -> Learnsets {
     Learnsets::from_json(EMBEDDED_LEARNSETS_JSON).expect("embedded learnsets-gen2.json")
-}
-
-pub fn raw_dex_json() -> &'static Value {
-    static RAW: OnceLock<Value> = OnceLock::new();
-    RAW.get_or_init(|| {
-        serde_json::from_str(EMBEDDED_DEX_JSON).expect("embedded gen2stadium2.json value")
-    })
 }
 
 pub fn binary_sha256() -> &'static str {

@@ -1,11 +1,16 @@
 //! Pure, I/O-free Gym Leader's Castle game session managing a single persistent
-//! `ProtocolAgent` per match, incremental `LLOG` transpilation, authoritative
-//! `|request|` construction, and `ActionTable` resolution.
+//! `ProtocolAgent` per match, delegating all wire parsing and incremental sync
+//! verification to `castle-wire`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use castle_wire::{
+    decode_llog, decode_preview, norm_trainer_compare, sync_llog, LlogCursor, LlogOptions,
+    LlogState, MoveOption, OptionKind, PdatState, PreviewMon, PreviewRoster, SyncError, TurnForm,
+    Vocab,
+};
 use nc2000_bot::preview::MetaPool;
 use nc2000_bot::{BeliefPrior, PickPrior, ProtocolAgent, RmConfig, SplitMix64};
 use nc2000_engine::battle::PokemonSet;
@@ -14,14 +19,7 @@ use nc2000_engine::rules::{CastleOverlayConfig, Ruleset};
 use serde_json::{json, Value};
 
 use crate::assets::{os_entropy_u64, EMBEDDED_BELIEF_POOL_V3_JSON};
-use crate::castle::page::{
-    parse_team_preview_html, OptionKind, ParsedBattleTurn, ParsedPdat, ParsedPreview, PbsOption,
-    PreviewMonInfo,
-};
-use crate::castle::transpile::{
-    build_battle_request, build_preview_request_json, preview_protocol_lines, transpile_llog,
-    ActionTable, TranspileOptions, TranspiledLlog, TurnPhase,
-};
+use crate::castle::bridge::{build_battle_request, build_preview_request_json, ActionTable};
 
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -88,13 +86,12 @@ pub struct CastleSession {
     pub meta_pool: MetaPool,
     pub my_side: usize,
     pub foe_name: Option<String>,
-    pub preview: Option<ParsedPreview>,
+    pub preview: Option<PreviewRoster>,
     pub picked: Option<[usize; 3]>,
     picked_confirmed: bool,
     pub known_max_hp: [HashMap<usize, i32>; 2],
     agent: Option<ProtocolAgent>,
-    emitted_lines: Vec<String>,
-    last_turns_seen: u16,
+    cursor: Option<LlogCursor>,
     agent_seed: u64,
     decision_seq: u64,
     rng: SplitMix64,
@@ -125,8 +122,7 @@ impl CastleSession {
             picked_confirmed: false,
             known_max_hp: [HashMap::new(), HashMap::new()],
             agent: None,
-            emitted_lines: Vec::new(),
-            last_turns_seen: 0,
+            cursor: None,
             agent_seed: game_seed,
             decision_seq: 0,
             rng: SplitMix64::new(game_seed),
@@ -146,6 +142,13 @@ impl CastleSession {
 
     pub fn agent_seed(&self) -> u64 {
         self.agent_seed
+    }
+
+    /// Record a server-confirmed 3-Pokémon preview pick (e.g., after `ACTION=SELECT`
+    /// acceptance or reconnect onto a `SELECT` confirmation page with echoed hidden fields).
+    pub fn confirm_picked(&mut self, picked: [usize; 3]) {
+        self.picked = Some(picked);
+        self.picked_confirmed = true;
     }
 
     fn build_fresh_agent(&mut self, dex: &Dex) -> ProtocolAgent {
@@ -177,7 +180,7 @@ impl CastleSession {
         agent
     }
 
-    fn validate_own_preview(&self, own_preview: &[PreviewMonInfo]) -> Result<(), String> {
+    fn validate_own_preview(&self, own_preview: &[PreviewMon]) -> Result<(), String> {
         if own_preview.len() != self.own_sets.len() {
             return Err(format!(
                 "own preview roster length mismatch: parsed {} vs submitted {}",
@@ -196,10 +199,26 @@ impl CastleSession {
         Ok(())
     }
 
-    /// Team Preview (`ACTION=CHECK`): parse rosters, create persistent `ProtocolAgent`,
+    fn record_known_max_hp(&mut self, form: &TurnForm) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        record_visible_max_hp(&mut self.known_max_hp, preview, form);
+    }
+
+    /// Team Preview (`ACTION=CHECK`): parse HTML roster, create persistent `ProtocolAgent`,
     /// run live preview search, and return a legal 3-of-6 pick (`level sum <= 155`).
     pub fn decide_preview(&mut self, dex: &Dex, html: &str) -> Result<PreviewDecision, String> {
-        let preview = parse_team_preview_html(html)?;
+        let preview = decode_preview(html, Vocab::shared()).map_err(|e| e.to_string())?;
+        self.decide_preview_roster(dex, preview)
+    }
+
+    /// Same as [`Self::decide_preview`], taking an already-decoded [`PreviewRoster`].
+    pub fn decide_preview_roster(
+        &mut self,
+        dex: &Dex,
+        preview: PreviewRoster,
+    ) -> Result<PreviewDecision, String> {
         let my_side = detect_my_side(&preview, &self.bot_name, &self.own_sets);
         let own_preview = if my_side == 0 {
             &preview.p1_mons
@@ -217,13 +236,12 @@ impl CastleSession {
         self.foe_name = Some(foe_name.clone());
         self.preview = Some(preview.clone());
 
-        let preview_lines = preview_protocol_lines(&preview);
+        let cursor = LlogCursor::from_preview(&preview);
         let mut agent = self.build_fresh_agent(dex);
-        for line in &preview_lines {
+        for line in &cursor.emitted_lines {
             agent.push_line(dex, line);
         }
-        self.emitted_lines = preview_lines;
-        self.last_turns_seen = 0;
+        self.cursor = Some(cursor);
 
         let t0 = Instant::now();
         if self.cfg.random_driver {
@@ -300,19 +318,18 @@ impl CastleSession {
     }
 
     /// Battle / Forced-Switch turn (`ACTION=INPUT` / `CHANGE` / `BATONN`):
-    /// incrementally syncs `LLOG` into the persistent `ProtocolAgent`, constructs the
-    /// authoritative Castle `|request|` + `ActionTable`, searches, and returns the
-    /// verified `<select Name="MOVE">` form value to submit.
+    /// incrementally syncs `LLOG` via `castle_wire::{decode_llog, sync_llog}` into the
+    /// persistent `ProtocolAgent`, builds the authoritative `|request|` + `ActionTable`,
+    /// searches, and returns the verified `<select Name="MOVE">` form value.
     pub fn decide_turn(
         &mut self,
         dex: &Dex,
-        bt: &ParsedBattleTurn,
-        pdat: Option<&ParsedPdat>,
+        form: &TurnForm,
+        pdat: Option<&PdatState>,
         llog_html: Option<&str>,
-        phase: TurnPhase,
     ) -> Result<TurnDecision, String> {
         let t0 = Instant::now();
-        let playable = playable_options(&bt.options);
+        let playable = form.playable_options();
         if playable.is_empty() {
             return Err("no playable options in Castle battle form".to_string());
         }
@@ -336,134 +353,151 @@ impl CastleSession {
             });
         }
 
-        // Update exact max_hp cache from live top status table (pure live server fact).
-        if let Some(preview) = &self.preview {
-            let rosters = [&preview.p1_mons, &preview.p2_mons];
-            for s in 0..2 {
-                if let (Some(sp_id), Some(mhp)) =
-                    (bt.sides[s].species_id.as_deref(), bt.sides[s].max_hp)
-                {
-                    if mhp > 0 {
-                        if let Some(slot) = rosters[s].iter().position(|m| m.species_id == sp_id) {
-                            self.known_max_hp[s].insert(slot, mhp);
-                        }
-                    }
-                }
-            }
-        }
+        self.record_known_max_hp(form);
 
-        // Sync LLOG -> persistent ProtocolAgent. Never overwrite saved history with a
-        // missing, malformed, mismatched, or shrinking LLOG, and never search on stale state.
         let mut protocol_delta = Vec::new();
         let mut protocol_rebuilt = false;
         let mut unrecognized_llog_lines = Vec::new();
         let mut sync_err: Option<String> = None;
-        let mut transpiled_opt: Option<TranspiledLlog> = None;
+        let mut llog_opt: Option<LlogState> = None;
+        let expected_turns = form.now_token.trim().parse::<u16>().unwrap_or(0)
+            + u16::from(form.phase.is_force_switch());
 
         if let Some(html) = llog_html {
-            let opts = TranspileOptions {
-                emit_next_turn_on_tail: !phase.is_force_switch(),
-                known_max_hp: self.known_max_hp.clone(),
-            };
-            match transpile_llog(html, self.preview.as_ref(), &opts) {
-                Ok(tr) => {
-                    // Validate match identity (both trainer names AND rosters) before accepting LLOG.
-                    let identity_ok = if let Some(prev) = &self.preview {
-                        let names_ok = prev.p1_name.trim() == tr.players[0].trim()
-                            && prev.p2_name.trim() == tr.players[1].trim();
-                        let own_new = &tr.rosters[self.my_side];
-                        let opp_new = &tr.rosters[1 - self.my_side];
-                        let own_old = if self.my_side == 0 {
-                            &prev.p1_mons
+            if let Some(prev_cursor) = self.cursor.as_ref() {
+                let opts = LlogOptions {
+                    emit_next_turn_on_tail: !form.phase.is_force_switch(),
+                    known_max_hp: self.known_max_hp.clone(),
+                };
+                match decode_llog(html, self.preview.as_ref(), &opts, Vocab::shared()) {
+                    Ok(llog) => {
+                        if llog.outcome_banner.is_some() {
+                            sync_err = Some("llog-finished".to_string());
+                        } else if form.has_now_input && llog.turns_seen > expected_turns {
+                            sync_err = Some("llog-ahead-of-form".to_string());
                         } else {
-                            &prev.p2_mons
-                        };
-                        let opp_old = if self.my_side == 0 {
-                            &prev.p2_mons
-                        } else {
-                            &prev.p1_mons
-                        };
-                        names_ok
-                            && rosters_match(own_old, own_new)
-                            && rosters_match(opp_old, opp_new)
-                    } else {
-                        let reconstructed = ParsedPreview {
-                            p1_name: tr.players[0].clone(),
-                            p2_name: tr.players[1].clone(),
-                            p1_mons: tr.rosters[0].clone(),
-                            p2_mons: tr.rosters[1].clone(),
-                        };
-                        let side =
-                            detect_my_side(&reconstructed, &self.bot_name, &self.own_sets);
-                        let own_new = if side == 0 {
-                            &reconstructed.p1_mons
-                        } else {
-                            &reconstructed.p2_mons
-                        };
-                        if self.validate_own_preview(own_new).is_ok() {
-                            self.my_side = side;
-                            self.foe_name = Some(if side == 0 {
-                                reconstructed.p2_name.clone()
-                            } else {
-                                reconstructed.p1_name.clone()
-                            });
-                            self.preview = Some(reconstructed);
-                            true
-                        } else {
-                            false
-                        }
-                    };
-
-                    let form_now = bt.now_val.trim().parse::<u16>().ok();
-                    // PS.cgi leaves NOW="" on Turn 1 and NOW="k" on Turn k+1 during
-                    // mid-turn CHANGE/BATONN while LLOG already holds k+1 turns.
-                    let min_turns = form_now.unwrap_or(0) + u16::from(phase.is_force_switch());
-                    let stale_for_form = tr.turns_seen < min_turns;
-
-                    if !identity_ok {
-                        sync_err = Some("llog-identity-mismatch".to_string());
-                    } else if stale_for_form {
-                        // The live HTML form advanced to a later turn than `LLOG` covers.
-                        sync_err = Some("llog-stale".to_string());
-                    } else if tr.turns_seen < self.last_turns_seen
-                        || tr.lines.len() < self.emitted_lines.len()
-                    {
-                        // Reject truncated / error-page LLOG so saved good history is never erased.
-                        sync_err = Some("llog-shrunk".to_string());
-                    } else {
-                        unrecognized_llog_lines = tr.unrecognized_lines.clone();
-                        let can_append = self.agent.is_some()
-                            && tr.lines[..self.emitted_lines.len()] == self.emitted_lines[..];
-                        if can_append {
-                            let agent = self.agent.as_mut().unwrap();
-                            for line in &tr.lines[self.emitted_lines.len()..] {
-                                agent.push_line(dex, line);
-                                protocol_delta.push(line.clone());
+                            match sync_llog(prev_cursor, &llog, form) {
+                                Ok(sync) => {
+                                    unrecognized_llog_lines = llog.unknown_lines.clone();
+                                    if !sync.rebuilt {
+                                        if let Some(agent) = self.agent.as_mut() {
+                                            for line in &sync.delta_lines {
+                                                agent.push_line(dex, line);
+                                            }
+                                            protocol_delta = sync.delta_lines;
+                                        } else {
+                                            let mut fresh = self.build_fresh_agent(dex);
+                                            for line in &sync.next_cursor.emitted_lines {
+                                                fresh.push_line(dex, line);
+                                            }
+                                            protocol_delta = sync.next_cursor.emitted_lines.clone();
+                                            self.agent = Some(fresh);
+                                            protocol_rebuilt = true;
+                                        }
+                                    } else {
+                                        let mut fresh = self.build_fresh_agent(dex);
+                                        for line in &sync.next_cursor.emitted_lines {
+                                            fresh.push_line(dex, line);
+                                        }
+                                        protocol_delta = sync.next_cursor.emitted_lines.clone();
+                                        self.agent = Some(fresh);
+                                        protocol_rebuilt = true;
+                                    }
+                                    self.cursor = Some(sync.next_cursor);
+                                    llog_opt = Some(llog);
+                                }
+                                Err(e) => {
+                                    sync_err = Some(sync_err_tag(&e).to_string());
+                                }
                             }
-                            self.emitted_lines = tr.lines.clone();
-                        } else {
-                            let mut fresh = self.build_fresh_agent(dex);
-                            for line in &tr.lines {
-                                fresh.push_line(dex, line);
-                            }
-                            protocol_delta = tr.lines.clone();
-                            self.emitted_lines = tr.lines.clone();
-                            self.agent = Some(fresh);
-                            protocol_rebuilt = true;
                         }
-                        self.last_turns_seen = tr.turns_seen;
-                        transpiled_opt = Some(tr);
+                    }
+                    Err(e) => {
+                        sync_err = Some(format!("decode-llog-err:{e}"));
                     }
                 }
-                Err(e) => {
-                    sync_err = Some(format!("transpile-err:{e}"));
+            } else {
+                // Mid-game reconnect without prior Team Preview: parse header first so
+                // trainer identity, own roster, and visible top-table `max_hp` are verified
+                // and applied on the very first poll (no duplicate rebuild on repeat polls).
+                match decode_preview(html, Vocab::shared()) {
+                    Ok(reconstructed) => {
+                        let side = detect_my_side(&reconstructed, &self.bot_name, &self.own_sets);
+                        let (own_name, foe_name, own_new) = if side == 0 {
+                            (
+                                &reconstructed.p1_name,
+                                &reconstructed.p2_name,
+                                &reconstructed.p1_mons,
+                            )
+                        } else {
+                            (
+                                &reconstructed.p2_name,
+                                &reconstructed.p1_name,
+                                &reconstructed.p2_mons,
+                            )
+                        };
+                        let bn = self.bot_name.trim();
+                        let trainer_matches = bn.is_empty()
+                            || norm_trainer_compare(own_name) == norm_trainer_compare(bn);
+                        if !trainer_matches || self.validate_own_preview(own_new).is_err() {
+                            sync_err = Some("llog-identity-mismatch".to_string());
+                        } else {
+                            let mut prospective_max_hp = self.known_max_hp.clone();
+                            record_visible_max_hp(&mut prospective_max_hp, &reconstructed, form);
+                            let opts = LlogOptions {
+                                emit_next_turn_on_tail: !form.phase.is_force_switch(),
+                                known_max_hp: prospective_max_hp.clone(),
+                            };
+                            match decode_llog(html, Some(&reconstructed), &opts, Vocab::shared()) {
+                                Ok(llog) => {
+                                    if llog.outcome_banner.is_some() {
+                                        sync_err = Some("llog-finished".to_string());
+                                    } else if form.has_now_input && llog.turns_seen > expected_turns
+                                    {
+                                        sync_err = Some("llog-ahead-of-form".to_string());
+                                    } else {
+                                        let seed_cursor = LlogCursor::from_preview(&reconstructed);
+                                        match sync_llog(&seed_cursor, &llog, form) {
+                                            Ok(sync) => {
+                                                self.my_side = side;
+                                                self.foe_name = Some(foe_name.clone());
+                                                self.preview = Some(reconstructed);
+                                                self.known_max_hp = prospective_max_hp;
+                                                unrecognized_llog_lines = llog.unknown_lines.clone();
+
+                                                let mut fresh = self.build_fresh_agent(dex);
+                                                for line in &sync.next_cursor.emitted_lines {
+                                                    fresh.push_line(dex, line);
+                                                }
+                                                protocol_delta =
+                                                    sync.next_cursor.emitted_lines.clone();
+                                                self.agent = Some(fresh);
+                                                self.cursor = Some(sync.next_cursor);
+                                                protocol_rebuilt = true;
+                                                llog_opt = Some(llog);
+                                            }
+                                            Err(e) => {
+                                                sync_err = Some(sync_err_tag(&e).to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    sync_err = Some(format!("decode-llog-err:{e}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        sync_err = Some(format!("decode-llog-err:{e}"));
+                    }
                 }
             }
         } else {
             sync_err = Some("llog-missing".to_string());
         }
 
-        // Single-option fast path (after syncing LLOG so persistent agent stays completely up to date!).
+        // Single-option fast path (after syncing LLOG so persistent agent stays completely up to date).
         if playable.len() == 1 {
             return Ok(TurnDecision {
                 form_value: playable[0].value.clone(),
@@ -528,9 +562,9 @@ impl CastleSession {
                 self.my_side,
                 &self.own_sets,
                 own_preview,
-                bt,
+                form,
                 pdat,
-                transpiled_opt.as_ref(),
+                llog_opt.as_ref(),
             ) {
                 Ok((p, confirmed)) => {
                     self.picked = Some(p);
@@ -569,11 +603,10 @@ impl CastleSession {
                 &self.own_sets,
                 own_preview,
                 &picked,
-                bt,
+                form,
                 pdat,
-                transpiled_opt.as_ref(),
+                llog_opt.as_ref(),
                 agent.tracker(),
-                phase,
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -591,14 +624,21 @@ impl CastleSession {
 
         // Install decision point; if incremental `on_request` fails, try one deterministic rebuild.
         let mut owes = self.agent.as_mut().unwrap().on_request(dex, &req_json);
-        if owes.is_err() && !protocol_rebuilt && !self.emitted_lines.is_empty() {
-            let mut fresh = self.build_fresh_agent(dex);
-            for line in &self.emitted_lines {
-                fresh.push_line(dex, line);
+        if owes.is_err() && !protocol_rebuilt {
+            if let Some(lines_snapshot) = self
+                .cursor
+                .as_ref()
+                .map(|c| c.emitted_lines.clone())
+                .filter(|v| !v.is_empty())
+            {
+                let mut fresh = self.build_fresh_agent(dex);
+                for line in &lines_snapshot {
+                    fresh.push_line(dex, line);
+                }
+                owes = fresh.on_request(dex, &req_json);
+                self.agent = Some(fresh);
+                protocol_rebuilt = true;
             }
-            owes = fresh.on_request(dex, &req_json);
-            self.agent = Some(fresh);
-            protocol_rebuilt = true;
         }
 
         let agent = self.agent.as_mut().unwrap();
@@ -659,8 +699,12 @@ impl CastleSession {
         let root_policy: Option<Value> = serde_json::from_str(&agent.root_policy(dex)).ok();
         let belief_info: Option<Value> = serde_json::from_str(&agent.belief_info()).ok();
 
-        let (form_value, resolution, fallback) =
-            resolve_choice_with_table(&table, agent_choice.as_deref(), root_policy.as_ref(), &playable);
+        let (form_value, resolution, fallback) = resolve_choice_with_table(
+            &table,
+            agent_choice.as_deref(),
+            root_policy.as_ref(),
+            &playable,
+        );
 
         Ok(TurnDecision {
             form_value,
@@ -679,20 +723,41 @@ impl CastleSession {
     }
 }
 
-fn rosters_match(a: &[PreviewMonInfo], b: &[PreviewMonInfo]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.species_id == y.species_id && x.level == y.level)
+fn record_visible_max_hp(
+    known_max_hp: &mut [HashMap<usize, i32>; 2],
+    preview: &PreviewRoster,
+    form: &TurnForm,
+) {
+    let rosters = [&preview.p1_mons, &preview.p2_mons];
+    for (s, roster) in rosters.iter().enumerate() {
+        if let (Some(sp_id), Some(mhp)) = (
+            form.active_sides[s].species_id.as_deref(),
+            form.active_sides[s].max_hp,
+        ) {
+            if mhp > 0 {
+                if let Some(slot) = roster.iter().position(|m| m.species_id == sp_id) {
+                    known_max_hp[s].insert(slot, mhp);
+                }
+            }
+        }
+    }
+}
+
+fn sync_err_tag(err: &SyncError) -> &'static str {
+    match err {
+        SyncError::IdentityMismatch(_) => "llog-identity-mismatch",
+        SyncError::StaleForForm { .. } => "llog-stale",
+        SyncError::Shrunk { .. } => "llog-shrunk",
+    }
 }
 
 fn recover_picked_slots(
     my_side: usize,
     own_sets: &[PokemonSet],
-    own_preview: &[PreviewMonInfo],
-    bt: &ParsedBattleTurn,
-    pdat: Option<&ParsedPdat>,
-    transpiled: Option<&TranspiledLlog>,
+    own_preview: &[PreviewMon],
+    form: &TurnForm,
+    pdat: Option<&PdatState>,
+    llog: Option<&LlogState>,
 ) -> Result<([usize; 3], bool), String> {
     let mut picked_vec: Vec<usize> = Vec::with_capacity(3);
     let n = own_sets.len();
@@ -720,12 +785,12 @@ fn recover_picked_slots(
     }
 
     // 2. Supplement with active mon (top table / LLOG), switch options (`C1..C3`), and appeared slots.
-    if let Some(sp) = bt.sides[my_side].species_id.as_deref() {
+    if let Some(sp) = form.active_sides[my_side].species_id.as_deref() {
         if let Some(slot) = own_preview.iter().position(|pm| pm.species_id == sp) {
             push_unique(&mut picked_vec, slot);
         }
     }
-    if let Some(tr) = transpiled {
+    if let Some(tr) = llog {
         if let Some(slot) = tr.active_slot[my_side] {
             push_unique(&mut picked_vec, slot);
         }
@@ -735,7 +800,7 @@ fn recover_picked_slots(
             }
         }
     }
-    for o in &bt.options {
+    for o in &form.options {
         if o.kind == OptionKind::Switch {
             if let Some(sp) = o.species_id.as_deref() {
                 if let Some(slot) = own_preview
@@ -788,7 +853,7 @@ fn resolve_choice_with_table(
     table: &ActionTable,
     best_choice: Option<&str>,
     root_policy: Option<&Value>,
-    playable: &[&PbsOption],
+    playable: &[&MoveOption],
 ) -> (String, String, Option<String>) {
     if let Some(choice) = best_choice {
         if let Some((val, how)) = table.resolve(choice) {
@@ -799,8 +864,6 @@ fn resolve_choice_with_table(
         .and_then(|rp| rp.get("actions"))
         .and_then(Value::as_array)
     {
-        // `ProtocolAgent::root_policy()` emits `actions[].input`, `visits`, `mean`, `frac`
-        // already sorted by visits descending; sort defensively by (visits, frac) descending.
         let mut ranked: Vec<(&str, u64, f64, usize)> = actions
             .iter()
             .enumerate()
@@ -844,7 +907,7 @@ fn resolve_choice_with_table(
 }
 
 fn fallback_turn_decision(
-    opt: &PbsOption,
+    opt: &MoveOption,
     reason: &str,
     t0: Instant,
     protocol_delta: Vec<String>,
@@ -867,26 +930,14 @@ fn fallback_turn_decision(
     }
 }
 
-pub fn playable_options(options: &[PbsOption]) -> Vec<&PbsOption> {
-    options
-        .iter()
-        .filter(|o| match o.kind {
-            OptionKind::Move => o.pp.map_or(true, |p| p > 0),
-            OptionKind::Switch => o.hp.map_or(true, |h| h > 0),
-            OptionKind::Auto => true,
-            OptionKind::Other => false,
-        })
-        .collect()
-}
-
 pub fn detect_my_side(
-    preview: &ParsedPreview,
+    preview: &PreviewRoster,
     bot_name: &str,
     own_sets: &[PokemonSet],
 ) -> usize {
-    let bn = bot_name.trim();
-    let p1_match = !bn.is_empty() && preview.p1_name.trim() == bn;
-    let p2_match = !bn.is_empty() && preview.p2_name.trim() == bn;
+    let bn = norm_trainer_compare(bot_name);
+    let p1_match = !bn.is_empty() && norm_trainer_compare(&preview.p1_name) == bn;
+    let p2_match = !bn.is_empty() && norm_trainer_compare(&preview.p2_name) == bn;
     if p1_match && !p2_match {
         return 0;
     }
@@ -894,7 +945,7 @@ pub fn detect_my_side(
         return 1;
     }
     // Disambiguate by exact roster match if names are identical or blank.
-    let score = |mons: &[crate::castle::page::PreviewMonInfo]| -> usize {
+    let score = |mons: &[PreviewMon]| -> usize {
         mons.iter()
             .zip(own_sets.iter())
             .filter(|(pm, s)| pm.species_id == toid(&s.species) && pm.level == s.level)
@@ -991,15 +1042,7 @@ fn mix_seed(base: u64, seq: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-pub fn options_signature(options: &[PbsOption]) -> String {
-    options
-        .iter()
-        .map(|o| format!("{}={}", o.value, o.label))
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-pub fn legal_options_json(options: &[PbsOption]) -> Value {
+pub fn legal_options_json(options: &[MoveOption]) -> Value {
     json!(options
         .iter()
         .map(|o| json!({
@@ -1011,6 +1054,7 @@ pub fn legal_options_json(options: &[PbsOption]) -> Value {
             "species_id": o.species_id,
             "hp": o.hp,
             "max_hp": o.max_hp,
+            "status": o.status,
         }))
         .collect::<Vec<_>>())
 }

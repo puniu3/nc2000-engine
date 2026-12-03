@@ -7,8 +7,9 @@ Rust battle engine, imperfect-information search bot, and native Gym Leader's Ca
 - **`crates/engine`**: Gen 2 Stadium 2 & Gym Leader's Castle battle engine, `CompactBattle`, team validator/canonicalizer, and compact `NC2-…` replay codec.
 - **`crates/conformance`**: Bit-for-bit PS reference conformance harness (`fixtures/corpus-v1/`).
 - **`crates/bot`**: Imperfect-information search core (`BlindSearch`, `ProtocolAgent`, `ProtocolTracker`, `Observer`, `Belief`, endgame solvers, `CF-V_net` / `P_net`). Single source of truth for all Gen 2 & Castle observation rules.
+- **`crates/castle-wire`** (`castle-wire`): Standalone, engine-free clean-room wire codec & parser for Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`). Implements pure `Wire/HTML -> State` (`decode_http`, `decode_page`, `decode_pdat`, `decode_llog`, `sync_llog`) and `(State, ActionCommit) -> HttpOp` (`commit_action`, `encode_pd0_cookie`) functions plus a standalone `castle-wire` CLI for offline E2E log/capture verification ([`docs/castle-wire-spec.md`](docs/castle-wire-spec.md)).
 - **`crates/bot-cli`** (`nc2000-bot`): Self-contained, 100% static consumer appliance binary embedding all runtime data, NN weights, native Discord Gateway v10 + Castle runner, PS client, watchdog supervisor, log retention, and no-brick auto-updater.
-  - **Castle (`castle/`)**: 4-layer stateless boundary (`http.rs` → `page.rs` → `transpile.rs` → `session.rs` + thin `mod.rs`). Transpiles Castle `LLOG` directly into canonical protocol lines fed incrementally to a single persistent `ProtocolAgent` per match, with authoritative `<select>` + `PDAT` request / `ActionTable` binding and plaintext logs.
+  - **Castle (`castle/`)**: Razor-thin adapter (`transport.rs` → `bridge.rs` → `session.rs` + `mod.rs`) built directly on `castle-wire` and an injectable `CastleTransport` trait. Feeds `castle-wire` protocol deltas incrementally to a single persistent `ProtocolAgent` per match, with authoritative `<select>` + `PDAT` request / `ActionTable` binding and plaintext logs.
   - **Discord (`discord.rs`) & PS (`ps.rs`)**: Native Rust `tungstenite`/`ureq` clients sharing `ProtocolAgent`, orchestrated by `supervisor.rs` + `updater.rs` + forgiving `config.rs` (`./nc2000-bot` with zero operator subcommands).
 - **`tools/`**:
   - [`tools/pbs-shadow-replay.py`](tools/pbs-shadow-replay.py): Gate B 711-real-Castle-log reference oracle.
@@ -26,8 +27,11 @@ Rust battle engine, imperfect-information search bot, and native Gym Leader's Ca
 ## Verification Commands
 
 ```bash
-# Full Rust workspace tests (engine, conformance, bot, bot-cli; includes 737-log Castle corpus & live-captured PS.cgi HTML fixtures)
+# Full Rust workspace tests (engine, conformance, bot, castle-wire, bot-cli; includes 737-log Castle corpus, Gate B oracle parity, and live-captured PS.cgi HTML fixtures)
 cargo t
+
+# Standalone Castle wire codec & real-log E2E suite
+cargo test -p castle-wire
 
 # Offline native binary smoke & throughput check
 cargo run --release -p nc2000-bot-cli -- --internal-selftest 256
@@ -43,6 +47,7 @@ tools/build-bot-release.sh
 
 - Bot playing-strength architecture & measured-null ledger: [`docs/BOT-STRENGTH-HANDOFF.md`](docs/BOT-STRENGTH-HANDOFF.md)
 - Native binary & Discord contract: [`docs/BOT-BINARY-BOUNDARY.md`](docs/BOT-BINARY-BOUNDARY.md)
+- Castle wire codec specification (`PS.cgi` / `PDINPUT.cgi` / `LLOG`): [`docs/castle-wire-spec.md`](docs/castle-wire-spec.md)
 - Castle ruleset design (`L_TURN = 0` / `castle-free`): [`docs/castle-bot-design.md`](docs/castle-bot-design.md)
 - Opt-in ladder priors: [`docs/community-belief-prior-design.md`](docs/community-belief-prior-design.md)
 - Compact replay (`NC2-…`): [`docs/replay.md`](docs/replay.md)

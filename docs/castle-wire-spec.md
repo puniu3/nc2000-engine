@@ -291,9 +291,9 @@ Real `PS.cgi` relies on cookies for authentication on `CHECK`, `SELECT`, and bat
   - `BattleTurn(next)` → `next.submit_key() != *prev_key` (where `BattleSubmitKey = (phase, now_token, options_signature)`).
   - Any other page → `false`.
 - **`verify_select_post_outcome(resp_page: &PageState) -> SelectPostOutcome`**:
-  - `PreviewSelect(_)` or `ServerError { .. }` → `SelectPostOutcome::Rejected`.
-  - `RedirectOther { .. }` → `SelectPostOutcome::FollowRedirect` (caller must follow redirect before deciding whether `SELECT` was consumed).
-  - Any other page → `SelectPostOutcome::Accepted`.
+  - `PreviewSelect(_)`, `ServerError { .. }`, or `Unknown` (including empty bodies) → `SelectPostOutcome::Rejected`.
+  - `RedirectOther { .. }` or `RedirectPdinput { .. }` → `SelectPostOutcome::FollowRedirect` (caller must follow redirect before deciding whether `SELECT` was consumed).
+  - Any other confirmed post-`SELECT` page → `SelectPostOutcome::Accepted`.
 
 ---
 

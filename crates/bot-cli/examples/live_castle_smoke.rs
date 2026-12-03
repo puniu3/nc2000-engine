@@ -10,8 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nc2000_bot_cli::castle::page::parse_team_preview_html;
-use nc2000_bot_cli::castle::transpile::{transpile_llog, TranspileOptions};
+use castle_wire::{decode_llog, decode_preview, LlogOptions, Vocab};
 use nc2000_bot_cli::castle::{run_with_hooks, CastleArgs};
 use serde_json::{json, Value};
 
@@ -64,10 +63,14 @@ fn inspect_side(side_dir: &Path) -> Value {
             }
             llog_files += 1;
             match fs::read_to_string(&p) {
-                Ok(html) => match parse_team_preview_html(&html) {
-                    Ok(prev) => match transpile_llog(&html, Some(&prev), &TranspileOptions::default())
-                    {
-                        Ok(tr) => llog_unrecognized.extend(tr.unrecognized_lines),
+                Ok(html) => match decode_preview(&html, Vocab::shared()) {
+                    Ok(prev) => match decode_llog(
+                        &html,
+                        Some(&prev),
+                        &LlogOptions::default(),
+                        Vocab::shared(),
+                    ) {
+                        Ok(tr) => llog_unrecognized.extend(tr.unknown_lines),
                         Err(e) => llog_parse_errs.push(format!("transpile: {e}")),
                     },
                     Err(e) => llog_parse_errs.push(format!("preview: {e}")),

@@ -517,11 +517,16 @@ pub fn verify_battle_post_accepted(resp_page: &PageState, prev_key: &BattleSubmi
     }
 }
 
-/// Classify a `SELECT` POST response (`RedirectOther` must be followed before marking consumed).
+/// Classify a `SELECT` POST response (`RedirectOther`/`RedirectPdinput` must be followed before marking consumed;
+/// `Unknown` / empty bodies do not prove `SELECT` was consumed and must be retried).
 pub fn verify_select_post_outcome(resp_page: &PageState) -> SelectPostOutcome {
     match resp_page {
-        PageState::PreviewSelect(_) | PageState::ServerError { .. } => SelectPostOutcome::Rejected,
-        PageState::RedirectOther { .. } => SelectPostOutcome::FollowRedirect,
+        PageState::PreviewSelect(_) | PageState::ServerError { .. } | PageState::Unknown => {
+            SelectPostOutcome::Rejected
+        }
+        PageState::RedirectOther { .. } | PageState::RedirectPdinput { .. } => {
+            SelectPostOutcome::FollowRedirect
+        }
         _ => SelectPostOutcome::Accepted,
     }
 }

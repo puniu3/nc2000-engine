@@ -1,6 +1,6 @@
 //! Follow text import through canonicalization and the actual transport encoders.
 use nc2000_bot_cli::assets::{load_dex, load_learnsets};
-use nc2000_bot_cli::castle::http::prepare_castle_team;
+use nc2000_bot_cli::castle::transport::prepare_castle_team;
 use nc2000_bot_cli::teams::{canonicalize_sets, embedded_v5_pool, import_showdown_txt, pack_team};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::Dex;

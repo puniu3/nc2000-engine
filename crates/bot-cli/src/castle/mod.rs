@@ -1,16 +1,15 @@
-//! Thin HTTP/1.0 runner for Gym Leader's Castle (`nc2000-bot castle`).
+//! Razor-thin I/O runner for Gym Leader's Castle (`PS.cgi` / `PDINPUT.cgi`).
 //!
 //! Architecture:
-//!   http.rs      — strict HTTP/1.0 + EUC-JP + canonical PD0 cookie
-//!   page.rs      — stateless HTML/PDAT parser & Japanese vocabulary
-//!   transpile.rs — stateless LLOG -> canonical PS protocol lines + |request| + ActionTable
-//!   session.rs   — pure I/O-free 1-game session wrapping persistent ProtocolAgent
-//!   mod.rs       — thin polling/submission loop, plaintext logs, NDJSON --events-stdout
+//!   `castle-wire` (external pure crate) — HTML/Wire -> State & (State, ActionCommit) -> HttpOp
+//!   `transport.rs` — `CastleTransport` trait, `PbsTcpTransport`, `prepare_castle_team`
+//!   `bridge.rs`    — `ActionTable`, `build_preview_request_json`, `build_battle_request`
+//!   `session.rs`   — I/O-free 1-game session wrapping persistent `ProtocolAgent` + `LlogCursor`
+//!   `mod.rs`       — thin polling/submission shell, plaintext logs, NDJSON `--events-stdout`
 
-pub mod http;
-pub mod page;
+pub mod bridge;
 pub mod session;
-pub mod transpile;
+pub mod transport;
 
 use std::fs;
 use std::io::{self, Write};
@@ -18,33 +17,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use castle_wire::{
+    commit_action, decode_page, decode_pdat, decode_preview, encode_euc_jp_percent,
+    resolve_outcome, resolve_pdinput_return, verify_battle_post_accepted,
+    verify_select_post_outcome, ActionCommit, BattleSubmitKey, CommitError, CompanionKind,
+    EntryMode, FinishedReason, HttpOp, MatchOutcome, PageState, PreviewRoster, RoomContext,
+    RoomUrl, SelectConfirmForm, SelectPostOutcome, Vocab, WaitReason,
+};
 use nc2000_bot::{BeliefPrior, PickPrior, SplitMix64};
+use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::Dex;
 use serde_json::{json, Value};
-use url::Url;
 
 use crate::assets::{
     live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso,
 };
-use crate::castle::http::{
-    encode_euc_jp_percent, prepare_castle_team, same_origin, HttpResponse, PbsHttpClient,
-};
-use crate::castle::page::{
-    classify_page, parse_battle_turn_html, parse_pdat_html, parse_room_turn_limit,
-    parse_team_preview_html, resolve_bot_outcome, PageKind, ParsedPreview,
-};
 use crate::castle::session::{
-    base_meta_pool, castle_ruleset_for_lturn, legal_options_json, options_signature,
-    CastleSession, SessionConfig,
+    base_meta_pool, castle_ruleset_for_lturn, first_legal_pick, legal_options_json, CastleSession,
+    SessionConfig,
 };
-use crate::castle::transpile::TurnPhase;
+use crate::castle::transport::{prepare_castle_team, CastleTransport, PbsTcpTransport};
 use crate::logger::{append_jsonl, safe_eprintln, safe_println, write_text_atomic};
 use crate::teams::{embedded_v5_pool, load_pool_file, load_team_dir, pick_team, ChosenTeam, TeamPool};
 
 #[derive(Debug, Clone)]
 pub struct CastleArgs {
-    /// PBS room letter (C..O), Castle alias (第1..第6), or full PS.cgi URL
+    /// PBS room letter (C..O), Castle alias (第1..第6), or full `http://...PS.cgi` URL
     pub room: String,
     /// Trainer name registered in PS.cgi
     pub name: String,
@@ -123,66 +122,14 @@ impl Default for CastleArgs {
 }
 
 /// Resolve room specifier into a canonical query-free `http://...PS.cgi` base URL and room tag.
-/// Rejects `https://` and non-HTTP schemes up front so credentials are never written over raw TCP.
 pub fn resolve_room_url(raw: &str) -> Result<(String, String), String> {
-    let trimmed = raw.trim();
-    if trimmed.contains("://") {
-        let mut parsed =
-            Url::parse(trimmed).map_err(|e| format!("invalid --room URL `{trimmed}`: {e}"))?;
-        if parsed.scheme() != "http" {
-            return Err(format!(
-                "unsupported --room URL scheme `{}` (Castle HTTP client supports http:// only)",
-                parsed.scheme()
-            ));
-        }
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        let clean = parsed.to_string();
-        let tag = clean
-            .split("/PBS/_/")
-            .nth(1)
-            .and_then(|s| s.split('/').next())
-            .unwrap_or("ROOM")
-            .to_ascii_uppercase();
-        return Ok((clean, tag));
-    }
-    let mapped = match trimmed {
-        "第1" | "第一" | "第１" => "C",
-        "第2" | "第二" | "第２" => "D",
-        "第3" | "第三" | "第３" => "E",
-        "第4" | "第四" | "第４" => "F",
-        "第5" | "第五" | "第５" => "G",
-        "第6" | "第六" | "第６" => "H",
-        other => other,
-    };
-    let letter: String = mapped
-        .chars()
-        .map(|c| match c as u32 {
-            0xFF21..=0xFF3A => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            0xFF41..=0xFF5A => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            _ => c,
-        })
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let tag = if letter.len() == 1 && letter.chars().all(|c| c.is_ascii_alphabetic()) {
-        letter
-    } else {
-        "K".to_string()
-    };
-    Ok((format!("http://psense.lib.net/PBS/_/{tag}/PS.cgi"), tag))
+    let room = RoomUrl::parse(raw).map_err(|e| e.to_string())?;
+    Ok((room.as_str().to_string(), room.room_tag().to_string()))
 }
 
-/// Build a companion URL (`?ACTION=PDAT` / `?ACTION=LLOG`) cleanly using URL query APIs,
-/// replacing any pre-existing query parameters instead of appending a second `?`.
+/// Build a companion URL (`?ACTION=PDAT` / `?ACTION=LLOG` / `?ACTION=TITLE`).
 pub fn url_with_action(base_url: &str, action: &str) -> Result<String, String> {
-    let mut parsed =
-        Url::parse(base_url).map_err(|e| format!("bad room URL `{base_url}`: {e}"))?;
-    parsed.set_fragment(None);
-    parsed
-        .query_pairs_mut()
-        .clear()
-        .append_pair("ACTION", action);
-    Ok(parsed.to_string())
+    castle_wire::url_with_action(base_url, action).map_err(|e| e.to_string())
 }
 
 fn emit_event(enabled: bool, value: &Value) {
@@ -217,10 +164,6 @@ fn sleep_ctrl(is_shutdown: &dyn Fn() -> bool, dur: Duration) -> bool {
     !is_shutdown()
 }
 
-fn is_shutdown_ctrl(is_shutdown: &dyn Fn() -> bool) -> bool {
-    is_shutdown()
-}
-
 fn human_delay(no_delay: bool, is_shutdown: &dyn Fn() -> bool, started: Instant, min_ms: u64) {
     if no_delay {
         return;
@@ -238,20 +181,65 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
 pub fn run_with_hooks<S, F>(
     args: CastleArgs,
     is_shutdown: S,
-    mut on_entry: F,
+    on_entry: F,
 ) -> Result<(), String>
 where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
 {
-    if !matches!(args.mode.as_str(), "host" | "join" | "auto") {
-        return Err(format!(
-            "invalid --mode `{}` (expected host | join | auto)",
-            args.mode
-        ));
-    }
+    run_loop(args, is_shutdown, on_entry, |ctx, game_idx, team, pd0, session, on_entry| {
+        let mut transport = PbsTcpTransport::new();
+        play_one_game(ctx, &mut transport, game_idx, team, pd0, session, on_entry)
+    })
+}
 
-    let (room_url, room_tag) = resolve_room_url(&args.room)?;
+/// Run the production Castle polling loop against an injected [`CastleTransport`].
+pub fn run_with_transport<T, S, F>(
+    args: CastleArgs,
+    transport: &mut T,
+    is_shutdown: S,
+    on_entry: F,
+) -> Result<(), String>
+where
+    T: CastleTransport,
+    S: Fn() -> bool,
+    F: FnMut(&str, Option<&str>, &str),
+{
+    run_loop(args, is_shutdown, on_entry, |ctx, game_idx, team, pd0, session, on_entry| {
+        play_one_game(ctx, transport, game_idx, team, pd0, session, on_entry)
+    })
+}
+
+fn run_loop<S, F, P>(
+    args: CastleArgs,
+    is_shutdown: S,
+    mut on_entry: F,
+    mut play_game: P,
+) -> Result<(), String>
+where
+    S: Fn() -> bool,
+    F: FnMut(&str, Option<&str>, &str),
+    P: FnMut(
+        &GameCtx,
+        u64,
+        &ChosenTeam,
+        &str,
+        CastleSession,
+        &mut F,
+    ) -> Result<GameSummary, String>,
+{
+    let entry_mode = match args.mode.as_str() {
+        "host" => EntryMode::Host,
+        "join" => EntryMode::Join,
+        "auto" => EntryMode::Auto,
+        other => {
+            return Err(format!(
+                "invalid --mode `{other}` (expected host | join | auto)"
+            ));
+        }
+    };
+
+    let room_url = RoomUrl::parse(&args.room).map_err(|e| e.to_string())?;
     let dex = load_dex();
     let learnsets = load_learnsets();
     let ls_cfg = live_search();
@@ -306,7 +294,9 @@ where
     diag(
         &args,
         &format!(
-            "startup ok: room={room_tag} ({room_url}) mode={} ruleset={} adaptive={adaptive_battle} battle_iters={battle_iters} preview_iters={preview_iters}",
+            "startup ok: room={} ({}) mode={} ruleset={} adaptive={adaptive_battle} battle_iters={battle_iters} preview_iters={preview_iters}",
+            room_url.room_tag(),
+            room_url.as_str(),
             args.mode,
             ruleset.canonical_id()
         ),
@@ -318,7 +308,7 @@ where
     let mut draws = 0u64;
 
     loop {
-        if is_shutdown_ctrl(&is_shutdown) {
+        if is_shutdown() {
             break;
         }
         game_idx += 1;
@@ -354,14 +344,14 @@ where
 
         let ctx = GameCtx {
             args: &args,
+            entry_mode,
             dex: &dex,
             room_url: &room_url,
-            room_tag: &room_tag,
             castle_log_root: castle_log_root.as_deref(),
             control: &is_shutdown,
         };
 
-        let summary = play_one_game(
+        let summary = play_game(
             &ctx,
             game_idx,
             &prepared_team,
@@ -383,7 +373,7 @@ where
             _ => {}
         }
 
-        if is_shutdown_ctrl(&is_shutdown) || (args.games > 0 && game_idx >= args.games) {
+        if is_shutdown() || (args.games > 0 && game_idx >= args.games) {
             break;
         }
         if !sleep_ctrl(&is_shutdown, Duration::from_secs(3)) {
@@ -400,9 +390,9 @@ where
 
 struct GameCtx<'a> {
     args: &'a CastleArgs,
+    entry_mode: EntryMode,
     dex: &'a Dex,
-    room_url: &'a str,
-    room_tag: &'a str,
+    room_url: &'a RoomUrl,
     castle_log_root: Option<&'a Path>,
     control: &'a dyn Fn() -> bool,
 }
@@ -416,10 +406,8 @@ const MAX_SELECT_RETRIES: u32 = 5;
 
 #[derive(Clone, Debug)]
 struct PendingPost {
-    submit_key: String,
-    action_type: String,
-    move_val: String,
-    now_val: String,
+    submit_key: BattleSubmitKey,
+    option_value: String,
     attempts: u32,
 }
 
@@ -444,7 +432,7 @@ fn log_anomaly(
             "type": "anomaly",
             "ts": utc_now_iso(),
             "match_id": match_id,
-            "room": ctx.room_tag,
+            "room": ctx.room_url.room_tag(),
             "kind": kind,
             "detail": detail,
             "html_file": html_file,
@@ -452,8 +440,25 @@ fn log_anomaly(
     );
 }
 
-fn play_one_game<F>(
+fn finished_reason_str(reason: FinishedReason) -> &'static str {
+    match reason {
+        FinishedReason::RedirectPsHtml => "redirect_ps_html",
+        FinishedReason::MatchEndPage => "match_end_page",
+    }
+}
+
+fn outcome_str(outcome: MatchOutcome) -> &'static str {
+    match outcome {
+        MatchOutcome::Win => "WIN",
+        MatchOutcome::Lose => "LOSE",
+        MatchOutcome::Draw => "DRAW",
+        MatchOutcome::Undecided => "END",
+    }
+}
+
+fn play_one_game<T, F>(
     ctx: &GameCtx,
+    transport: &mut T,
     game_idx: u64,
     chosen_team: &ChosenTeam,
     pd0_cookie: &str,
@@ -461,12 +466,21 @@ fn play_one_game<F>(
     on_entry: &mut F,
 ) -> Result<GameSummary, String>
 where
+    T: CastleTransport,
     F: FnMut(&str, Option<&str>, &str),
 {
+    let room_url_str = ctx.room_url.as_str();
+    let room_tag = ctx.room_url.room_tag();
+    let room_ctx = RoomContext {
+        room_url: ctx.room_url.clone(),
+        trainer_name: ctx.args.name.clone(),
+        password: ctx.args.pass.clone(),
+    };
+
     let match_id = format!(
         "{}-{}-g{}-p{}",
         utc_now_file_stamp(),
-        ctx.room_tag,
+        room_tag,
         game_idx,
         std::process::id()
     );
@@ -474,10 +488,9 @@ where
     let decisions_path = ctx.castle_log_root.map(|r| r.join(&decisions_rel));
     let matches_path = ctx.castle_log_root.map(|r| r.join("matches.jsonl"));
 
-    let mut http = PbsHttpClient::new();
-    http.set_cookie_for_url(ctx.room_url, "PD0", pd0_cookie)?;
-    http.set_cookie_for_url(ctx.room_url, "PASS", &encode_euc_jp_percent(&ctx.args.pass))?;
-    http.set_cookie_for_url(ctx.room_url, "NAME", &encode_euc_jp_percent(&ctx.args.name))?;
+    transport.set_cookie(room_url_str, "PD0", pd0_cookie)?;
+    transport.set_cookie(room_url_str, "PASS", &encode_euc_jp_percent(&ctx.args.pass))?;
+    transport.set_cookie(room_url_str, "NAME", &encode_euc_jp_percent(&ctx.args.name))?;
 
     let mut entered = false;
     let mut entry_emitted = false;
@@ -485,7 +498,7 @@ where
     let mut match_started = false;
     let mut waiting_since: Option<Instant> = None;
     let mut joined_as_p2 = false;
-    let mut last_submitted_key: Option<String> = None;
+    let mut last_submitted_key: Option<BattleSubmitKey> = None;
     let mut pending_retry: Option<PendingPost> = None;
     let mut preview_sent = false;
     let mut select_attempts = 0u32;
@@ -504,12 +517,12 @@ where
             return;
         }
         entry_emitted = true;
-        on_entry(status, reason, ctx.room_url);
+        on_entry(status, reason, room_url_str);
         let mut ev = json!({
             "event": "entry_status",
             "status": status,
-            "room": ctx.room_tag,
-            "room_url": ctx.room_url,
+            "room": room_tag,
+            "room_url": room_url_str,
         });
         if let Some(r) = reason {
             ev["reason"] = json!(r);
@@ -538,7 +551,7 @@ where
                     "type": "match",
                     "ts": utc_now_iso(),
                     "match_id": match_id,
-                    "room": ctx.room_tag,
+                    "room": room_tag,
                     "outcome": outcome,
                     "timed_out": timed_out,
                     "turns": last_turn,
@@ -579,16 +592,16 @@ where
         }
     };
 
-    let adopt_host_lturn = |html: &str, joined_as_p2: bool, session: &mut CastleSession| {
+    let adopt_host_lturn = |host_lturn: Option<u16>, joined_as_p2: bool, session: &mut CastleSession| {
         if joined_as_p2 && ctx.args.lturn == 0 {
-            if let Some(host_lturn) = parse_room_turn_limit(html) {
-                let target = castle_ruleset_for_lturn(host_lturn);
+            if let Some(lturn) = host_lturn {
+                let target = castle_ruleset_for_lturn(lturn);
                 if target != session.ruleset() {
                     session.set_ruleset(target);
                     diag(
                         ctx.args,
                         &format!(
-                            "adopted host room L_TURN={host_lturn} -> ruleset={}",
+                            "adopted host room L_TURN={lturn} -> ruleset={}",
                             session.ruleset().canonical_id()
                         ),
                     );
@@ -598,7 +611,7 @@ where
     };
 
     let poll_dur = Duration::from_millis(ctx.args.poll_ms.max(500));
-    if is_shutdown_ctrl(ctx.control) {
+    if (ctx.control)() {
         return Ok(finish_game(
             "ABORTED",
             false,
@@ -608,22 +621,17 @@ where
             last_llog_html.as_deref(),
         ));
     }
-    let mut res = http.get(ctx.room_url)?;
+    let mut wire = transport.get(room_url_str)?;
+    let mut current_url = ctx.room_url.clone();
 
     loop {
-        let page = classify_page(&res, ctx.room_url);
-        if is_shutdown_ctrl(ctx.control) {
-            let confirmed_waiting = entered || matches!(page.kind, PageKind::WaitingEntry);
+        let page = decode_page(&wire, &current_url, Vocab::shared());
+        if (ctx.control)() {
+            let confirmed_waiting = entered || matches!(page, PageState::WaitingEntry);
             if confirmed_waiting && !match_started {
-                let _ = http.post_form(
-                    ctx.room_url,
-                    &[
-                        ("ACTION", "TAIJOU"),
-                        ("NAME", &ctx.args.name),
-                        ("PASS", &ctx.args.pass),
-                    ],
-                    1,
-                );
+                if let Ok(op) = commit_action(&page, &ActionCommit::Withdraw, &room_ctx) {
+                    let _ = transport.execute(&op, 1);
+                }
             }
             return Ok(finish_game(
                 "ABORTED",
@@ -634,38 +642,51 @@ where
                 last_llog_html.as_deref(),
             ));
         }
-        if let Some(rec) = &page.recovered_from {
-            log_anomaly(ctx, &match_id, "PAGE_RECOVERY", rec, Some(&page.html));
+
+        if let PageState::BattleTurn(ref form) = page {
+            if let Some(ref rec) = form.recovered_from {
+                log_anomaly(ctx, &match_id, "PAGE_RECOVERY", rec, Some(&wire.html));
+            }
         }
 
-        match page.kind {
-            PageKind::Finished { reason } => {
-                if !entered && decisions == 0 && reason == "match_end_page" && stale_title_resets < 2
+        match page {
+            PageState::Finished { reason, .. } => {
+                if !entered
+                    && !match_started
+                    && decisions == 0
+                    && reason == FinishedReason::MatchEndPage
+                    && stale_title_resets < 2
                 {
                     stale_title_resets += 1;
-                    let title_url = url_with_action(ctx.room_url, "TITLE")?;
-                    res = http.get(&title_url)?;
+                    let op = commit_action(&page, &ActionCommit::ResetStaleTitle, &room_ctx)
+                        .map_err(|e| e.to_string())?;
+                    current_url = op_target_url(&op, ctx.room_url);
+                    wire = transport.execute(&op, 6)?;
                     continue;
                 }
                 if !entered {
-                    emit_entry("failed", Some(&reason));
+                    emit_entry("failed", Some(finished_reason_str(reason)));
                 }
-                let final_llog =
-                    fetch_llog_with_retry(&mut http, ctx.room_url, session.preview.as_ref())
-                        .or_else(|| last_llog_html.clone());
-                let mut outcome = resolve_bot_outcome(
-                    &page.html,
+                let final_llog = fetch_llog_with_retry(
+                    transport,
+                    ctx.room_url,
+                    session.preview.as_ref(),
+                    ctx.control,
+                )
+                .or_else(|| last_llog_html.clone());
+                let mut outcome = resolve_outcome(
+                    &wire.html,
                     &ctx.args.name,
                     session.foe_name.as_deref(),
                 );
-                if outcome == "END" {
+                if outcome == MatchOutcome::Undecided {
                     if let Some(ref lh) = final_llog {
                         outcome =
-                            resolve_bot_outcome(lh, &ctx.args.name, session.foe_name.as_deref());
+                            resolve_outcome(lh, &ctx.args.name, session.foe_name.as_deref());
                     }
                 }
                 return Ok(finish_game(
-                    &outcome,
+                    outcome_str(outcome),
                     false,
                     decisions,
                     last_turn,
@@ -673,7 +694,7 @@ where
                     final_llog.as_deref(),
                 ));
             }
-            PageKind::RedirectOther { location } => {
+            PageState::RedirectOther { ref location } => {
                 redirect_streak += 1;
                 if redirect_streak > 10 {
                     log_anomaly(
@@ -681,7 +702,7 @@ where
                         &match_id,
                         "REDIRECT_LOOP",
                         &format!("redirect_streak={redirect_streak} location={location}"),
-                        Some(&page.html),
+                        Some(&wire.html),
                     );
                     if !entered {
                         emit_entry("failed", Some("redirect_loop"));
@@ -695,30 +716,34 @@ where
                         last_llog_html.as_deref(),
                     ));
                 }
-                if !same_origin(ctx.room_url, &location) {
-                    log_anomaly(
-                        ctx,
-                        &match_id,
-                        "CROSS_ORIGIN_REDIRECT",
-                        &format!("refusing redirect to `{location}`"),
-                        Some(&page.html),
-                    );
-                    return Err(format!(
-                        "refused cross-origin or non-HTTP redirect from `{}` to `{location}`",
-                        ctx.room_url
-                    ));
-                }
+                let op = match commit_action(&page, &ActionCommit::FollowRedirect, &room_ctx) {
+                    Ok(op) => op,
+                    Err(CommitError::CrossOriginRedirect { target }) => {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "CROSS_ORIGIN_REDIRECT",
+                            &format!("refusing redirect to `{target}`"),
+                            Some(&wire.html),
+                        );
+                        return Err(format!(
+                            "refused cross-origin or non-HTTP redirect from `{room_url_str}` to `{target}`"
+                        ));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
                 if redirect_streak > 2 && !sleep_ctrl(ctx.control, Duration::from_millis(500)) {
                     continue;
                 }
-                res = http.get(&location)?;
+                current_url = op_target_url(&op, ctx.room_url);
+                wire = transport.execute(&op, 6)?;
                 continue;
             }
-            PageKind::Error { error_text } => {
+            PageState::ServerError { ref message } => {
                 error_streak += 1;
-                diag(ctx.args, &format!("PS.cgi ERROR ({error_streak}): {error_text}"));
-                log_anomaly(ctx, &match_id, "SERVER_ERROR", &error_text, Some(&page.html));
-                if !entered && error_text.contains("入室") {
+                diag(ctx.args, &format!("PS.cgi ERROR ({error_streak}): {message}"));
+                log_anomaly(ctx, &match_id, "SERVER_ERROR", message, Some(&wire.html));
+                if !entered && message.contains("入室") {
                     emit_entry("failed", Some("room_occupied"));
                     return Ok(finish_game("FAILED", false, decisions, last_turn, &session, None));
                 }
@@ -738,14 +763,14 @@ where
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
-                res = http.get(ctx.room_url)?;
+                current_url = ctx.room_url.clone();
+                wire = transport.get(room_url_str)?;
                 continue;
             }
-            PageKind::Entory { p1_waiting, p1_name } => {
+            PageState::Entry(ref entry_form) => {
                 error_streak = 0;
                 unknown_streak = 0;
                 if entered {
-                    // Returned to empty entry screen after match ended.
                     return Ok(finish_game(
                         "END",
                         false,
@@ -755,62 +780,55 @@ where
                         last_llog_html.as_deref(),
                     ));
                 }
-                if ctx.args.mode == "host" && p1_waiting {
-                    diag(
-                        ctx.args,
-                        &format!("room {} occupied (P1={:?}); cannot host", ctx.room_tag, p1_name),
-                    );
-                    emit_entry("failed", Some("room_occupied"));
-                    return Ok(finish_game("OCCUPIED", false, 0, 0, &session, None));
+                let commit = ActionCommit::EnterRoom {
+                    mode: ctx.entry_mode,
+                    msg: ctx.args.msg.clone(),
+                    tlimit: ctx.args.tlimit,
+                    lturn: ctx.args.lturn,
+                };
+                match commit_action(&page, &commit, &room_ctx) {
+                    Err(CommitError::RoomOccupied { p1_name }) => {
+                        diag(
+                            ctx.args,
+                            &format!("room {room_tag} occupied (P1={p1_name:?}); cannot host"),
+                        );
+                        emit_entry("failed", Some("room_occupied"));
+                        return Ok(finish_game("OCCUPIED", false, 0, 0, &session, None));
+                    }
+                    Ok(HttpOp::Wait {
+                        reason: WaitReason::WaitingForHost,
+                    }) => {
+                        if !sleep_ctrl(ctx.control, poll_dur) {
+                            continue;
+                        }
+                        current_url = ctx.room_url.clone();
+                        wire = transport.get(room_url_str)?;
+                        continue;
+                    }
+                    Ok(op) => {
+                        entry_attempts += 1;
+                        if entry_attempts > 3 {
+                            emit_entry("failed", Some("entry_rejected"));
+                            return Ok(finish_game("FAILED", false, 0, 0, &session, None));
+                        }
+                        if entry_form.p1_waiting {
+                            joined_as_p2 = true;
+                            adopt_host_lturn(entry_form.host_lturn, true, &mut session);
+                            diag(ctx.args, &format!("joining room {room_tag} as P2..."));
+                        } else {
+                            diag(ctx.args, &format!("hosting room {room_tag} as P1..."));
+                        }
+                        current_url = op_target_url(&op, ctx.room_url);
+                        wire = transport.execute(&op, 2)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e.to_string()),
                 }
-                if ctx.args.mode == "join" && !p1_waiting {
-                    if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                    res = http.get(ctx.room_url)?;
-                    continue;
-                }
-                entry_attempts += 1;
-                if entry_attempts > 3 {
-                    emit_entry("failed", Some("entry_rejected"));
-                    return Ok(finish_game("FAILED", false, 0, 0, &session, None));
-                }
-
-                if p1_waiting {
-                    joined_as_p2 = true;
-                    adopt_host_lturn(&page.html, true, &mut session);
-                    diag(ctx.args, &format!("joining room {} as P2...", ctx.room_tag));
-                    res = http.post_form(
-                        ctx.room_url,
-                        &[
-                            ("ACTION", "ENTORY"),
-                            ("NAME", &ctx.args.name),
-                            ("PASS", &ctx.args.pass),
-                            ("TEAM", "0"),
-                        ],
-                        2,
-                    )?;
-                } else {
-                    diag(ctx.args, &format!("hosting room {} as P1...", ctx.room_tag));
-                    let tlimit = ctx.args.tlimit.to_string();
-                    let lturn = ctx.args.lturn.to_string();
-                    res = http.post_form(
-                        ctx.room_url,
-                        &[
-                            ("ACTION", "ENTORY"),
-                            ("NAME", &ctx.args.name),
-                            ("PASS", &ctx.args.pass),
-                            ("MSG", &ctx.args.msg),
-                            ("TLIMIT", &tlimit),
-                            ("L_TURN", &lturn),
-                            ("TEAM", "0"),
-                        ],
-                        2,
-                    )?;
-                }
-                continue;
             }
-            PageKind::RedirectPdinput { location, sim } => {
+            PageState::RedirectPdinput {
+                ref location,
+                ref sim,
+            } => {
                 redirect_streak = 0;
                 pdinput_attempts += 1;
                 if pdinput_attempts > 6 {
@@ -819,7 +837,7 @@ where
                         &match_id,
                         "PDINPUT_RETRY_MAX",
                         &format!("attempts={pdinput_attempts} location={location}"),
-                        Some(&page.html),
+                        Some(&wire.html),
                     );
                     if !entered {
                         emit_entry("failed", Some("pdinput_loop"));
@@ -833,85 +851,76 @@ where
                         last_llog_html.as_deref(),
                     ));
                 }
-                if !same_origin(ctx.room_url, &location) {
-                    log_anomaly(
-                        ctx,
-                        &match_id,
-                        "CROSS_ORIGIN_PDINPUT",
-                        &format!("refusing PDINPUT POST to `{location}`"),
-                        Some(&page.html),
-                    );
-                    return Err(format!(
-                        "refused cross-origin or non-HTTP PDINPUT redirect from `{}` to `{location}`",
-                        ctx.room_url
-                    ));
-                }
-                // Post directly to the resolved same-origin PDINPUT.cgi URL selecting saved
-                // party slot 1 (`PD0` cookie via `ACTION=RE&CBAN=1`).
-                let pdinput_post_url = Url::parse(&location)
-                    .map(|mut u| {
-                        u.set_query(None);
-                        u.set_fragment(None);
-                        u.to_string()
-                    })
-                    .unwrap_or_else(|_| location.clone());
-                diag(ctx.args, &format!("PDINPUT registration via {pdinput_post_url} (sim={sim})"));
-                let body = format!(
-                    "ACTION=RE&CBAN=1&PD=&sim={}&CH=on&submit=%B7%E8%C4%EA",
-                    encode_euc_jp_percent(&sim)
+                let op = match commit_action(&page, &ActionCommit::RegisterParty { slot: 1 }, &room_ctx)
+                {
+                    Ok(op) => op,
+                    Err(CommitError::CrossOriginRedirect { target }) => {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "CROSS_ORIGIN_PDINPUT",
+                            &format!("refusing PDINPUT POST to `{target}`"),
+                            Some(&wire.html),
+                        );
+                        return Err(format!(
+                            "refused cross-origin or non-HTTP PDINPUT redirect from `{room_url_str}` to `{target}`"
+                        ));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                let pdinput_post_url = match &op {
+                    HttpOp::PostRaw { url, .. } => url.as_str(),
+                    _ => location.as_str(),
+                };
+                diag(
+                    ctx.args,
+                    &format!("PDINPUT registration via {pdinput_post_url} (sim={sim})"),
                 );
-                let pd_res = http.post_raw(&pdinput_post_url, &body, 3)?;
+                let pd_wire = transport.execute(&op, 3)?;
                 if !ctx.args.no_human_delay {
-                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = sleep_ctrl(ctx.control, Duration::from_millis(500));
                 }
-                if !pd_res.location.is_empty() {
-                    let next = Url::parse(&pdinput_post_url)
-                        .ok()
-                        .and_then(|b| b.join(&pd_res.location).ok())
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| pd_res.location.clone());
-                    if !same_origin(ctx.room_url, &next) {
+                let ret_op = match resolve_pdinput_return(&pd_wire, pdinput_post_url, ctx.room_url)
+                {
+                    Ok(op) => op,
+                    Err(CommitError::CrossOriginRedirect { target }) => {
                         log_anomaly(
                             ctx,
                             &match_id,
                             "CROSS_ORIGIN_PDINPUT_RETURN",
-                            &format!("refusing PDINPUT return redirect to `{next}`"),
-                            Some(&pd_res.html),
+                            &format!("refusing PDINPUT return redirect to `{target}`"),
+                            Some(&pd_wire.html),
                         );
                         return Err(format!(
-                            "refused cross-origin PDINPUT return redirect from `{}` to `{next}`",
-                            ctx.room_url
+                            "refused cross-origin PDINPUT return redirect from `{room_url_str}` to `{target}`"
                         ));
                     }
-                    res = http.get(&next)?;
-                } else {
-                    res = http.get(ctx.room_url)?;
-                }
+                    Err(e) => return Err(e.to_string()),
+                };
+                current_url = op_target_url(&ret_op, ctx.room_url);
+                wire = transport.execute(&ret_op, 6)?;
                 continue;
             }
-            PageKind::WaitingEntry => {
+            PageState::WaitingEntry => {
                 error_streak = 0;
                 unknown_streak = 0;
                 redirect_streak = 0;
                 if !entered {
                     entered = true;
                     waiting_since = Some(Instant::now());
-                    diag(ctx.args, &format!("entered room {}; waiting for opponent...", ctx.room_tag));
+                    diag(
+                        ctx.args,
+                        &format!("entered room {room_tag}; waiting for opponent..."),
+                    );
                     emit_entry("success", None);
                 }
                 if ctx.args.host_timeout_sec > 0 {
                     if let Some(since) = waiting_since {
                         if since.elapsed().as_secs() >= ctx.args.host_timeout_sec {
                             diag(ctx.args, "host wait timeout; leaving room...");
-                            let _ = http.post_form(
-                                ctx.room_url,
-                                &[
-                                    ("ACTION", "TAIJOU"),
-                                    ("NAME", &ctx.args.name),
-                                    ("PASS", &ctx.args.pass),
-                                ],
-                                2,
-                            );
+                            if let Ok(op) = commit_action(&page, &ActionCommit::Withdraw, &room_ctx) {
+                                let _ = transport.execute(&op, 2);
+                            }
                             return Ok(finish_game("TIMEOUT", true, 0, 0, &session, None));
                         }
                     }
@@ -919,10 +928,13 @@ where
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
-                res = http.get(ctx.room_url)?;
+                let op = commit_action(&page, &ActionCommit::Poll, &room_ctx)
+                    .map_err(|e| e.to_string())?;
+                current_url = op_target_url(&op, ctx.room_url);
+                wire = transport.execute(&op, 6)?;
                 continue;
             }
-            PageKind::TeamPreviewCheck => {
+            PageState::PreviewCheck(ref check_form) => {
                 error_streak = 0;
                 unknown_streak = 0;
                 redirect_streak = 0;
@@ -933,7 +945,7 @@ where
                         &match_id,
                         "CHECK_REJECTED_MAX",
                         &format!("attempts={check_attempts}"),
-                        Some(&page.html),
+                        Some(&wire.html),
                     );
                     return Ok(finish_game(
                         "ERROR",
@@ -951,14 +963,17 @@ where
                 if check_attempts > 1 && !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
-                adopt_host_lturn(&page.html, joined_as_p2, &mut session);
+                adopt_host_lturn(check_form.host_lturn, joined_as_p2, &mut session);
 
                 let started = Instant::now();
                 let picked = if let Some(prev_pick) = session.picked {
-                    // Retry after transient CHECK POST error: reuse exact prior decision!
                     prev_pick
                 } else {
-                    let dec = session.decide_preview(ctx.dex, &page.html)?;
+                    let dec = if let Some(roster) = check_form.roster.clone() {
+                        session.decide_preview_roster(ctx.dex, roster)?
+                    } else {
+                        session.decide_preview(ctx.dex, &wire.html)?
+                    };
                     if !match_started {
                         match_started = true;
                         emit_event(
@@ -974,7 +989,7 @@ where
                     }
                     decisions += 1;
                     if let Some(fb) = &dec.fallback {
-                        log_anomaly(ctx, &match_id, "PREVIEW_FALLBACK", fb, Some(&page.html));
+                        log_anomaly(ctx, &match_id, "PREVIEW_FALLBACK", fb, Some(&wire.html));
                     }
                     if let Some(dp) = &decisions_path {
                         let _ = append_jsonl(
@@ -1009,31 +1024,34 @@ where
                 };
 
                 human_delay(ctx.args.no_human_delay, ctx.control, started, 800);
-                let (sente, p1_key, p2_key) = preview_slot_fields(picked);
-                match http.post_form(
-                    ctx.room_url,
-                    &[
-                        ("ACTION", "CHECK"),
-                        ("NAME", &ctx.args.name),
-                        ("PASS", &ctx.args.pass),
-                        ("SENTE", &sente),
-                        (&p1_key, "1"),
-                        (&p2_key, "1"),
-                    ],
-                    1,
-                ) {
-                    Ok(r) => res = r,
+                if (ctx.control)() {
+                    continue;
+                }
+                let op = commit_action(
+                    &page,
+                    &ActionCommit::SubmitPreview {
+                        picked: picked.to_vec(),
+                    },
+                    &room_ctx,
+                )
+                .map_err(|e| e.to_string())?;
+                match transport.execute(&op, 1) {
+                    Ok(r) => {
+                        current_url = op_target_url(&op, ctx.room_url);
+                        wire = r;
+                    }
                     Err(e) => {
                         log_anomaly(ctx, &match_id, "CHECK_POST_ERROR", &e, None);
                         if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                        res = http.get(ctx.room_url)?;
+                            continue;
+                        }
+                        current_url = ctx.room_url.clone();
+                        wire = transport.get(room_url_str)?;
                     }
                 }
                 continue;
             }
-            PageKind::TeamPreviewSelect => {
+            PageState::PreviewSelect(ref select_form) => {
                 error_streak = 0;
                 unknown_streak = 0;
                 redirect_streak = 0;
@@ -1044,7 +1062,15 @@ where
                 match_started = true;
                 let picked = match session.picked {
                     Some(p) => p,
-                    None => session::first_legal_pick(&session.own_sets)?,
+                    None => {
+                        if let Some(p) = recover_select_hidden_pick(select_form, &session.own_sets)
+                        {
+                            session.confirm_picked(p);
+                            p
+                        } else {
+                            first_legal_pick(&session.own_sets)?
+                        }
+                    }
                 };
                 if !preview_sent {
                     select_attempts += 1;
@@ -1054,7 +1080,7 @@ where
                             &match_id,
                             "SELECT_REJECTED_MAX",
                             &format!("attempts={select_attempts}"),
-                            Some(&page.html),
+                            Some(&wire.html),
                         );
                         return Ok(finish_game(
                             "ERROR",
@@ -1065,87 +1091,103 @@ where
                             last_llog_html.as_deref(),
                         ));
                     }
-                    let (sente, p1_key, p2_key) = preview_slot_fields(picked);
-                    match http.post_form(
-                        ctx.room_url,
-                        &[
-                            ("ACTION", "SELECT"),
-                            ("NAME", &ctx.args.name),
-                            ("PASS", &ctx.args.pass),
-                            ("SENTE", &sente),
-                            (&p1_key, "1"),
-                            (&p2_key, "1"),
-                        ],
-                        1,
+                    let op = match commit_action(
+                        &page,
+                        &ActionCommit::ConfirmPreview {
+                            picked: picked.to_vec(),
+                        },
+                        &room_ctx,
                     ) {
+                        Ok(op) => op,
+                        Err(e) => {
+                            log_anomaly(
+                                ctx,
+                                &match_id,
+                                "SELECT_COMMIT_ERROR",
+                                &e.to_string(),
+                                Some(&wire.html),
+                            );
+                            return Err(e.to_string());
+                        }
+                    };
+                    match transport.execute(&op, 1) {
                         Ok(r) => {
-                            let post_page = classify_page(&r, ctx.room_url);
-                            match post_page.kind {
-                                PageKind::Error { ref error_text } => {
-                                    log_anomaly(
-                                        ctx,
-                                        &match_id,
-                                        "SELECT_POST_REJECTED",
-                                        error_text,
-                                        Some(&r.html),
-                                    );
+                            let post_url = op_target_url(&op, ctx.room_url);
+                            let post_page = decode_page(&r, &post_url, Vocab::shared());
+                            match verify_select_post_outcome(&post_page) {
+                                SelectPostOutcome::Rejected => {
+                                    if let PageState::ServerError { ref message } = post_page {
+                                        log_anomaly(
+                                            ctx,
+                                            &match_id,
+                                            "SELECT_POST_REJECTED",
+                                            message,
+                                            Some(&r.html),
+                                        );
+                                    } else {
+                                        log_anomaly(
+                                            ctx,
+                                            &match_id,
+                                            "SELECT_UNCONSUMED",
+                                            &format!("attempt={select_attempts}"),
+                                            Some(&r.html),
+                                        );
+                                    }
                                     if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                                    res = http.get(ctx.room_url)?;
+                                        continue;
+                                    }
+                                    current_url = ctx.room_url.clone();
+                                    wire = transport.get(room_url_str)?;
                                 }
-                                PageKind::TeamPreviewSelect => {
-                                    log_anomaly(
-                                        ctx,
-                                        &match_id,
-                                        "SELECT_UNCONSUMED",
-                                        &format!("attempt={select_attempts}"),
-                                        Some(&r.html),
-                                    );
-                                    if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                                    res = http.get(ctx.room_url)?;
+                                SelectPostOutcome::FollowRedirect => {
+                                    current_url = post_url;
+                                    wire = r;
                                 }
-                                PageKind::RedirectOther { .. } => {
-                                    // Follow the redirect before deciding whether SELECT was consumed;
-                                    // if it bounces back to SELECT, keep `preview_sent = false` to retry.
-                                    res = r;
-                                }
-                                _ => {
+                                SelectPostOutcome::Accepted => {
                                     preview_sent = true;
-                                    res = r;
+                                    session.confirm_picked(picked);
+                                    current_url = post_url;
+                                    wire = r;
                                 }
                             }
                         }
                         Err(e) => {
                             log_anomaly(ctx, &match_id, "SELECT_POST_ERROR", &e, None);
                             if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                            res = http.get(ctx.room_url)?;
+                                continue;
+                            }
+                            current_url = ctx.room_url.clone();
+                            wire = transport.get(room_url_str)?;
                         }
                     }
                 } else {
                     if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                    res = http.get(ctx.room_url)?;
+                        continue;
+                    }
+                    current_url = ctx.room_url.clone();
+                    wire = transport.get(room_url_str)?;
                 }
                 continue;
             }
-            PageKind::WaitingSelect | PageKind::SelectDone | PageKind::WaitingTurn => {
+            PageState::WaitingSelect | PageState::SelectDone | PageState::WaitingTurn => {
                 error_streak = 0;
                 unknown_streak = 0;
                 redirect_streak = 0;
+                if !entered {
+                    entered = true;
+                    emit_entry("success", None);
+                }
                 match_started = true;
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
-                res = http.get(ctx.room_url)?;
+                let op = commit_action(&page, &ActionCommit::Poll, &room_ctx)
+                    .map_err(|e| e.to_string())?;
+                current_url = op_target_url(&op, ctx.room_url);
+                wire = transport.execute(&op, 6)?;
                 continue;
             }
-            PageKind::BattleInput | PageKind::BattleChange | PageKind::BattleBatonn => {
+            PageState::BattleTurn(ref form) => {
                 error_streak = 0;
                 unknown_streak = 0;
                 redirect_streak = 0;
@@ -1155,26 +1197,18 @@ where
                 }
                 match_started = true;
 
-                let (phase, action_type) = match page.kind {
-                    PageKind::BattleBatonn => (TurnPhase::Batonn, "BATONN"),
-                    PageKind::BattleChange => (TurnPhase::Change, "CHANGE"),
-                    _ => (TurnPhase::Input, "INPUT"),
-                };
-                let bt = parse_battle_turn_html(&page.html);
-                let opt_sig = options_signature(&bt.options);
-                let submit_key = format!("{action_type}:{}:{opt_sig}", bt.now_val);
+                let action_type = form.phase.action_name();
+                let submit_key = form.submit_key();
 
-                // Already acknowledged this exact turn/form state: just poll.
-                if last_submitted_key.as_deref() == Some(submit_key.as_str()) {
+                if last_submitted_key.as_ref() == Some(&submit_key) {
                     if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                    res = http.get(ctx.room_url)?;
+                        continue;
+                    }
+                    current_url = ctx.room_url.clone();
+                    wire = transport.get(room_url_str)?;
                     continue;
                 }
 
-                // If prior POST failed or was rejected and GET still shows the exact same form,
-                // retry up to MAX_POST_RETRIES before failing/falling back safely.
                 if let Some(mut pending) = pending_retry.take() {
                     if pending.submit_key == submit_key {
                         if pending.attempts >= MAX_POST_RETRIES {
@@ -1184,12 +1218,12 @@ where
                                 "POST_RETRY_EXHAUSTED",
                                 &format!(
                                     "action={} MOVE={} NOW={} attempts={}",
-                                    pending.action_type,
-                                    pending.move_val,
-                                    pending.now_val,
+                                    pending.submit_key.phase.action_name(),
+                                    pending.option_value,
+                                    pending.submit_key.now_token,
                                     pending.attempts
                                 ),
-                                Some(&page.html),
+                                Some(&wire.html),
                             );
                             return Ok(finish_game(
                                 "ERROR",
@@ -1207,42 +1241,46 @@ where
                                 "retrying ({}/{}) {} MOVE={} NOW={}",
                                 pending.attempts,
                                 MAX_POST_RETRIES,
-                                pending.action_type,
-                                pending.move_val,
-                                pending.now_val
+                                action_type,
+                                pending.option_value,
+                                form.now_token
                             ),
                         );
-                        match http.post_form(
-                            ctx.room_url,
-                            &[
-                                ("ACTION", &pending.action_type),
-                                ("NAME", &ctx.args.name),
-                                ("PASS", &ctx.args.pass),
-                                ("MOVE", &pending.move_val),
-                                ("NOW", &pending.now_val),
-                            ],
-                            1,
-                        ) {
+                        let op = commit_action(
+                            &page,
+                            &ActionCommit::SubmitTurn {
+                                option_value: pending.option_value.clone(),
+                            },
+                            &room_ctx,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        match transport.execute(&op, 1) {
                             Ok(r) => {
-                                if post_was_accepted(&r, ctx.room_url, &pending.submit_key) {
+                                let post_url = op_target_url(&op, ctx.room_url);
+                                let post_page = decode_page(&r, &post_url, Vocab::shared());
+                                if verify_battle_post_accepted(&post_page, &pending.submit_key) {
                                     last_submitted_key = Some(pending.submit_key);
-                                    res = r;
+                                    current_url = post_url;
+                                    wire = r;
                                 } else {
                                     log_anomaly(
                                         ctx,
                                         &match_id,
                                         "POST_RETRY_REJECTED",
                                         &format!(
-                                            "attempt={} key={}",
-                                            pending.attempts, pending.submit_key
+                                            "attempt={} action={} now={}",
+                                            pending.attempts,
+                                            action_type,
+                                            form.now_token
                                         ),
                                         Some(&r.html),
                                     );
                                     pending_retry = Some(pending);
                                     if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                                    res = http.get(ctx.room_url)?;
+                                        continue;
+                                    }
+                                    current_url = ctx.room_url.clone();
+                                    wire = transport.get(room_url_str)?;
                                 }
                                 continue;
                             }
@@ -1250,25 +1288,36 @@ where
                                 log_anomaly(ctx, &match_id, "POST_RETRY_ERROR", &e, None);
                                 pending_retry = Some(pending);
                                 if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                                res = http.get(ctx.room_url)?;
+                                    continue;
+                                }
+                                current_url = ctx.room_url.clone();
+                                wire = transport.get(room_url_str)?;
                                 continue;
                             }
                         }
                     }
                 }
 
-                let turn_num = bt.now_val.parse::<u16>().unwrap_or(0).saturating_add(1);
+                let turn_num = form.now_token.parse::<u16>().unwrap_or(0).saturating_add(1);
                 last_turn = last_turn.max(turn_num);
 
-                // Fetch companion PDAT + LLOG via URL query APIs (NEVER pass "" on failure!).
-                let pdat_res = url_with_action(ctx.room_url, "PDAT")
-                    .ok()
-                    .and_then(|u| http.get(&u).ok())
-                    .map(|r| parse_pdat_html(&r.html));
-                let llog_html =
-                    fetch_llog_with_retry(&mut http, ctx.room_url, session.preview.as_ref());
+                let pdat_res = commit_action(
+                    &page,
+                    &ActionCommit::FetchCompanion {
+                        kind: CompanionKind::Pdat,
+                    },
+                    &room_ctx,
+                )
+                .ok()
+                .and_then(|op| transport.execute(&op, 6).ok())
+                .and_then(|r| decode_pdat(&r.html, Vocab::shared()).ok());
+
+                let llog_html = fetch_llog_with_retry(
+                    transport,
+                    ctx.room_url,
+                    session.preview.as_ref(),
+                    ctx.control,
+                );
                 if let Some(ref lh) = llog_html {
                     last_llog_html = Some(lh.clone());
                 } else {
@@ -1281,13 +1330,16 @@ where
                     );
                 }
 
+                if (ctx.control)() {
+                    continue;
+                }
+
                 let started = Instant::now();
                 let dec = session.decide_turn(
                     ctx.dex,
-                    &bt,
+                    form,
                     pdat_res.as_ref(),
                     llog_html.as_deref(),
-                    phase,
                 )?;
                 decisions += 1;
 
@@ -1297,7 +1349,7 @@ where
                         &match_id,
                         "TURN_FALLBACK",
                         &format!("turn={turn_num} action={action_type} reason={fb}"),
-                        llog_html.as_deref().or(Some(&page.html)),
+                        llog_html.as_deref().or(Some(&wire.html)),
                     );
                 }
                 if !dec.unrecognized_llog_lines.is_empty() {
@@ -1319,7 +1371,7 @@ where
                             "ts": utc_now_iso(),
                             "match_id": match_id,
                             "turn": turn_num,
-                            "now": bt.now_val,
+                            "now": form.now_token,
                             "side": session.my_side,
                             "foe": session.foe_name,
                             "submitted": dec.form_value,
@@ -1330,7 +1382,7 @@ where
                             "protocol_rebuilt": dec.protocol_rebuilt,
                             "protocol_delta": dec.protocol_delta,
                             "request": dec.request_json,
-                            "legal_options": legal_options_json(&bt.options),
+                            "legal_options": legal_options_json(&form.options),
                             "root_policy": dec.root_policy,
                             "belief_info": dec.belief_info,
                             "fallback": dec.fallback,
@@ -1353,67 +1405,72 @@ where
                 );
 
                 human_delay(ctx.args.no_human_delay, ctx.control, started, 600);
-                match http.post_form(
-                    ctx.room_url,
-                    &[
-                        ("ACTION", action_type),
-                        ("NAME", &ctx.args.name),
-                        ("PASS", &ctx.args.pass),
-                        ("MOVE", &dec.form_value),
-                        ("NOW", &bt.now_val),
-                    ],
-                    1,
-                ) {
+                if (ctx.control)() {
+                    continue;
+                }
+                let op = commit_action(
+                    &page,
+                    &ActionCommit::SubmitTurn {
+                        option_value: dec.form_value.clone(),
+                    },
+                    &room_ctx,
+                )
+                .map_err(|e| e.to_string())?;
+                match transport.execute(&op, 1) {
                     Ok(r) => {
-                        if post_was_accepted(&r, ctx.room_url, &submit_key) {
+                        let post_url = op_target_url(&op, ctx.room_url);
+                        let post_page = decode_page(&r, &post_url, Vocab::shared());
+                        if verify_battle_post_accepted(&post_page, &submit_key) {
                             last_submitted_key = Some(submit_key);
-                            res = r;
+                            current_url = post_url;
+                            wire = r;
                         } else {
                             log_anomaly(
                                 ctx,
                                 &match_id,
                                 "POST_REJECTED",
-                                &format!("key={submit_key} status={}", r.status_code),
+                                &format!(
+                                    "action={} now={} status={}",
+                                    action_type, form.now_token, r.status_code
+                                ),
                                 Some(&r.html),
                             );
                             pending_retry = Some(PendingPost {
                                 submit_key,
-                                action_type: action_type.to_string(),
-                                move_val: dec.form_value,
-                                now_val: bt.now_val,
+                                option_value: dec.form_value,
                                 attempts: 1,
                             });
                             if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                            res = http.get(ctx.room_url)?;
+                                continue;
+                            }
+                            current_url = ctx.room_url.clone();
+                            wire = transport.get(room_url_str)?;
                         }
                     }
                     Err(e) => {
                         log_anomaly(ctx, &match_id, "POST_ERROR", &e, None);
                         pending_retry = Some(PendingPost {
                             submit_key,
-                            action_type: action_type.to_string(),
-                            move_val: dec.form_value,
-                            now_val: bt.now_val,
+                            option_value: dec.form_value,
                             attempts: 1,
                         });
                         if !sleep_ctrl(ctx.control, poll_dur) {
-                    continue;
-                }
-                        res = http.get(ctx.room_url)?;
+                            continue;
+                        }
+                        current_url = ctx.room_url.clone();
+                        wire = transport.get(room_url_str)?;
                     }
                 }
                 continue;
             }
-            PageKind::Unknown => {
+            PageState::Unknown => {
                 unknown_streak += 1;
                 log_anomaly(
                     ctx,
                     &match_id,
                     "UNKNOWN_PAGE",
                     &format!("streak={unknown_streak}"),
-                    Some(&page.html),
+                    Some(&wire.html),
                 );
                 if unknown_streak >= 15 {
                     if !entered {
@@ -1431,58 +1488,77 @@ where
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
-                res = http.get(ctx.room_url)?;
+                current_url = ctx.room_url.clone();
+                wire = transport.get(room_url_str)?;
                 continue;
             }
         }
     }
 }
 
-/// Verify a battle POST response transitioned away from an error page or the identical unconsumed form.
-fn post_was_accepted(resp: &HttpResponse, room_url: &str, submit_key: &str) -> bool {
-    if resp.status_code >= 400 {
-        return false;
-    }
-    let post_page = classify_page(resp, room_url);
-    match post_page.kind {
-        PageKind::WaitingTurn | PageKind::Finished { .. } => true,
-        PageKind::BattleInput | PageKind::BattleChange | PageKind::BattleBatonn => {
-            let act = match post_page.kind {
-                PageKind::BattleBatonn => "BATONN",
-                PageKind::BattleChange => "CHANGE",
-                _ => "INPUT",
-            };
-            let bt = parse_battle_turn_html(&post_page.html);
-            let next_key = format!("{act}:{}:{}", bt.now_val, options_signature(&bt.options));
-            next_key != submit_key
+fn op_target_url(op: &HttpOp, fallback: &RoomUrl) -> RoomUrl {
+    match op {
+        HttpOp::Get { url } | HttpOp::PostForm { url, .. } | HttpOp::PostRaw { url, .. } => {
+            RoomUrl::parse(url).unwrap_or_else(|_| fallback.clone())
         }
-        _ => false,
+        HttpOp::Wait { .. } => fallback.clone(),
     }
 }
 
-/// Encode 0-based `[lead, bench1, bench2]` roster indices into `PS.cgi` `CHECK`/`SELECT`
-/// form values: `SENTE=<lead+1>` plus checkbox field names `P<bench1+1>=1` and `P<bench2+1>=1`.
-fn preview_slot_fields(picked: [usize; 3]) -> (String, String, String) {
-    (
-        (picked[0] + 1).to_string(),
-        format!("P{}", picked[1] + 1),
-        format!("P{}", picked[2] + 1),
-    )
+fn recover_select_hidden_pick(
+    form: &SelectConfirmForm,
+    own_sets: &[PokemonSet],
+) -> Option<[usize; 3]> {
+    let lead_1based = form
+        .hidden_fields
+        .iter()
+        .find(|(k, _)| k == "SENTE")
+        .and_then(|(_, v)| v.parse::<usize>().ok())?;
+    let lead = lead_1based.checked_sub(1)?;
+    let mut bench = Vec::new();
+    for (k, v) in &form.hidden_fields {
+        if v == "1" {
+            if let Some(rest) = k.strip_prefix('P') {
+                if let Ok(slot_1based) = rest.parse::<usize>() {
+                    if let Some(slot) = slot_1based.checked_sub(1) {
+                        if slot != lead && !bench.contains(&slot) {
+                            bench.push(slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if bench.len() != 2 {
+        return None;
+    }
+    let picked = [lead, bench[0], bench[1]];
+    if picked.iter().any(|&i| i >= own_sets.len()) {
+        return None;
+    }
+    let lv_sum = own_sets[picked[0]].level as u32
+        + own_sets[picked[1]].level as u32
+        + own_sets[picked[2]].level as u32;
+    (lv_sum <= 155).then_some(picked)
 }
 
-fn fetch_llog_with_retry(
-    http: &mut PbsHttpClient,
-    room_url: &str,
-    expected_preview: Option<&ParsedPreview>,
+fn fetch_llog_with_retry<T: CastleTransport>(
+    transport: &mut T,
+    room_url: &RoomUrl,
+    expected_preview: Option<&PreviewRoster>,
+    is_shutdown: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let url = url_with_action(room_url, "LLOG").ok()?;
+    let url = room_url.with_action("LLOG").ok()?;
     for attempt in 0..3 {
-        if let Ok(r) = http.get(&url) {
+        if let Ok(r) = transport.get(&url) {
             if r.status_code == 200
                 && !r.html.trim().is_empty()
-                && !matches!(classify_page(&r, room_url).kind, PageKind::Error { .. })
+                && !matches!(
+                    decode_page(&r, room_url, Vocab::shared()),
+                    PageState::ServerError { .. }
+                )
             {
-                if let Ok(parsed) = parse_team_preview_html(&r.html) {
+                if let Ok(parsed) = decode_preview(&r.html, Vocab::shared()) {
                     let identity_ok = match expected_preview {
                         Some(exp) => {
                             exp.p1_name.trim() == parsed.p1_name.trim()
@@ -1508,8 +1584,9 @@ fn fetch_llog_with_retry(
                 }
             }
         }
-        if attempt < 2 {
-            std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+        if attempt < 2 && !sleep_ctrl(is_shutdown, Duration::from_millis(300 * (attempt + 1) as u64))
+        {
+            break;
         }
     }
     None

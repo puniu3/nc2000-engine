@@ -675,11 +675,10 @@ dependencies = [
 name = "nc2000-bot-cli"
 version = "0.2.0"
 dependencies = [
- "encoding_rs",
+ "castle-wire",
  "libc",
  "nc2000-bot",
  "nc2000-engine",
- "regex",
  "serde",
  "serde_json",
  "sha2",

@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use castle_wire::{decode_battle_turn, decode_llog, decode_preview, LlogOptions, TurnPhase, Vocab};
 use nc2000_bot::preview::MetaPool;
 use nc2000_bot::{ProtocolAgent, RmConfig};
 use nc2000_engine::rules::Ruleset;
@@ -11,11 +12,8 @@ use serde_json::json;
 use crate::assets::{
     load_dex, load_learnsets, search_profiles, version_info, EMBEDDED_BELIEF_POOL_V3_JSON,
 };
-use crate::castle::http::prepare_castle_team;
-use crate::castle::page::{parse_battle_turn_html, parse_team_preview_html};
-use crate::castle::transpile::{
-    build_battle_request, transpile_llog, TranspileOptions, TurnPhase,
-};
+use crate::castle::bridge::build_battle_request;
+use crate::castle::transport::prepare_castle_team;
 use crate::teams::{canonicalize_sets, embedded_v5_pool, import_showdown_txt, pack_team, unpack_team};
 
 pub fn run(bench_iters: u32) -> Result<(), String> {
@@ -74,19 +72,21 @@ EVs: 252 HP / 252 Atk / 252 Def / 252 SpA / 252 SpD / 252 Spe
 <P ALIGN="right"><IMG ALT="Aliceの"><B>カビゴン</B>の HP 292→ 210</P>
 <P ALIGN="left"><IMG ALT="Aliceの"><B>カビゴン</B>の<B>ねむる</B>！<BR><B>カビゴン</B>は眠りはじめた！<BR><B>カビゴン</B>の HP 210→ 292</P>
 "#;
-    let parsed_prev = parse_team_preview_html(mini_llog)?;
-    let transpiled = transpile_llog(
+    let parsed_prev = decode_preview(mini_llog, Vocab::shared()).map_err(|e| e.to_string())?;
+    let transpiled = decode_llog(
         mini_llog,
         Some(&parsed_prev),
-        &TranspileOptions {
+        &LlogOptions {
             emit_next_turn_on_tail: true,
             ..Default::default()
         },
-    )?;
-    if !transpiled.unrecognized_lines.is_empty() {
+        Vocab::shared(),
+    )
+    .map_err(|e| e.to_string())?;
+    if !transpiled.unknown_lines.is_empty() {
         return Err(format!(
             "castle transpiler smoke had unrecognized lines: {:?}",
-            transpiled.unrecognized_lines
+            transpiled.unknown_lines
         ));
     }
     let mut tr_agent = ProtocolAgent::new_with_ruleset(
@@ -130,7 +130,7 @@ EVs: 252 HP / 252 Atk / 252 Def / 252 SpA / 252 SpD / 252 Spe
 <option value="C3">ニドラン♂[153/153]</option>
 </select><input type="hidden" name="NOW" value="1">
 "#;
-    let mini_bt = parse_battle_turn_html(mini_bt_html);
+    let mini_bt = decode_battle_turn(mini_bt_html, TurnPhase::Input, Vocab::shared());
     let (mini_req, mini_table) = build_battle_request(
         &dex,
         0,
@@ -141,7 +141,6 @@ EVs: 252 HP / 252 Atk / 252 Def / 252 SpA / 252 SpD / 252 Spe
         None,
         Some(&transpiled),
         tr_agent.tracker(),
-        TurnPhase::Input,
     )?;
     if !tr_agent.on_request(&dex, &mini_req).map_err(|e| format!("mini on_request: {e}"))? {
         return Err("mini castle battle frame did not owe a decision".to_string());

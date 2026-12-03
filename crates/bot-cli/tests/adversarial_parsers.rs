@@ -1,13 +1,9 @@
+use castle_wire::{
+    decode_euc_jp, decode_http, decode_llog, decode_page, decode_pdat, decode_preview, HttpWire,
+    LlogOptions, PageState, RoomUrl, TurnPhase, Vocab,
+};
 use nc2000_bot_cli::{
     assets::load_dex,
-    castle::{
-        http::{parse_http_response, HttpResponse},
-        page::{
-            classify_page, parse_battle_turn_html, parse_pdat_html, parse_team_preview_html,
-            PageKind,
-        },
-        transpile::{transpile_llog, TranspileOptions},
-    },
     config::sanitize_forgiving_json,
     discord::gateway_url_with_params,
     teams::import_showdown_txt,
@@ -25,16 +21,19 @@ fn fixture(name: &str) -> Option<String> {
     }
     Some(fs::read_to_string(dir.join(name)).unwrap())
 }
-fn classify(html: String) -> PageKind {
-    classify_page(
-        &HttpResponse {
+fn classify(html: String) -> PageState {
+    let room = RoomUrl::parse("http://example.invalid/PBS/_/K/PS.cgi").unwrap();
+    decode_page(
+        &HttpWire {
             status_code: 200,
             location: String::new(),
+            set_cookies: Vec::new(),
             html,
+            had_encoding_errors: false,
         },
-        "http://example.invalid/PBS/_/K/PS.cgi",
+        &room,
+        Vocab::shared(),
     )
-    .kind
 }
 
 #[test]
@@ -44,33 +43,29 @@ fn captured_forms_and_rosters() {
     };
     assert!(matches!(
         classify(check.clone()),
-        PageKind::TeamPreviewCheck
+        PageState::PreviewCheck(_)
     ));
-    let p = parse_team_preview_html(&check).unwrap();
+    let p = decode_preview(&check, Vocab::shared()).unwrap();
     assert_eq!((&*p.p1_name, &*p.p2_name), ("nc2smoke1", "nc2smoke2"));
     assert_eq!((p.p1_mons.len(), p.p2_mons.len()), (6, 6));
-    let pdat = parse_pdat_html(&fixture("08_pdat_live.html").unwrap());
+    let pdat = decode_pdat(&fixture("08_pdat_live.html").unwrap(), Vocab::shared()).unwrap();
     assert_eq!(pdat.mons.len(), 3);
     assert_eq!(pdat.foe_remaining, Some(3));
     assert_eq!(pdat.mons[0].species_id.as_deref(), Some("zapdos"));
     assert_eq!((pdat.mons[0].hp, pdat.mons[0].max_hp), (196, 196));
     for (file, kind, now, options) in [
-        ("07_battle_turn0.html", "input", "", 6),
-        ("10_battle_turn1.html", "input", "1", 6),
-        ("11_forced_switch_multi.html", "change", "3", 2),
-        ("13_forced_switch_double_ko.html", "change", "7", 2),
+        ("07_battle_turn0.html", TurnPhase::Input, "", 6),
+        ("10_battle_turn1.html", TurnPhase::Input, "1", 6),
+        ("11_forced_switch_multi.html", TurnPhase::Change, "3", 2),
+        ("13_forced_switch_double_ko.html", TurnPhase::Change, "7", 2),
     ] {
         let html = fixture(file).unwrap();
-        let page = classify(html.clone());
-        assert!(
-            match kind {
-                "input" => matches!(page, PageKind::BattleInput),
-                _ => matches!(page, PageKind::BattleChange),
-            },
-            "{file}: {page:?}"
-        );
-        let form = parse_battle_turn_html(&html);
-        assert_eq!(form.now_val, now, "{file}");
+        let page = classify(html);
+        let PageState::BattleTurn(form) = page else {
+            panic!("{file}: expected BattleTurn, got {page:?}");
+        };
+        assert_eq!(form.phase, kind, "{file}");
+        assert_eq!(form.now_token, now, "{file}");
         assert_eq!(form.options.len(), options, "{file}: {:?}", form.options);
     }
     for file in [
@@ -79,7 +74,7 @@ fn captured_forms_and_rosters() {
         "14_llog_final_win.html",
     ] {
         let html = fixture(file).unwrap();
-        let result = transpile_llog(&html, None, &TranspileOptions::default()).unwrap();
+        let result = decode_llog(&html, None, &LlogOptions::default(), Vocab::shared()).unwrap();
         assert_eq!(result.players, ["nc2smoke1", "nc2smoke2"], "{file}");
         assert!(
             result.lines.iter().any(|l| l.starts_with("|switch|")),
@@ -105,12 +100,12 @@ fn entire_local_castle_corpus_produces_structurally_valid_protocol() {
     let mut errors = Vec::new();
     for path in &entries {
         let bytes = fs::read(path).unwrap();
-        let (html, _, bad) = encoding_rs::EUC_JP.decode(&bytes);
+        let (html, bad) = decode_euc_jp(&bytes);
         if bad {
             errors.push(format!("{}: invalid EUC-JP", path.display()));
             continue;
         }
-        match transpile_llog(&html, None, &TranspileOptions::default()) {
+        match decode_llog(&html, None, &LlogOptions::default(), Vocab::shared()) {
             Err(e) => errors.push(format!("{}: {e}", path.display())),
             Ok(r) => {
                 if r.rosters.iter().any(|v| v.is_empty())
@@ -144,7 +139,7 @@ fn pdat_ignores_commented_out_rows() {
         return;
     };
     let commented = format!("<!-- {html} -->");
-    let parsed = parse_pdat_html(&commented);
+    let parsed = decode_pdat(&commented, Vocab::shared()).unwrap();
     assert!(
         parsed.mons.is_empty() && parsed.foe_remaining.is_none(),
         "commented PDAT leaked into state: {parsed:?}"
@@ -155,7 +150,7 @@ fn pdat_ignores_commented_out_rows() {
 fn conflicting_http_content_lengths_are_rejected() {
     let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nok!!";
     assert!(
-        parse_http_response(response, |_| {}).is_err(),
+        decode_http(response).is_err(),
         "ambiguous message framing was accepted"
     );
 }
