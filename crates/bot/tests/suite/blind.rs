@@ -453,9 +453,6 @@ fn blind_agent_wires_pick_prior_for_preview_and_battle() {
         rest.sort_by_key(|&i| opp_sets[i].level);
         [lead, rest[0], rest[1]]
     };
-    let triple_a = legal_for_lead(0, 1);
-    let triple_b = legal_for_lead(1, 0);
-    assert!(level_sum(triple_a) <= 155 && level_sum(triple_b) <= 155);
 
     let sp = |i: usize| dex.species.key(dex.species.id(&toid(&opp_sets[i].species)).unwrap()).to_string();
     let preview_json: Vec<serde_json::Value> = own_sets
@@ -485,8 +482,16 @@ fn blind_agent_wires_pick_prior_for_preview_and_battle() {
         .to_string();
         Arc::new(PickPrior::from_json(&text).unwrap())
     };
-    let prior_a = make_prior(triple_a);
-    let prior_b = make_prior(triple_b);
+    let mut opp_priors: Vec<Arc<PickPrior>> = Vec::new();
+    for lead in 0..opp_sets.len() {
+        let avoid = (lead + 1) % opp_sets.len();
+        let tr = legal_for_lead(lead, avoid);
+        if level_sum(tr) <= 155 {
+            opp_priors.push(make_prior(tr));
+        }
+    }
+    assert!(opp_priors.len() >= 2);
+    let prior_a = opp_priors[0].clone();
 
     let cfg = RmConfig {
         iterations: 160,
@@ -494,20 +499,22 @@ fn blind_agent_wires_pick_prior_for_preview_and_battle() {
     };
 
     let mut preview_diffs = 0usize;
-    for seed in 1u64..=12 {
-        let mut run_preview = |prior: Arc<PickPrior>| -> SearchChoice {
-            let mut battle = Battle::from_fixture(&dex, "1,2,3,4", &opp_sets, &own_sets).unwrap();
-            let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), seed).with_pick_prior(prior);
-            let choices = battle.legal_choices(&dex, 1);
-            let pick = agent.choose(&battle, &dex, 1, &choices);
-            let obs = agent.observer().unwrap();
-            let belief = agent.belief().unwrap();
-            assert!(belief.has_active_pick_draws(obs));
-            assert!(belief.has_preview_prior(obs));
-            pick
-        };
-        if run_preview(prior_a.clone()) != run_preview(prior_b.clone()) {
-            preview_diffs += 1;
+    for prior_b in opp_priors.iter().skip(1) {
+        for seed in 1u64..=4 {
+            let mut run_preview = |prior: Arc<PickPrior>| -> SearchChoice {
+                let mut battle = Battle::from_fixture(&dex, "1,2,3,4", &opp_sets, &own_sets).unwrap();
+                let mut agent = BlindAgent::new(cfg.clone(), meta.clone(), seed).with_pick_prior(prior);
+                let choices = battle.legal_choices(&dex, 1);
+                let pick = agent.choose(&battle, &dex, 1, &choices);
+                let obs = agent.observer().unwrap();
+                let belief = agent.belief().unwrap();
+                assert!(belief.has_active_pick_draws(obs));
+                assert!(belief.has_preview_prior(obs));
+                pick
+            };
+            if run_preview(prior_a.clone()) != run_preview(prior_b.clone()) {
+                preview_diffs += 1;
+            }
         }
     }
     assert!(

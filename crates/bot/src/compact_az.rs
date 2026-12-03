@@ -14,7 +14,8 @@ use nc2000_engine::state::Status;
 
 use crate::compact_cf_weights::{
     CF_VALUE_H1, CF_VALUE_H2, CF_VALUE_SIDE_DIM, CF_VALUE_WEIGHTS_LOADED, CF_V_B1, CF_V_B2,
-    CF_V_W1_MINUS_T, CF_V_W1_PLUS_T, CF_V_W2_MINUS_T, CF_V_W2_PLUS_T, CF_V_W_OUT,
+    CF_V_PERISH_RULE_DIM, CF_V_W1_MINUS_T, CF_V_W1_PLUS_T, CF_V_W2_MINUS_T, CF_V_W2_PLUS_T,
+    CF_V_W_LIN, CF_V_W_OUT, CF_V_W_PERISH,
 };
 use crate::eval::{compact_eval01_blindspot_norelay, compact_turn_limit_outcome, EvalWeights};
 use crate::tempo::{
@@ -1502,13 +1503,15 @@ pub fn extract_raw_value_features(
     (encode_side(0), encode_side(1))
 }
 
-/// Pure forward logit of the embedded Direct Raw-Board Siamese `CF-V_net` (`192 -> 128 -> 64 -> 1`,
-/// exact 0-ULP antisymmetry: `f(x0, x1) == -f(x1, x0)`).
+/// Pure forward logit of the embedded Direct Raw-Board `CF-V_net v4`:
+/// 192-dim linear rule base (`CF_V_W_LIN`) + compact 0-ULP antisymmetric Siamese residual MLP
+/// (`192 -> 48 -> 24 -> 1`, exact 0-ULP antisymmetry: `f(x0, x1) == -f(x1, x0)`).
 #[inline]
 pub fn eval_cf_value_logit_from_features(
     x0: &[f32; CF_VALUE_SIDE_DIM],
     x1: &[f32; CF_VALUE_SIDE_DIM],
 ) -> f32 {
+    let mut z_lin = 0.0f32;
     let mut a1 = CF_V_B1;
     let mut b1 = [0.0f32; CF_VALUE_H1];
     for k in 0..CF_VALUE_SIDE_DIM {
@@ -1521,6 +1524,7 @@ pub fn eval_cf_value_logit_from_features(
         }
         let xd = x0[k] - x1[k];
         if xd != 0.0 {
+            z_lin += CF_V_W_LIN[k] * xd;
             let row = &CF_V_W1_MINUS_T[k];
             for h in 0..CF_VALUE_H1 {
                 b1[h] += xd * row[h];
@@ -1549,15 +1553,157 @@ pub fn eval_cf_value_logit_from_features(
         }
     }
 
-    let mut z = 0.0f32;
+    let mut z_res = 0.0f32;
     for j in 0..CF_VALUE_H2 {
         let d = relu(a2[j] + b2[j]) - relu(a2[j] - b2[j]);
-        z += CF_V_W_OUT[j] * d;
+        z_res += CF_V_W_OUT[j] * d;
+    }
+    z_lin + z_res
+}
+
+#[inline]
+fn active_perish_extra_side(cb: &CompactBattle, table: &MatchTable, side: usize) -> [f32; 16] {
+    let mut e = [0.0f32; 16];
+    let opp = 1 - side;
+    let act = (cb.sides[side].active_idx as usize).min(2);
+    let a_idx = side * 3 + act;
+    if (cb.sides[side].alive_mask & (1 << act)) == 0 || cb.mons[a_idx].hp() <= 0 {
+        return e;
+    }
+    let my_alive_cnt = cb.sides[side].alive_mask.count_ones();
+    let opp_alive_cnt = cb.sides[opp].alive_mask.count_ones();
+    let a_mon = &cb.mons[a_idx];
+    let nm = table.mons[a_idx].num_moves as usize;
+    let is_encored = (a_mon.vol_flags & vol_bit::ENCORE) != 0;
+    let enc_slot = a_mon.encore_slot() as usize;
+    let mut has_ml = false;
+    let mut has_ps = false;
+    let mut has_prot = false;
+    let mut has_true_phaze = false;
+    let mut has_bp = false;
+    let mut has_rec = false;
+    for m in 0..nm {
+        if a_mon.pp[m] == 0 || a_mon.is_slot_disabled(m) || (is_encored && m != enc_slot) {
+            continue;
+        }
+        let ms = &table.move_specs[a_idx][m];
+        if ms.is_protect {
+            has_prot = true;
+        }
+        if ms.is_half_heal || ms.is_rest || ms.special_kind == SpecialMoveKind::WeatherHeal {
+            has_rec = true;
+        }
+        match ms.special_kind {
+            SpecialMoveKind::MeanLook => has_ml = true,
+            SpecialMoveKind::PerishSong => has_ps = true,
+            SpecialMoveKind::Phaze => has_true_phaze = true,
+            SpecialMoveKind::BatonPass => has_bp = true,
+            _ => {}
+        }
+    }
+    let is_trapped = a_mon.is_trapped();
+    let has_perish = (a_mon.vol_flags & vol_bit::PERISH_SONG) != 0;
+    let p_turns = if has_perish { a_mon.perish_turns() } else { 0 };
+    let sc = a_mon.stall_counter_ext().min(3);
+
+    e[0] = if is_trapped { 1.0 } else { 0.0 };
+    e[1] = if is_encored { 1.0 } else { 0.0 };
+    e[2] = if has_ml { 1.0 } else { 0.0 };
+    e[3] = if has_ps { 1.0 } else { 0.0 };
+    e[4] = if has_ml && has_ps { 1.0 } else { 0.0 };
+    e[5] = if has_prot { 1.0 } else { 0.0 };
+    e[6] = (sc as f32) / 3.0;
+    e[7] = if p_turns == 1 { 1.0 } else { 0.0 };
+    e[8] = if p_turns == 2 { 1.0 } else { 0.0 };
+    e[9] = if p_turns == 3 { 1.0 } else { 0.0 };
+    e[10] = if has_true_phaze { 1.0 } else { 0.0 };
+    e[11] = if has_bp { 1.0 } else { 0.0 };
+    let can_sw = !is_trapped && my_alive_cnt >= 2;
+    let trap_ne = is_trapped && !has_bp && !(has_true_phaze && opp_alive_cnt >= 2);
+    let can_stall = can_sw && (has_prot || has_rec);
+    e[13] = if can_sw { 1.0 } else { 0.0 };
+    e[14] = if trap_ne { 1.0 } else { 0.0 };
+    e[15] = if can_stall { 1.0 } else { 0.0 };
+    e
+}
+
+#[inline]
+fn perish_rules_side(
+    x_me: &[f32; CF_VALUE_SIDE_DIM],
+    x_foe: &[f32; CF_VALUE_SIDE_DIM],
+    e_me: &[f32; 16],
+    e_foe: &[f32; 16],
+) -> [f32; CF_V_PERISH_RULE_DIM] {
+    let trap_ne = e_me[14];
+    let p1 = e_me[7];
+    let p2 = e_me[8];
+    let p3 = e_me[9];
+    let p_any = (p1 + p2 + p3).clamp(0.0, 1.0);
+    let p0 = 1.0 - p_any;
+
+    let foe_ps = e_foe[3];
+    let foe_can_esc = e_foe[13];
+    let foe_can_stall = e_foe[15];
+    let foe_stall = e_foe[6];
+    let foe_hp = x_foe[1];
+
+    let my_dm_vs_foe = x_me[68];
+    let my_dmg_low = (1.0 - my_dm_vs_foe / 0.50).clamp(0.0, 1.0);
+    let my_dmg_hi = ((my_dm_vs_foe - 0.35) / 0.50).clamp(0.0, 1.0);
+    let no_bench = if x_me[113] < 0.45 { 1.0 } else { 0.0 };
+    let has_esc_move = e_me[10].max(e_me[11]);
+
+    [
+        trap_ne * p0 * foe_ps * foe_can_esc,
+        trap_ne * p0 * (1.0 - foe_ps),
+        trap_ne * p3 * foe_can_esc,
+        trap_ne * p2 * foe_can_esc,
+        trap_ne * p1 * foe_can_esc,
+        trap_ne * p_any * foe_can_stall,
+        trap_ne * p_any * foe_can_esc * foe_hp,
+        trap_ne * p_any * foe_can_esc * my_dmg_low,
+        trap_ne * p_any * foe_can_esc * foe_stall,
+        trap_ne * p0 * foe_ps * foe_can_esc * foe_stall,
+        trap_ne * p0 * foe_ps * foe_can_esc * my_dmg_low,
+        trap_ne * p0 * foe_ps * foe_can_esc * my_dmg_hi,
+        (p1 + 0.75 * p2) * no_bench,
+        e_me[0] * p_any * has_esc_move,
+        e_me[1],
+    ]
+}
+
+/// Fast-path 0-ULP antisymmetric 15-rule mechanical Perish/Trap/Protect/Encore logit patch.
+/// Returns exact `0.0` in `< 1 ns` on ordinary boards where neither active mon is trapped,
+/// Encored, or under Perish Song.
+#[inline]
+pub fn eval_cf_perish_patch_logit(
+    cb: &CompactBattle,
+    table: &MatchTable,
+    x0: &[f32; CF_VALUE_SIDE_DIM],
+    x1: &[f32; CF_VALUE_SIDE_DIM],
+) -> f32 {
+    let a0 = &cb.mons[(cb.sides[0].active_idx as usize).min(2)];
+    let a1 = &cb.mons[3 + (cb.sides[1].active_idx as usize).min(2)];
+    const MASK: u16 = vol_bit::PERISH_SONG | vol_bit::ENCORE | vol_bit::TRAPPED_OR_LOCKED;
+    if ((a0.vol_flags | a1.vol_flags) & MASK) == 0
+        && !a0.partially_trapped()
+        && !a1.partially_trapped()
+    {
+        return 0.0;
+    }
+    let e0 = active_perish_extra_side(cb, table, 0);
+    let e1 = active_perish_extra_side(cb, table, 1);
+    let r0 = perish_rules_side(x0, x1, &e0, &e1);
+    let r1 = perish_rules_side(x1, x0, &e1, &e0);
+    let mut z = 0.0f32;
+    for k in 0..CF_V_PERISH_RULE_DIM {
+        z += CF_V_W_PERISH[k] * (r0[k] - r1[k]);
     }
     z
 }
 
-/// Evaluate embedded Direct Raw-Board Siamese `CF-V_net` (`192 -> 128 -> 64 -> 1`, 0-ULP antisymmetry).
+/// Evaluate embedded Direct Raw-Board `CF-V_net v4` (`Lin192 + 48 -> 24` Siamese residual
+/// + 15-rule `V_perish`, exact 0-ULP antisymmetry).
 /// Preserves exact terminals, `n0 + n1 <= 3` `EvalBlindspot + linear.rs`, and outer `relay.rs` lift.
 #[inline]
 pub fn evaluate_cf_value(
@@ -1587,7 +1733,8 @@ pub fn evaluate_cf_value(
     }
 
     let (x0, x1) = extract_raw_value_features(cb, table, cache);
-    let z = eval_cf_value_logit_from_features(&x0, &x1);
+    let z = eval_cf_value_logit_from_features(&x0, &x1)
+        + eval_cf_perish_patch_logit(cb, table, &x0, &x1);
 
     let z64 = (f64::from(z) / leaf_temp.max(0.1)).clamp(-20.0, 20.0);
     let v_base = 1.0 / (1.0 + (-z64).exp());
@@ -1746,6 +1893,67 @@ mod tests {
         b.choose(dex, 0, pk(p1.len())).unwrap();
         b.choose(dex, 1, pk(p2.len())).unwrap();
         b
+    }
+
+    #[test]
+    fn adversarial_perish_encore_blocks_baton_pass_escape() {
+        let dex = conformance::load_dex();
+        let team = vec![
+            mk("Umbreon", 50, "", &["Tackle", "Baton Pass"]),
+            mk("Snorlax", 50, "", &["Body Slam"]),
+        ];
+        let foe = vec![
+            mk("Misdreavus", 50, "", &["Mean Look", "Perish Song"]),
+            mk("Zapdos", 50, "", &["Thunderbolt"]),
+        ];
+        let (table, mut cb) = CompactBattle::from_battle(&start_b(&dex, &team, &foe), &dex);
+        cb.mons[0].vol_flags |= vol_bit::TRAPPED_OR_LOCKED | vol_bit::ENCORE;
+        cb.mons[0].set_encore_slot(0);
+        let mut actions = [0; 7];
+        let n = cb.legal_actions(&table, 0, &mut actions);
+        assert_eq!(&actions[..n], &[0], "only the encored move is legal");
+        let extra = active_perish_extra_side(&cb, &table, 0);
+        assert_eq!(extra[14], 1.0, "an inaccessible Baton Pass cannot escape the trap");
+    }
+
+    #[test]
+    fn adversarial_perish_encore_blocks_protect_stall() {
+        let dex = conformance::load_dex();
+        let team = vec![
+            mk("Umbreon", 50, "", &["Tackle", "Protect"]),
+            mk("Snorlax", 50, "", &["Body Slam"]),
+        ];
+        let foe = vec![
+            mk("Misdreavus", 50, "", &["Perish Song"]),
+            mk("Zapdos", 50, "", &["Thunderbolt"]),
+        ];
+        let (table, mut cb) = CompactBattle::from_battle(&start_b(&dex, &team, &foe), &dex);
+        cb.mons[0].vol_flags |= vol_bit::ENCORE;
+        cb.mons[0].set_encore_slot(0);
+        let mut actions = [0; 7];
+        let n = cb.legal_actions(&table, 0, &mut actions);
+        assert!(!actions[..n].contains(&1), "Protect is blocked by Encore");
+        let extra = active_perish_extra_side(&cb, &table, 0);
+        assert_eq!(extra[15], 0.0, "an inaccessible Protect cannot stall");
+    }
+
+    #[test]
+    fn adversarial_value_logit_is_exactly_antisymmetric() {
+        let mut state = 17u32;
+        for _ in 0..128 {
+            let mut x = [0.0; CF_VALUE_SIDE_DIM];
+            let mut y = [0.0; CF_VALUE_SIDE_DIM];
+            for k in 0..CF_VALUE_SIDE_DIM {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                x[k] = (state >> 16) as f32 / 65535.0;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                y[k] = (state >> 16) as f32 / 65535.0;
+            }
+            let xy = eval_cf_value_logit_from_features(&x, &y);
+            let yx = eval_cf_value_logit_from_features(&y, &x);
+            assert_eq!(xy.to_bits(), (-yx).to_bits());
+            assert_eq!(eval_cf_value_logit_from_features(&x, &x), 0.0);
+        }
     }
 
     #[test]
