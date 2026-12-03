@@ -189,10 +189,25 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
 }
 
 pub fn run_with_hooks<S, F>(
-    mut args: CastleArgs,
+    args: CastleArgs,
     is_shutdown: S,
     on_entry: F,
 ) -> Result<(), String>
+where
+    S: Fn() -> bool,
+    F: FnMut(&str, Option<&str>, &str),
+{
+    run_with_outcome_hooks(args, is_shutdown, on_entry).map(|_| ())
+}
+
+/// Like [`run_with_hooks`], returning the final game's outcome tag
+/// (e.g. `"WIN"`, `"LOSE"`, `"DRAW"`, `"END"`, `"TIMEOUT"`, `"OCCUPIED"`,
+/// `"FAILED"`, `"ERROR"`, `"ABORTED"`) if at least one game ran.
+pub fn run_with_outcome_hooks<S, F>(
+    mut args: CastleArgs,
+    is_shutdown: S,
+    on_entry: F,
+) -> Result<Option<String>, String>
 where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
@@ -217,6 +232,21 @@ where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
 {
+    run_with_transport_outcome(args, transport, is_shutdown, on_entry).map(|_| ())
+}
+
+/// Like [`run_with_transport`], returning the final game's outcome tag.
+pub fn run_with_transport_outcome<T, S, F>(
+    args: CastleArgs,
+    transport: &mut T,
+    is_shutdown: S,
+    on_entry: F,
+) -> Result<Option<String>, String>
+where
+    T: CastleTransport,
+    S: Fn() -> bool,
+    F: FnMut(&str, Option<&str>, &str),
+{
     run_loop(args, is_shutdown, on_entry, |ctx, game_idx, team, pd0, session, on_entry| {
         play_one_game(ctx, transport, game_idx, team, pd0, session, on_entry)
     })
@@ -227,7 +257,7 @@ fn run_loop<S, F, P>(
     is_shutdown: S,
     mut on_entry: F,
     mut play_game: P,
-) -> Result<(), String>
+) -> Result<Option<String>, String>
 where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
@@ -318,6 +348,7 @@ where
     let mut wins = 0u64;
     let mut losses = 0u64;
     let mut draws = 0u64;
+    let mut last_outcome: Option<String> = None;
 
     loop {
         if is_shutdown() {
@@ -385,6 +416,7 @@ where
             "DRAW" => draws += 1,
             _ => {}
         }
+        last_outcome = Some(summary.outcome);
 
         if is_shutdown() || (args.games > 0 && game_idx >= args.games) {
             break;
@@ -398,7 +430,7 @@ where
         &args,
         &format!("session done: games={game_idx} W={wins} L={losses} D={draws}"),
     );
-    Ok(())
+    Ok(last_outcome)
 }
 
 struct GameCtx<'a> {

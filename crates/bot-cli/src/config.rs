@@ -17,6 +17,7 @@ pub const DEFAULT_PBS_NAME: &str = "NC2000Bot";
 pub const DEFAULT_PBS_PASS: &str = "nc2000pass";
 pub const DEFAULT_PBS_MSG: &str = "よろしくお願いします";
 pub const DEFAULT_GREET_TEXT: &str = "よろしくお願いします";
+pub const DEFAULT_REFUGE_URL: &str = "https://puniu3.github.io/nc2000-engine/";
 pub const DEFAULT_HOST_TIMEOUT_SEC: u64 = 240;
 
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"{
@@ -43,6 +44,7 @@ pub struct DiscordConfig {
     pub pbs_pass: String,
     pub pbs_msg: String,
     pub greet_text: String,
+    pub refuge_url: String,
     pub host_timeout_sec: u64,
     pub team_dir: Option<PathBuf>,
 }
@@ -360,6 +362,13 @@ fn parse_discord_section(root: &Map<String, Value>, base_dir: &Path) -> Option<D
     ])
     .unwrap_or_else(|| DEFAULT_GREET_TEXT.to_string());
 
+    let refuge_url = first_non_empty(&[
+        env_non_empty("NC2000_REFUGE_URL"),
+        env_non_empty("REFUGE_URL"),
+        get_disc_str(&["refuge_url", "refugeUrl"]),
+    ])
+    .unwrap_or_else(|| DEFAULT_REFUGE_URL.to_string());
+
     let host_timeout_sec = env_non_empty("HOST_TIMEOUT_SEC")
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
@@ -383,6 +392,7 @@ fn parse_discord_section(root: &Map<String, Value>, base_dir: &Path) -> Option<D
         pbs_pass,
         pbs_msg,
         greet_text,
+        refuge_url,
         host_timeout_sec,
         team_dir,
     })

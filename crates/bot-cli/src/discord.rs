@@ -83,6 +83,65 @@ pub fn room_title_link(room: &str) -> String {
     }
 }
 
+/// Reasons a Discord challenge mention or active Castle match triggers a Refuge
+/// fallback reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefugeFallbackKind {
+    Draining,
+    MatchBusy,
+    RoomUnavailable,
+    MidMatchError,
+}
+
+/// Outcome of a Castle match run for post-run Discord follow-up decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostRunOutcome<'a> {
+    Completed(Option<&'a str>),
+    Error,
+    Panicked,
+}
+
+/// Format a minimal Japanese fallback message directing the user to the Refuge.
+pub fn format_refuge_fallback(kind: RefugeFallbackKind, refuge_url: &str) -> String {
+    let lead = match kind {
+        RefugeFallbackKind::Draining => "アップデート準備中です。避難所をご利用ください。",
+        RefugeFallbackKind::MatchBusy => "現在対戦中です。避難所をご利用ください。",
+        RefugeFallbackKind::RoomUnavailable => "現在部屋が利用できません。避難所をご利用ください。",
+        RefugeFallbackKind::MidMatchError => "対戦中にエラーが発生しました。避難所をご利用ください。",
+    };
+    let url = refuge_url.trim();
+    if url.is_empty() {
+        lead.to_string()
+    } else {
+        format!("{lead}\n{url}")
+    }
+}
+
+/// Decide whether a post-run fallback reply should be posted after
+/// `castle::run_with_outcome_hooks` exits.
+pub fn post_run_fallback_kind(
+    replied: bool,
+    entry_succeeded: bool,
+    is_shutdown: bool,
+    outcome: PostRunOutcome<'_>,
+) -> Option<RefugeFallbackKind> {
+    if is_shutdown {
+        return None;
+    }
+    if !replied {
+        return Some(RefugeFallbackKind::RoomUnavailable);
+    }
+    if !entry_succeeded {
+        return None;
+    }
+    match outcome {
+        PostRunOutcome::Completed(Some("ERROR"))
+        | PostRunOutcome::Error
+        | PostRunOutcome::Panicked => Some(RefugeFallbackKind::MidMatchError),
+        PostRunOutcome::Completed(_) => None,
+    }
+}
+
 /// Returns `true` when `role` is the Discord-managed integration role owned
 /// exclusively by `bot_user_id` (`tags.bot_id == bot_user_id`).
 pub fn is_bot_managed_role(role: &Value, bot_user_id: &str) -> bool {
@@ -446,7 +505,7 @@ fn spawn_bounded_reply(
     inflight: &Arc<AtomicUsize>,
     token: String,
     channel_id: String,
-    text: &'static str,
+    text: String,
     reply_id: Option<String>,
     control: ServiceControl,
 ) {
@@ -466,7 +525,7 @@ fn spawn_bounded_reply(
                 }
             }
             let _g = Guard(counter);
-            send_channel_message(&token, &channel_id, text, reply_id.as_deref(), &control);
+            send_channel_message(&token, &channel_id, &text, reply_id.as_deref(), &control);
         })
         .map_err(|_| {
             inflight.fetch_sub(1, Ordering::SeqCst);
@@ -932,11 +991,12 @@ fn handle_message_create(
     let match_guard = control.enter_match();
     if control.is_draining() {
         drop(match_guard);
+        log_line("refuge_fallback=draining");
         spawn_bounded_reply(
             inflight_replies,
             cfg.token.clone(),
             cfg.channel_id.clone(),
-            "アップデート準備中です。数十秒後にまたお声がけください！",
+            format_refuge_fallback(RefugeFallbackKind::Draining, &cfg.refuge_url),
             reply_id,
             control.clone(),
         );
@@ -948,11 +1008,12 @@ fn handle_message_create(
         .is_err()
     {
         drop(match_guard);
+        log_line("refuge_fallback=match_busy");
         spawn_bounded_reply(
             inflight_replies,
             cfg.token.clone(),
             cfg.channel_id.clone(),
-            "現在対戦中です。終了後にまたお声がけください！",
+            format_refuge_fallback(RefugeFallbackKind::MatchBusy, &cfg.refuge_url),
             reply_id,
             control.clone(),
         );
@@ -1012,9 +1073,10 @@ fn handle_message_create(
             };
 
             let mut replied = false;
+            let mut entry_succeeded = false;
             let shutdown_ctrl = ctrl_clone.clone();
             let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                castle::run_with_hooks(
+                castle::run_with_outcome_hooks(
                     args,
                     move || shutdown_ctrl.is_shutdown(),
                     |status, reason, room_url| {
@@ -1022,14 +1084,22 @@ fn handle_message_create(
                             return;
                         }
                         replied = true;
-                        log_line(&format!(
-                            "Castle entry_status={status} reason={}",
-                            reason.unwrap_or("none")
-                        ));
                         let text = if status == "success" {
+                            entry_succeeded = true;
+                            log_line(&format!(
+                                "Castle entry_status={status} reason={}",
+                                reason.unwrap_or("none")
+                            ));
                             format!("{}\n{}", cfg_clone.greet_text, room_title_link(room_url))
                         } else {
-                            "現在部屋が利用できません".to_string()
+                            log_line(&format!(
+                                "Castle entry_status={status} reason={} refuge_fallback=room_unavailable",
+                                reason.unwrap_or("none")
+                            ));
+                            format_refuge_fallback(
+                                RefugeFallbackKind::RoomUnavailable,
+                                &cfg_clone.refuge_url,
+                            )
                         };
                         send_channel_message(
                             &cfg_clone.token,
@@ -1042,17 +1112,39 @@ fn handle_message_create(
                 )
             }));
 
-            match run_outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => log_line(&format!("Castle match error: {err}")),
-                Err(_) => log_line("Castle match panicked (isolated cleanly)"),
-            }
+            let (post_outcome, trigger) = match &run_outcome {
+                Ok(Ok(outcome)) => (
+                    PostRunOutcome::Completed(outcome.as_deref()),
+                    outcome.as_deref().unwrap_or("none"),
+                ),
+                Ok(Err(err)) => {
+                    log_line(&format!("Castle match error: {err}"));
+                    (PostRunOutcome::Error, "err")
+                }
+                Err(_) => {
+                    log_line("Castle match panicked (isolated cleanly)");
+                    (PostRunOutcome::Panicked, "panic")
+                }
+            };
 
-            if !replied && !ctrl_clone.is_shutdown() {
+            if let Some(kind) = post_run_fallback_kind(
+                replied,
+                entry_succeeded,
+                ctrl_clone.is_shutdown(),
+                post_outcome,
+            ) {
+                let tag = match kind {
+                    RefugeFallbackKind::MidMatchError => "mid_match_error",
+                    RefugeFallbackKind::RoomUnavailable => "room_unavailable",
+                    RefugeFallbackKind::Draining => "draining",
+                    RefugeFallbackKind::MatchBusy => "match_busy",
+                };
+                log_line(&format!("refuge_fallback={tag} trigger={trigger}"));
+                let text = format_refuge_fallback(kind, &cfg_clone.refuge_url);
                 send_channel_message(
                     &cfg_clone.token,
                     &cfg_clone.channel_id,
-                    "現在部屋が利用できません",
+                    &text,
                     reply_id.as_deref(),
                     &ctrl_clone,
                 );
@@ -1084,6 +1176,7 @@ mod role_lookup_tests {
             pbs_pass: String::new(),
             pbs_msg: String::new(),
             greet_text: String::new(),
+            refuge_url: String::new(),
             host_timeout_sec: 0,
             team_dir: None,
         };
