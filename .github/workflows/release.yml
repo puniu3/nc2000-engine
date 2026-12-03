@@ -8,13 +8,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name to create/publish (e.g. bot-policy-v7-r2)'
-        required: true
+        description: 'Release tag name to create/publish (required when publish=true, e.g. bot-policy-v8-r6)'
+        required: false
         type: string
       ref:
         description: 'Git ref/commit to build (defaults to current workflow ref)'
         required: false
         type: string
+      publish:
+        description: 'Publish GitHub Release as latest after verification passes (set false for build+verify dry run)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -30,6 +35,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Validate workflow_dispatch inputs
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.tag == '' }}
+        run: |
+          echo "error: 'tag' input is required when publish=true" >&2
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -45,18 +56,19 @@ jobs:
       - name: Run full workspace tests
         run: cargo test --locked --workspace --lib --tests
 
-  release:
-    name: Build Static Musl Binary & Publish Release
+  build:
+    name: Build Static Musl Binary
     needs: test
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -72,31 +84,92 @@ jobs:
       - name: Build static x86_64-unknown-linux-musl release
         run: bash tools/build-bot-release.sh
 
-      - name: Verify live execution & self-test on Linux
+      - name: Upload built release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nc2000-bot-dist
+          path: dist/nc2000-bot-linux-x86_64-musl
+          retention-days: 1
+          if-no-files-found: error
+
+  verify:
+    name: Verify Release Binary (Clean Container & Self-Update E2E)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout verification script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Download built release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: nc2000-bot-dist
+          path: dist/nc2000-bot-linux-x86_64-musl
+
+      - name: Verify static binary in clean Alpine container & offline self-update E2E
         run: |
           BIN="dist/nc2000-bot-linux-x86_64-musl/nc2000-bot"
+          chmod 0755 "$BIN"
           file "$BIN"
           ldd "$BIN" 2>&1 || true
-          "$BIN" --version
-          "$BIN" --internal-selftest 256
-          (cd dist/nc2000-bot-linux-x86_64-musl && sha256sum -c SHA256SUMS)
+          python3 tools/verify-bot-release.py \
+            --dist-dir dist/nc2000-bot-linux-x86_64-musl \
+            --container-image alpine:3.21 \
+            --log-file /tmp/nc2000-verify-bot-release.log
+
+      - name: Print verification trace on failure
+        if: failure()
+        run: cat /tmp/nc2000-verify-bot-release.log 2>/dev/null || true
+
+  publish:
+    name: Publish Atomic GitHub Release
+    needs: [build, verify]
+    if: ${{ github.event_name == 'push' || inputs.publish == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: nc2000-bot-dist
+          path: dist/nc2000-bot-linux-x86_64-musl
 
       - name: Publish atomic GitHub Release (draft -> upload -> latest)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
           if [ -z "$TAG" ]; then
             echo "error: empty release tag" >&2
             exit 1
           fi
+
+          OUT="dist/nc2000-bot-linux-x86_64-musl"
+          chmod 0755 "$OUT/nc2000-bot"
+          (cd "$OUT" && sha256sum -c SHA256SUMS)
+
           if ! git rev-parse "$TAG" >/dev/null 2>&1; then
             git tag "$TAG"
             git push origin "$TAG"
           fi
 
-          OUT="dist/nc2000-bot-linux-x86_64-musl"
           NOTES_FILE="docs/BOT-BINARY-BOUNDARY.md"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
