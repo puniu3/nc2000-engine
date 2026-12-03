@@ -450,6 +450,7 @@ pub(crate) fn format_learnsets() -> &'static Learnsets {
 
 /// One pool team as an imputation source: reference mons aligned to the
 /// opponent's roster slots (`None` = preview-inconsistent).
+#[derive(Clone)]
 struct Candidate {
     id: String,
     /// `Some` only for a positive finite weight from a weighted prior.
@@ -839,21 +840,74 @@ impl LoadoutDraw {
     }
 }
 
+/// Default prior probability `P(same team | same opponent & same preview shell)`
+/// when a rematch observer from the previous match is installed.
+pub const DEFAULT_REMATCH_SAME_PROB: f64 = 0.75;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TeamPlanPick {
     Pool(usize),
     FallbackCand(usize),
     FallbackDefault,
+    RematchPool(usize),
+    RematchFallbackCand(usize),
+    RematchFallbackDefault,
 }
 
 impl TeamPlanPick {
     #[inline]
     pub(crate) fn pool_index(self) -> Option<usize> {
         match self {
-            TeamPlanPick::Pool(idx) => Some(idx),
-            TeamPlanPick::FallbackCand(_) | TeamPlanPick::FallbackDefault => None,
+            TeamPlanPick::Pool(idx) | TeamPlanPick::RematchPool(idx) => Some(idx),
+            TeamPlanPick::FallbackCand(_)
+            | TeamPlanPick::FallbackDefault
+            | TeamPlanPick::RematchFallbackCand(_)
+            | TeamPlanPick::RematchFallbackDefault => None,
         }
     }
+
+    #[inline]
+    fn is_rematch(self) -> bool {
+        matches!(
+            self,
+            TeamPlanPick::RematchPool(_)
+                | TeamPlanPick::RematchFallbackCand(_)
+                | TeamPlanPick::RematchFallbackDefault
+        )
+    }
+
+    #[inline]
+    fn into_rematch(self) -> Self {
+        match self {
+            TeamPlanPick::Pool(i) | TeamPlanPick::RematchPool(i) => TeamPlanPick::RematchPool(i),
+            TeamPlanPick::FallbackCand(i) | TeamPlanPick::RematchFallbackCand(i) => {
+                TeamPlanPick::RematchFallbackCand(i)
+            }
+            TeamPlanPick::FallbackDefault | TeamPlanPick::RematchFallbackDefault => {
+                TeamPlanPick::RematchFallbackDefault
+            }
+        }
+    }
+
+    #[inline]
+    fn as_base(self) -> Self {
+        match self {
+            TeamPlanPick::Pool(i) | TeamPlanPick::RematchPool(i) => TeamPlanPick::Pool(i),
+            TeamPlanPick::FallbackCand(i) | TeamPlanPick::RematchFallbackCand(i) => {
+                TeamPlanPick::FallbackCand(i)
+            }
+            TeamPlanPick::FallbackDefault | TeamPlanPick::RematchFallbackDefault => {
+                TeamPlanPick::FallbackDefault
+            }
+        }
+    }
+}
+
+struct RematchHypothesis {
+    prev_obs: Arc<Observer>,
+    same_prob: f64,
+    child: Option<Belief>,
+    active: bool,
 }
 
 fn systematic_resample_indices(weights: &[f64], k: usize, rng: &mut SplitMix64) -> Vec<usize> {
@@ -931,17 +985,25 @@ pub struct Belief {
     fallback_policy: FallbackPolicy,
     /// M18: the community belief prior, when the owner loaded one.
     prior: Option<Arc<BeliefPrior>>,
-    pick_draws: Option<(u64, Vec<Option<PickDistribution>>)>,
+    pick_draws: Option<(u64, Arc<Vec<Option<PickDistribution>>>)>,
     prior_governed_slots: Vec<bool>,
     fallback_lead_weights: Option<[f64; 6]>,
     loadout_draws: Option<Vec<Option<LoadoutDraw>>>,
     fallback_cands: Option<FallbackCandPool>,
     synced: Option<u64>,
+    /// Optional two-hypothesis Bayesian rematch mixture (`S` = same team as
+    /// prior match with probability `same_prob`, `¬S` = independent draw).
+    rematch: Option<Box<RematchHypothesis>>,
 }
 
 impl Belief {
     pub(crate) fn set_hp_observations(&mut self, hp: Vec<(i32, i32)>) {
         self.hp_observations = Some(hp);
+        if let Some(rm) = self.rematch.as_mut() {
+            if let Some(child) = rm.child.as_mut() {
+                child.hp_observations = self.hp_observations.clone();
+            }
+        }
     }
     /// Build the candidate set and apply the preview filter. Call at team
     /// preview, right after `Observer::new`.
@@ -988,6 +1050,7 @@ impl Belief {
             loadout_draws: None,
             fallback_cands: None,
             synced: None,
+            rematch: None,
         };
         b.refilter(dex, obs);
         b
@@ -1072,6 +1135,7 @@ impl Belief {
             loadout_draws: None,
             fallback_cands: None,
             synced: Some(obs.revision()),
+            rematch: None,
         })
     }
 
@@ -1117,6 +1181,7 @@ impl Belief {
             loadout_draws: None,
             fallback_cands: None,
             synced: Some(obs.revision()),
+            rematch: None,
         })
     }
 
@@ -1163,6 +1228,7 @@ impl Belief {
             loadout_draws: None,
             fallback_cands: None,
             synced: Some(obs.revision()),
+            rematch: None,
         }
     }
 
@@ -1195,7 +1261,102 @@ impl Belief {
             return Ok(());
         }
         self.refilter(dex, obs);
+        self.sync_rematch(dex, obs);
         Ok(())
+    }
+
+    /// Install a prior-match opponent observer for two-hypothesis rematch
+    /// Bayesian inference:
+    /// - Hypothesis `S` (weight `same_prob`): same team as `prev_obs`
+    ///   (`merge_prior_match(cur_obs, prev_obs)`). Automatically refuted and
+    ///   dropped to weight 0 on any shell mismatch or in-match contradiction.
+    /// - Hypothesis `¬S` (weight `1 - same_prob`): independent draw from
+    ///   current-match observations only.
+    ///
+    /// Inert on pinned beliefs, empty `prev_obs`, or non-positive `same_prob`.
+    pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>, same_prob: f64) {
+        if self.pinned
+            || !same_prob.is_finite()
+            || same_prob <= 0.0
+            || !prev_obs.has_set_evidence()
+        {
+            self.rematch = None;
+            return;
+        }
+        self.rematch = Some(Box::new(RematchHypothesis {
+            prev_obs,
+            same_prob: same_prob.clamp(0.0, 1.0),
+            child: None,
+            active: false,
+        }));
+        self.synced = None;
+    }
+
+    pub fn clear_rematch_observer(&mut self) {
+        self.rematch = None;
+    }
+
+    pub fn rematch_active(&self) -> bool {
+        self.active_rematch().is_some()
+    }
+
+    pub fn rematch_same_prob(&self) -> f64 {
+        self.active_rematch().map_or(0.0, |(_, p)| p)
+    }
+
+    fn active_rematch(&self) -> Option<(&Belief, f64)> {
+        if self.pinned {
+            return None;
+        }
+        let rm = self.rematch.as_deref()?;
+        if !rm.active || !(rm.same_prob > 0.0) {
+            return None;
+        }
+        let child = rm.child.as_ref()?;
+        Some((child, rm.same_prob))
+    }
+
+    fn sync_rematch(&mut self, dex: &Dex, obs: &Observer) {
+        if self.pinned {
+            if let Some(rm) = self.rematch.as_mut() {
+                rm.active = false;
+                rm.child = None;
+            }
+            return;
+        }
+        let Some(mut rm) = self.rematch.take() else {
+            return;
+        };
+        if let Some(merged) = obs.merge_prior_match(dex, &rm.prev_obs) {
+            let mut child = rm.child.take().unwrap_or_else(|| Belief {
+                ruleset: self.ruleset,
+                hp_observations: self.hp_observations.clone(),
+                cands: self.cands.clone(),
+                alive: Vec::new(),
+                fallback: None,
+                fallback_visible: None,
+                pinned: false,
+                fallback_policy: self.fallback_policy,
+                prior: self.prior.clone(),
+                pick_draws: self.pick_draws.clone(),
+                prior_governed_slots: Vec::new(),
+                fallback_lead_weights: None,
+                loadout_draws: None,
+                fallback_cands: None,
+                synced: None,
+                rematch: None,
+            });
+            child.hp_observations = self.hp_observations.clone();
+            child.prior = self.prior.clone();
+            child.pick_draws = self.pick_draws.clone();
+            child.refilter(dex, &merged);
+            rm.child = Some(child);
+            rm.active = true;
+        } else {
+            rm.child = None;
+            rm.active = false;
+        }
+        self.rematch = Some(rm);
     }
 
     /// Pool indices of the consistent candidates (empty ⇔ fallback mode).
@@ -1229,12 +1390,17 @@ impl Belief {
     /// Takes effect at the next `sync` (the draw plans are built with the
     /// fallback roster, which is the only place the reveals are known).
     pub fn set_prior(&mut self, prior: Arc<BeliefPrior>) {
-        self.prior = Some(prior);
+        self.prior = Some(prior.clone());
         self.prior_governed_slots.clear();
         self.fallback_lead_weights = None;
         self.loadout_draws = None;
         self.fallback_cands = None;
         self.synced = None;
+        if let Some(rm) = self.rematch.as_mut() {
+            if let Some(child) = rm.child.as_mut() {
+                child.set_prior(prior);
+            }
+        }
     }
 
     fn active_prior(&self) -> Option<&BeliefPrior> {
@@ -1265,11 +1431,21 @@ impl Belief {
         let plans = self.cands.iter().map(|candidate| {
             prior.condition(&candidate.id, own_preview, obs.opp(), &roster, appeared)
         }).collect();
-        self.pick_draws = Some((obs.revision(), plans));
+        self.pick_draws = Some((obs.revision(), Arc::new(plans)));
+        if let Some(rm) = self.rematch.as_mut() {
+            if let Some(child) = rm.child.as_mut() {
+                child.pick_draws = self.pick_draws.clone();
+            }
+        }
     }
 
     pub fn clear_pick_draws(&mut self) {
         self.pick_draws = None;
+        if let Some(rm) = self.rematch.as_mut() {
+            if let Some(child) = rm.child.as_mut() {
+                child.pick_draws = None;
+            }
+        }
     }
 
     /// Condition a pinned (open-sheet) belief's hidden bench sampling on a
@@ -1298,7 +1474,7 @@ impl Belief {
             })
             .collect();
         if dist.is_some() {
-            self.pick_draws = Some((obs.revision(), plans));
+            self.pick_draws = Some((obs.revision(), Arc::new(plans)));
         } else {
             self.pick_draws = None;
         }
@@ -1458,7 +1634,12 @@ impl Belief {
         opp_canon: &[(usize, [u8; 3])],
         opp_order_matters: bool,
     ) -> Option<Vec<f64>> {
-        let legal_probs = self.preview_prior_probs(plan_pick.pool_index(), obs, opp_legal)?;
+        let source = if plan_pick.is_rematch() {
+            self.active_rematch().map_or(self, |(child, _)| child)
+        } else {
+            self
+        };
+        let legal_probs = source.preview_prior_probs(plan_pick.pool_index(), obs, opp_legal)?;
         if opp_canon.is_empty() {
             return None;
         }
@@ -1563,9 +1744,86 @@ impl Belief {
         self.alive.last().copied()
     }
 
+    fn base_world_distribution(&self) -> Vec<(TeamPlanPick, f64)> {
+        if !self.alive.is_empty() {
+            let mut items: Vec<(TeamPlanPick, f64)> = self
+                .alive
+                .iter()
+                .map(|&i| (TeamPlanPick::Pool(i), self.cands[i].weight.unwrap_or(1.0).max(0.0)))
+                .collect();
+            let sum: f64 = items.iter().map(|&(_, w)| w).sum();
+            if sum <= 0.0 {
+                let u = 1.0 / (items.len() as f64);
+                for (_, w) in &mut items {
+                    *w = u;
+                }
+            } else {
+                for (_, w) in &mut items {
+                    *w /= sum;
+                }
+            }
+            return items;
+        }
+        if !self.pinned {
+            if let Some(pool) = &self.fallback_cands {
+                if !pool.entries.is_empty() {
+                    let mut items: Vec<(TeamPlanPick, f64)> = pool
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &(_, w))| (TeamPlanPick::FallbackCand(idx), w.max(0.0)))
+                        .collect();
+                    let sum: f64 = items.iter().map(|&(_, w)| w).sum();
+                    if sum <= 0.0 {
+                        let u = 1.0 / (items.len() as f64);
+                        for (_, w) in &mut items {
+                            *w = u;
+                        }
+                    } else {
+                        for (_, w) in &mut items {
+                            *w /= sum;
+                        }
+                    }
+                    return items;
+                }
+            }
+        }
+        vec![(TeamPlanPick::FallbackDefault, 1.0)]
+    }
+
+    fn mixed_world_distribution(&self) -> Option<Vec<(TeamPlanPick, f64)>> {
+        let (child, p_same) = self.active_rematch()?;
+        let p_diff = (1.0 - p_same).max(0.0);
+        let mut combined = Vec::new();
+        if p_same > 0.0 {
+            for (pick, w) in child.base_world_distribution() {
+                let sw = w * p_same;
+                if sw > 0.0 {
+                    combined.push((pick.into_rematch(), sw));
+                }
+            }
+        }
+        if p_diff > 0.0 {
+            for (pick, w) in self.base_world_distribution() {
+                let sw = w * p_diff;
+                if sw > 0.0 {
+                    combined.push((pick, sw));
+                }
+            }
+        }
+        (!combined.is_empty()).then_some(combined)
+    }
+
     pub(crate) fn root_sampling_plan(&self, k: usize, rng: &mut SplitMix64) -> Vec<TeamPlanPick> {
         if k == 0 {
             return Vec::new();
+        }
+        if let Some(combined) = self.mixed_world_distribution() {
+            let weights: Vec<f64> = combined.iter().map(|&(_, w)| w).collect();
+            return systematic_resample_indices(&weights, k, rng)
+                .into_iter()
+                .map(|pos| combined[pos].0)
+                .collect();
         }
         if !self.alive.is_empty() {
             let weights: Vec<f64> = self
@@ -1600,6 +1858,22 @@ impl Belief {
         rng: &mut SplitMix64,
     ) -> Vec<(TeamPlanPick, f64)> {
         let cap = max_worlds.max(1);
+        if let Some(combined) = self.mixed_world_distribution() {
+            if combined.len() <= cap {
+                return combined;
+            }
+            let plan = self.root_sampling_plan(cap, rng);
+            let mut merged: Vec<(TeamPlanPick, f64)> = Vec::with_capacity(cap);
+            let step = 1.0 / (plan.len() as f64);
+            for p in plan {
+                if let Some((_, w)) = merged.iter_mut().find(|(k, _)| *k == p) {
+                    *w += step;
+                } else {
+                    merged.push((p, step));
+                }
+            }
+            return merged;
+        }
         if !self.alive.is_empty() {
             let mut items: Vec<(TeamPlanPick, f64)> = self
                 .alive
@@ -1720,6 +1994,11 @@ impl Belief {
         obs: &Observer,
         rng: &mut SplitMix64,
     ) -> Battle {
+        if let Some((child, p_same)) = self.active_rematch() {
+            if rng.next_f64() < p_same {
+                return child.determinize_with(dex, battle, obs, child.sample(rng), rng);
+            }
+        }
         self.determinize_with(dex, battle, obs, self.sample(rng), rng)
     }
 
@@ -1771,6 +2050,14 @@ impl Belief {
         plan_pick: TeamPlanPick,
         rng: &mut SplitMix64,
     ) {
+        if plan_pick.is_rematch() {
+            if let Some((child, _)) = self.active_rematch() {
+                child.determinize_in_place_planned(dex, out, obs, plan_pick.as_base(), rng);
+                return;
+            }
+            self.determinize_in_place_planned(dex, out, obs, plan_pick.as_base(), rng);
+            return;
+        }
         match plan_pick {
             TeamPlanPick::Pool(i) => {
                 let refs = self.cands[i]
@@ -1789,7 +2076,11 @@ impl Belief {
                 let refs = &self.fallback_cands.as_ref().unwrap().entries[idx].0;
                 self.determinize_with_refs_in_place(dex, out, obs, None, refs, rng);
             }
-            TeamPlanPick::FallbackCand(_) | TeamPlanPick::FallbackDefault => {
+            TeamPlanPick::FallbackCand(_)
+            | TeamPlanPick::FallbackDefault
+            | TeamPlanPick::RematchPool(_)
+            | TeamPlanPick::RematchFallbackCand(_)
+            | TeamPlanPick::RematchFallbackDefault => {
                 self.determinize_in_place(dex, out, obs, None, rng);
             }
         }
@@ -2544,6 +2835,12 @@ impl Belief {
         opp: usize,
         rng: &mut SplitMix64,
     ) -> Option<u64> {
+        if plan_pick.is_rematch() {
+            if let Some((child, _)) = self.active_rematch() {
+                return child.predict_plan_draws(plan_pick.as_base(), battle, opp, rng);
+            }
+            return self.predict_plan_draws(plan_pick.as_base(), battle, opp, rng);
+        }
         match plan_pick {
             TeamPlanPick::Pool(_) => Some(0),
             TeamPlanPick::FallbackCand(idx)
@@ -2555,7 +2852,11 @@ impl Belief {
             {
                 Some((idx as u64) + 1)
             }
-            TeamPlanPick::FallbackCand(_) | TeamPlanPick::FallbackDefault => {
+            TeamPlanPick::FallbackCand(_)
+            | TeamPlanPick::FallbackDefault
+            | TeamPlanPick::RematchPool(_)
+            | TeamPlanPick::RematchFallbackCand(_)
+            | TeamPlanPick::RematchFallbackDefault => {
                 self.predict_fallback_draws(None, battle, opp, rng)
             }
         }
@@ -5762,6 +6063,7 @@ mod fallback_tests {
             loadout_draws: None,
             fallback_cands: None,
             synced: None,
+            rematch: None,
         }
     }
 
@@ -7939,5 +8241,107 @@ mod fallback_tests {
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "preview must be deterministic");
         let sum: f64 = a.iter().map(|(_, w)| w).sum();
         assert!((sum - 1.0).abs() < 1e-9, "in-pool weights must normalize, got {sum}");
+    }
+
+    /// Two-hypothesis rematch belief mixes `S` (prior match evidence, weight `p_same`)
+    /// with `¬S` (independent current-match prior, weight `1 - p_same`), injects the
+    /// prior match's revealed moves/items into `S` worlds, and immediately refutes `S`
+    /// back to pure `¬S` when a current-match contradiction is observed.
+    #[test]
+    fn rematch_two_hypothesis_mixture_and_contradiction_refutation() {
+        let dex = test_dex();
+        let full_pool = bp3_pool();
+        let p1 = full_pool.teams[0].sets.clone();
+        let mut p2 = full_pool.teams[1].sets.clone();
+        // Strip opponent shell from the pool so we exercise the off-pool fallback path.
+        let p2_species: Vec<String> = p2.iter().map(|s| toid(&s.species)).collect();
+        let stripped_pool = MetaPool {
+            teams: full_pool
+                .teams
+                .iter()
+                .filter(|t| {
+                    let sp: Vec<String> = t.sets.iter().map(|s| toid(&s.species)).collect();
+                    !(sp.len() == p2_species.len()
+                        && p2_species.iter().all(|k| sp.contains(k)))
+                })
+                .cloned()
+                .collect(),
+        };
+        // Give slot 0 a distinctive rare legal move (or first move from its real set)
+        // and simulate a prior match that revealed its move and Leftovers.
+        let slot0_name = p2[0].species.clone();
+        let prev_move = p2[0].moves[0].clone();
+        let prev_move_id = dex.moves.id(&toid(&prev_move)).expect("prev move");
+        let battle = Battle::from_fixture(&dex, "1,2,3,4", &p1, &p2).unwrap();
+
+        let mut prev_obs = Observer::new(&battle, 0);
+        prev_obs.ingest_line(&format!("|switch|p2a: {slot0_name}|{slot0_name}, L{}|100/100", p2[0].level), &dex);
+        prev_obs.ingest_line(&format!("|move|p2a: {slot0_name}|{prev_move}|p1a: Target"), &dex);
+        prev_obs.ingest_line(&format!("|-heal|p2a: {slot0_name}|100/100|[from] item: Leftovers"), &dex);
+        assert!(prev_obs.has_set_evidence());
+
+        let mut cur_obs = Observer::new(&battle, 0);
+        let mut belief = Belief::new(&dex, &stripped_pool, &cur_obs);
+        belief.sync(&dex, &cur_obs);
+        assert!(belief.is_fallback());
+        assert!(!belief.rematch_active());
+
+        // Snapshot baseline without rematch (0-ULP reference after refutation).
+        let base_plan = belief.root_sampling_plan(24, &mut SplitMix64::new(7));
+
+        belief.set_rematch_observer(Arc::new(prev_obs), 0.75);
+        belief.sync(&dex, &cur_obs);
+        assert!(belief.rematch_active());
+
+        // Preview world distribution weights must sum to 1.0 with ~0.75 on Rematch* worlds.
+        let preview_worlds = belief.preview_world_distribution(64, &mut SplitMix64::new(11));
+        let sum_total: f64 = preview_worlds.iter().map(|&(_, w)| w).sum();
+        let sum_rematch: f64 = preview_worlds
+            .iter()
+            .filter(|(p, _)| p.is_rematch())
+            .map(|&(_, w)| w)
+            .sum();
+        assert!((sum_total - 1.0).abs() < 1e-9, "weights sum {sum_total}");
+        assert!(
+            (sum_rematch - 0.75).abs() < 0.05,
+            "expected ~0.75 rematch mass, got {sum_rematch}"
+        );
+
+        // Root sampling plan (k=24) must allocate ~18 picks to S and ~6 to ¬S, and
+        // every Rematch* determinization must carry the prior match's revealed move + Leftovers.
+        let mixed_plan = belief.root_sampling_plan(24, &mut SplitMix64::new(7));
+        let rematch_picks = mixed_plan.iter().filter(|p| p.is_rematch()).count();
+        assert!(
+            (17..=19).contains(&rematch_picks),
+            "expected ~18/24 rematch picks, got {rematch_picks}"
+        );
+        let mut det_rng = SplitMix64::new(99);
+        for &pick in mixed_plan.iter().filter(|p| p.is_rematch()) {
+            let mut sim = battle.clone();
+            belief.determinize_in_place_planned(&dex, &mut sim, &cur_obs, pick, &mut det_rng);
+            let mon = &sim.sides[1].roster[0];
+            assert!(
+                mon.base_move_slots.iter().any(|ms| ms.id == prev_move_id),
+                "rematch world must preserve prior-match revealed move"
+            );
+            assert_eq!(
+                mon.item,
+                dex.items.id("leftovers"),
+                "rematch world must preserve prior-match revealed Leftovers"
+            );
+        }
+
+        // Now contradict the prior match in the current battle (slot 0 reveals Gold Berry instead of Leftovers).
+        p2[0].item = "Gold Berry".to_string();
+        cur_obs.ingest_line(&format!("|switch|p2a: {slot0_name}|{slot0_name}, L{}|100/100", p2[0].level), &dex);
+        cur_obs.ingest_line(&format!("|-enditem|p2a: {slot0_name}|Gold Berry"), &dex);
+        belief.sync(&dex, &cur_obs);
+        assert!(
+            !belief.rematch_active(),
+            "contradiction in current match must immediately refute hypothesis S"
+        );
+        let post_plan = belief.root_sampling_plan(24, &mut SplitMix64::new(7));
+        assert!(post_plan.iter().all(|p| !p.is_rematch()));
+        assert!(!base_plan.is_empty());
     }
 }

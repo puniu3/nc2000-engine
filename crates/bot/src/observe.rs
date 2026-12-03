@@ -1431,6 +1431,152 @@ impl Observer {
         let b = s.as_bytes();
         b.len() >= 4 && b[0] == b'p' && b[1] == b'1' + self.side as u8
     }
+
+    /// True when this observer has recorded at least one persistent set fact
+    /// (revealed move, original item, excluded item, exact max HP, or narrowed
+    /// Hidden Power mask) that could inform a rematch prior.
+    pub fn has_set_evidence(&self) -> bool {
+        self.mons.iter().any(|m| {
+            !m.revealed_moves.is_empty()
+                || m.item.original.is_some()
+                || m.excluded_items != 0
+                || m.observed_maxhp.is_some()
+                || m.hp_type_mask != u16::MAX
+        })
+    }
+
+    /// Bijective slot mapping `cur_slot -> prev_slot` when both rosters share the
+    /// exact same public preview shell `(species, level, gender, preview_has_item)`.
+    fn align_shell_slots(&self, prev: &Observer) -> Option<Vec<usize>> {
+        let n = self.mons.len();
+        if n == 0 || n != prev.mons.len() {
+            return None;
+        }
+        let mut used = vec![false; n];
+        let mut mapping = Vec::with_capacity(n);
+        for cur in &self.mons {
+            let key = (cur.species, cur.level, cur.gender, cur.preview_has_item);
+            let pos = prev.mons.iter().enumerate().position(|(j, pm)| {
+                !used[j] && (pm.species, pm.level, pm.gender, pm.preview_has_item) == key
+            })?;
+            used[pos] = true;
+            mapping.push(pos);
+        }
+        Some(mapping)
+    }
+
+    /// True iff `other` has the exact same public team-preview shell
+    /// `(species, level, gender, preview_has_item)` multiset.
+    pub fn shell_matches(&self, other: &Observer) -> bool {
+        self.align_shell_slots(other).is_some()
+    }
+
+    /// Combine current-match observations (`self`) with persistent set evidence
+    /// from a prior match (`prev`) under the "same team" hypothesis `S`.
+    ///
+    /// Returns `None` if the preview shells differ or if ANY slot exhibits a
+    /// contradiction between `prev` and `self` (different original item, item
+    /// colliding with `excluded_items` or Item Clause, >4 combined moves,
+    /// conflicting Hidden Power types, conflicting observed max HP, or an empty
+    /// Hidden Power mask). Current-match volatile state (`appeared`,
+    /// `item.current`, `item.gained`, `sketch_overlay`) is preserved strictly
+    /// from `self`.
+    pub fn merge_prior_match(&self, dex: &Dex, prev: &Observer) -> Option<Observer> {
+        let mapping = self.align_shell_slots(prev)?;
+        let mut merged = self.clone();
+        let mut seen_items: Vec<ItemId> = Vec::with_capacity(merged.mons.len());
+
+        for (i, &prev_idx) in mapping.iter().enumerate() {
+            let cur = &mut merged.mons[i];
+            let pm = &prev.mons[prev_idx];
+
+            // 1. Moves (exact set union, preserving specific Hidden Power ids and
+            //    rejecting conflicting specific Hidden Power types or >4 moves).
+            for &m in &pm.revealed_moves {
+                let pm_key = dex.moves.key(m);
+                let pm_is_hp = pm_key.starts_with("hiddenpower");
+                let mut matched = false;
+                for existing in &mut cur.revealed_moves {
+                    let ex_key = dex.moves.key(*existing);
+                    let ex_is_hp = ex_key.starts_with("hiddenpower");
+                    if *existing == m {
+                        matched = true;
+                        break;
+                    }
+                    if pm_is_hp && ex_is_hp {
+                        if ex_key == "hiddenpower" {
+                            *existing = m;
+                            matched = true;
+                            break;
+                        } else if pm_key == "hiddenpower" {
+                            matched = true;
+                            break;
+                        } else {
+                            // Two different specific Hidden Power types on the same mon.
+                            return None;
+                        }
+                    }
+                }
+                if !matched {
+                    cur.revealed_moves.push(m);
+                }
+            }
+            if cur.revealed_moves.len() > 4 {
+                return None;
+            }
+
+            // 2. Original held item + deductive exclusions.
+            match (cur.item.original, pm.item.original) {
+                (Some(a), Some(b)) if a != b => return None,
+                (None, Some(b)) => cur.item.original = Some(b),
+                _ => {}
+            }
+            cur.excluded_items |= pm.excluded_items;
+            if let Some(Some(item_id)) = cur.item.original {
+                let bit = item_exclusion_bit(dex.items.key(item_id));
+                if bit != 0 && (cur.excluded_items & bit) != 0 {
+                    return None;
+                }
+                if seen_items.contains(&item_id) {
+                    return None;
+                }
+                seen_items.push(item_id);
+            }
+
+            // 3. Exact max HP observation.
+            match (cur.observed_maxhp, pm.observed_maxhp) {
+                (Some(a), Some(b)) if a != b => return None,
+                (None, Some(b)) => cur.observed_maxhp = Some(b),
+                _ => {}
+            }
+
+            // 4. Hidden Power type mask intersection (+ max HP realizability).
+            let hp_mask = cur.hp_type_mask & pm.hp_type_mask;
+            if hp_mask == 0 {
+                return None;
+            }
+            if hp_mask != u16::MAX {
+                let gender_mask = crate::hp_evidence::possible_types(dex, cur.species, cur.gender);
+                if hp_mask & gender_mask == 0 {
+                    return None;
+                }
+                if let Some(obs_hp) = cur.observed_maxhp {
+                    let any_realizable = (0..16).any(|idx| {
+                        (hp_mask & (1u16 << idx)) != 0
+                            && crate::hp_evidence::hp_type_can_realize_maxhp(
+                                dex, cur.species, cur.level, idx, obs_hp,
+                            )
+                    });
+                    if !any_realizable {
+                        return None;
+                    }
+                }
+            }
+            cur.hp_type_mask = hp_mask;
+        }
+
+        Some(merged)
+    }
 }
 
 #[cfg(test)]
@@ -1749,5 +1895,115 @@ mod tests {
             revealed(&obs, &dex),
             vec!["metronome".to_string(), "mudslap".to_string()]
         );
+    }
+
+    fn two_mon_observer(dex: &Dex, swapped: bool) -> Observer {
+        let mut mons = vec![
+            MonObs {
+                species: dex.species.id("snorlax").expect("snorlax"),
+                level: 55,
+                gender: Gender::M,
+                name: "Snorlax".into(),
+                preview_has_item: true,
+                revealed_moves: vec![],
+                hp_type_mask: u16::MAX,
+                item: Default::default(),
+                excluded_items: 0,
+                appeared: false,
+                observed_maxhp: None,
+                sketch_overlay: None,
+            },
+            MonObs {
+                species: dex.species.id("zapdos").expect("zapdos"),
+                level: 50,
+                gender: Gender::N,
+                name: "Zapdos".into(),
+                preview_has_item: true,
+                revealed_moves: vec![],
+                hp_type_mask: u16::MAX,
+                item: Default::default(),
+                excluded_items: 0,
+                appeared: false,
+                observed_maxhp: None,
+                sketch_overlay: None,
+            },
+        ];
+        if swapped {
+            mons.reverse();
+        }
+        Observer::from_mons(0, mons)
+    }
+
+    #[test]
+    fn merge_prior_match_combines_reordered_shell_and_preserves_current_state() {
+        let dex = load_dex();
+        let mut prev = two_mon_observer(&dex, true); // [Zapdos, Snorlax]
+        for line in [
+            "|switch|p1a: Own|Raikou, L50|100/100",
+            "|switch|p2a: Snorlax|Snorlax, L55, M|290/290",
+            "|move|p2a: Snorlax|Self-Destruct|p1a: Own",
+            "|-heal|p2a: Snorlax|290/290|[from] item: Leftovers",
+        ] {
+            prev.ingest_line(line, &dex);
+        }
+        assert!(prev.has_set_evidence());
+
+        let cur = two_mon_observer(&dex, false); // [Snorlax, Zapdos], Turn 0
+        assert!(!cur.has_set_evidence());
+        assert!(cur.shell_matches(&prev));
+
+        let merged = cur.merge_prior_match(&dex, &prev).expect("compatible merge");
+        let lax = &merged.mons()[0];
+        assert_eq!(lax.species, dex.species.id("snorlax").unwrap());
+        assert_eq!(
+            lax.revealed_moves,
+            vec![dex.moves.id("selfdestruct").unwrap()]
+        );
+        assert_eq!(lax.item.original, Some(dex.items.id("leftovers")));
+        // Current-match volatile state must NOT be polluted by the prior match.
+        assert_eq!(lax.item.current, None);
+        assert!(!lax.appeared);
+        assert_eq!(lax.observed_maxhp, Some(290));
+    }
+
+    #[test]
+    fn merge_prior_match_rejects_contradictions() {
+        let dex = load_dex();
+        // 1. Fifth move contradiction
+        let mut prev = one_mon_observer(&dex, "Snorlax", "Snorlax");
+        for m in ["Body Slam", "Curse", "Rest", "Sleep Talk"] {
+            prev.ingest_line(&format!("|move|p2a: Snorlax|{m}|p1a: Own"), &dex);
+        }
+        let mut cur = one_mon_observer(&dex, "Snorlax", "Snorlax");
+        cur.ingest_line("|move|p2a: Snorlax|Self-Destruct|p1a: Own", &dex);
+        assert!(cur.merge_prior_match(&dex, &prev).is_none());
+
+        // 2. Original item vs excluded item contradiction
+        let mut prev_item = two_mon_observer(&dex, false);
+        prev_item.ingest_line("|-heal|p2a: Snorlax|100/100|[from] item: Leftovers", &dex);
+        let mut cur_excl = two_mon_observer(&dex, false);
+        for line in [
+            "|switch|p1a: Own|Raikou, L50|100/100",
+            "|switch|p2a: Snorlax|Snorlax, L55, M|100/100",
+            "|turn|1",
+            "|-damage|p2a: Snorlax|50/100",
+            "|upkeep",
+        ] {
+            cur_excl.ingest_line(line, &dex);
+        }
+        assert!(cur_excl.mons()[0].excluded_items & ITEM_LEFTOVERS != 0);
+        assert!(cur_excl.merge_prior_match(&dex, &prev_item).is_none());
+
+        // 3. Item Clause duplicate across two slots
+        let mut prev_two = two_mon_observer(&dex, false);
+        prev_two.ingest_line("|-heal|p2a: Snorlax|100/100|[from] item: Leftovers", &dex);
+        let mut cur_two = two_mon_observer(&dex, false);
+        cur_two.ingest_line("|-heal|p2a: Zapdos|100/100|[from] item: Leftovers", &dex);
+        assert!(cur_two.merge_prior_match(&dex, &prev_two).is_none());
+
+        // 4. Shell mismatch (level differs)
+        let mut diff_shell = one_mon_observer(&dex, "Snorlax", "Snorlax");
+        diff_shell.mons[0].level = 55;
+        assert!(diff_shell.merge_prior_match(&dex, &prev).is_none());
     }
 }

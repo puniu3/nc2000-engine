@@ -18,15 +18,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use castle_wire::{
-    commit_action, decode_page, decode_pdat, decode_preview, encode_euc_jp_percent,
-    resolve_outcome, resolve_pdinput_return, verify_battle_post_accepted,
+    commit_action, decode_llog, decode_page, decode_pdat, decode_preview, encode_euc_jp_percent,
+    norm_trainer_compare, resolve_outcome, resolve_pdinput_return, verify_battle_post_accepted,
     verify_select_post_outcome, ActionCommit, BattleSubmitKey, CommitError, CompanionKind,
-    EntryMode, FinishedReason, HttpOp, MatchOutcome, PageState, PreviewRoster, RoomContext,
-    RoomUrl, SelectConfirmForm, SelectPostOutcome, Vocab, WaitReason,
+    EntryMode, FinishedReason, HttpOp, LlogOptions, MatchOutcome, PageState, PreviewRoster,
+    RoomContext, RoomUrl, SelectConfirmForm, SelectPostOutcome, Vocab, WaitReason,
 };
-use nc2000_bot::{BeliefPrior, PickPrior, SplitMix64};
+use nc2000_bot::{BeliefPrior, Observer, PickPrior, ProtocolTracker, SplitMix64};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::Dex;
+use nc2000_engine::rules::Ruleset;
 use serde_json::{json, Value};
 
 use crate::assets::{
@@ -509,6 +510,7 @@ where
     let mut decisions = 0u32;
     let mut last_turn = 0u16;
     let mut last_llog_html: Option<String> = None;
+    let mut rematch_checked = false;
     let mut unknown_streak = 0u32;
     let mut error_streak = 0u32;
 
@@ -969,11 +971,21 @@ where
                 let picked = if let Some(prev_pick) = session.picked {
                     prev_pick
                 } else {
-                    let dec = if let Some(roster) = check_form.roster.clone() {
-                        session.decide_preview_roster(ctx.dex, roster)?
-                    } else {
-                        session.decide_preview(ctx.dex, &wire.html)?
+                    let preview_roster = match check_form.roster.clone() {
+                        Some(roster) => roster,
+                        None => decode_preview(&wire.html, Vocab::shared())
+                            .map_err(|e| e.to_string())?,
                     };
+                    if !rematch_checked {
+                        rematch_checked = true;
+                        if let Some(root) = ctx.castle_log_root {
+                            let foe = session.peek_foe_name_for_roster(&preview_roster);
+                            if let Some(prev_obs) = load_last_match_observer(root, ctx.dex, &foe) {
+                                session.set_rematch_observer(prev_obs);
+                            }
+                        }
+                    }
+                    let dec = session.decide_preview_roster(ctx.dex, preview_roster)?;
                     if !match_started {
                         match_started = true;
                         emit_event(
@@ -1334,6 +1346,18 @@ where
                     continue;
                 }
 
+                if !rematch_checked && !session.has_agent() {
+                    if let (Some(root), Some(ref lh)) = (ctx.castle_log_root, &llog_html) {
+                        if let Ok(reconstructed) = decode_preview(lh, Vocab::shared()) {
+                            rematch_checked = true;
+                            let foe = session.peek_foe_name_for_roster(&reconstructed);
+                            if let Some(prev_obs) = load_last_match_observer(root, ctx.dex, &foe) {
+                                session.set_rematch_observer(prev_obs);
+                            }
+                        }
+                    }
+                }
+
                 let started = Instant::now();
                 let dec = session.decide_turn(
                     ctx.dex,
@@ -1590,4 +1614,205 @@ fn fetch_llog_with_retry<T: CastleTransport>(
         }
     }
     None
+}
+
+/// Look up the **last** logged match against `foe_name` in
+/// `<castle_log_root>/matches.jsonl` (never scanning past that last match) and
+/// reconstruct its opponent `Observer` from the saved Castle LLOG HTML via
+/// `castle-wire` + `ProtocolTracker::observe_protocol_lines`.
+///
+/// Returns `None` if no prior match for `foe_name` exists, if that last match
+/// has no saved `llog_file` or no set evidence, or on any parse/I/O failure.
+pub fn load_last_match_observer(
+    castle_log_root: &Path,
+    dex: &Dex,
+    foe_name: &str,
+) -> Option<Arc<Observer>> {
+    let target_foe = norm_trainer_compare(foe_name);
+    if target_foe.is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(castle_log_root.join("matches.jsonl")).ok()?;
+    let last_entry = raw.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let v: Value = serde_json::from_str(trimmed).ok()?;
+        let foe = v.get("foe")?.as_str()?;
+        (norm_trainer_compare(foe) == target_foe).then_some(v)
+    })?;
+
+    let llog_rel = last_entry.get("llog_file")?.as_str()?;
+    if !llog_rel.starts_with("llog/") || llog_rel.contains("..") {
+        return None;
+    }
+    let side = last_entry.get("side")?.as_u64()? as usize;
+    if side > 1 {
+        return None;
+    }
+    let ruleset = match last_entry.get("ruleset").and_then(|v| v.as_str()) {
+        Some("gen2stadium2nc2000") => Ruleset::PsStadium2,
+        _ => Ruleset::castle_free(),
+    };
+    let html = fs::read_to_string(castle_log_root.join(llog_rel)).ok()?;
+    let preview = decode_preview(&html, Vocab::shared()).ok()?;
+    let llog = decode_llog(&html, Some(&preview), &LlogOptions::default(), Vocab::shared()).ok()?;
+    let obs = ProtocolTracker::observe_protocol_lines(dex, side, ruleset, &llog.lines)?;
+    obs.has_set_evidence().then(|| Arc::new(obs))
+}
+
+#[cfg(test)]
+mod rematch_tests {
+    use super::*;
+
+    const SAMPLE_LLOG_1: &str = r#"
+<table><tr><td>Alice</td><td rowspan=2>vs</td><td>Bob</td></tr>
+<tr><td valign=middle><tt>カビゴン♂ LV55 ○</tt><br><tt>ポリゴン2 LV50 ○</tt><br><tt>ニドラン♂ LV50 ○</tt></td>
+<td valign=middle><tt>サンダー LV55 ○</tt><br><tt>サンダース♂ LV50 ○</tt><br><tt>ニドラン♀ LV50 ○</tt></td></tr></table>
+<hr>
+<P ALIGN="left"><B>Alice</B>は<B>カビゴン</B>を繰り出した！</P>
+<P ALIGN="right"><B>Bob</B>は<B>サンダー</B>を繰り出した！</P>
+<hr>
+<P ALIGN="right"><IMG ALT="Bobの"><B>サンダー</B>の<B>10まんボルト</B>！</P>
+<P ALIGN="right"><IMG ALT="Aliceの"><B>カビゴン</B>の HP 292→ 210</P>
+<P ALIGN="left"><IMG ALT="Aliceの"><B>カビゴン</B>の<B>ねむる</B>！<BR><B>カビゴン</B>は眠りはじめた！<BR><B>カビゴン</B>の HP 210→ 292</P>
+"#;
+
+    const SAMPLE_LLOG_2_DIFF_SHELL: &str = r#"
+<table><tr><td>Alice</td><td rowspan=2>vs</td><td>Bob</td></tr>
+<tr><td valign=middle><tt>カビゴン♂ LV55 ○</tt><br><tt>ポリゴン2 LV50 ○</tt><br><tt>ニドラン♂ LV50 ○</tt></td>
+<td valign=middle><tt>ライコウ LV55 ○</tt><br><tt>サンダース♂ LV50 ○</tt><br><tt>ニドラン♀ LV50 ○</tt></td></tr></table>
+<hr>
+<P ALIGN="left"><B>Alice</B>は<B>カビゴン</B>を繰り出した！</P>
+<P ALIGN="right"><B>Bob</B>は<B>ライコウ</B>を繰り出した！</P>
+<hr>
+<P ALIGN="right"><IMG ALT="Bobの"><B>ライコウ</B>の<B>かみなり</B>！</P>
+"#;
+
+    #[test]
+    fn load_last_match_observer_reads_only_latest_entry_for_foe() {
+        let dex = load_dex();
+        let dir = std::env::temp_dir().join(format!(
+            "nc2000-rematch-test-{}-{}",
+            std::process::id(),
+            utc_now_file_stamp()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("llog")).unwrap();
+        fs::write(dir.join("llog/m1.html"), SAMPLE_LLOG_1).unwrap();
+        fs::write(dir.join("llog/m2.html"), SAMPLE_LLOG_2_DIFF_SHELL).unwrap();
+
+        let matches_path = dir.join("matches.jsonl");
+        append_jsonl(
+            &matches_path,
+            &json!({
+                "match_id": "m1",
+                "side": 0,
+                "foe": "Bob",
+                "ruleset": "castle-free",
+                "llog_file": "llog/m1.html"
+            }),
+        )
+        .unwrap();
+
+        // First lookup sees m1 (Zapdos revealed Thunderbolt).
+        let obs1 = load_last_match_observer(&dir, &dex, "Bob").expect("obs from m1");
+        assert_eq!(obs1.mons()[0].species, dex.species.id("zapdos").unwrap());
+        assert_eq!(
+            obs1.mons()[0].revealed_moves,
+            vec![dex.moves.id("thunderbolt").unwrap()]
+        );
+        // Unrelated opponent gets None.
+        assert!(load_last_match_observer(&dir, &dex, "Charlie").is_none());
+
+        // Append a second match m2 against Bob with a DIFFERENT shell (Raikou instead of Zapdos).
+        append_jsonl(
+            &matches_path,
+            &json!({
+                "match_id": "m2",
+                "side": 0,
+                "foe": "Bob",
+                "ruleset": "castle-free",
+                "llog_file": "llog/m2.html"
+            }),
+        )
+        .unwrap();
+
+        // Lookup must return ONLY the last match (m2, Raikou) — never fall back to m1.
+        let obs2 = load_last_match_observer(&dir, &dex, "Bob").expect("obs from m2");
+        assert_eq!(obs2.mons()[0].species, dex.species.id("raikou").unwrap());
+        assert_eq!(
+            obs2.mons()[0].revealed_moves,
+            vec![dex.moves.id("thunder").unwrap()]
+        );
+        assert!(!obs2.shell_matches(&obs1));
+
+        // End-to-end check: wiring obs1 into a fresh CastleSession against the same shell
+        // activates the rematch belief at Team Preview (`rematch_active == true`), while
+        // obs2 (different shell) stays inactive.
+        let own_txt = "\
+Snorlax (M) @ Leftovers
+Level: 55
+- Body Slam
+- Curse
+- Rest
+- Sleep Talk
+
+Porygon2 @ Miracle Berry
+Level: 50
+- Ice Beam
+- Thunderbolt
+- Recover
+- Double-Edge
+
+Nidoran-M (M) @ Gold Berry
+Level: 50
+- Tackle
+- Leer
+- Peck
+- Focus Energy
+";
+        let own_sets = crate::teams::import_showdown_txt(own_txt, &dex).unwrap();
+        let preview_same = decode_preview(SAMPLE_LLOG_1, Vocab::shared()).unwrap();
+        let make_cfg = || SessionConfig {
+            ruleset: Ruleset::castle_free(),
+            search_c: 0.4,
+            adaptive_battle: false,
+            battle_iters: 64,
+            preview_iters: 64,
+            random_driver: false,
+            seed_pinned: true,
+            base_seed: 123,
+            belief_prior: None,
+            pick_prior: None,
+        };
+        let mut s_match = CastleSession::new("Alice".into(), own_sets.clone(), make_cfg(), base_meta_pool(), 1);
+        s_match.set_rematch_observer(obs1);
+        let dec_match = s_match.decide_preview_roster(&dex, preview_same.clone()).unwrap();
+        assert_eq!(
+            dec_match
+                .belief_info
+                .as_ref()
+                .and_then(|v| v.get("rematch_active"))
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "same shell rematch must activate rematch belief at Team Preview"
+        );
+
+        let mut s_diff = CastleSession::new("Alice".into(), own_sets, make_cfg(), base_meta_pool(), 2);
+        s_diff.set_rematch_observer(obs2);
+        let dec_diff = s_diff.decide_preview_roster(&dex, preview_same).unwrap();
+        assert_eq!(
+            dec_diff
+                .belief_info
+                .as_ref()
+                .and_then(|v| v.get("rematch_active"))
+                .and_then(|v| v.as_bool()),
+            None,
+            "different shell in last match must leave rematch belief inactive"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

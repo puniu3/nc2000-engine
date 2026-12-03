@@ -11,8 +11,9 @@ use castle_wire::{
     LlogState, MoveOption, OptionKind, PdatState, PreviewMon, PreviewRoster, SyncError, TurnForm,
     Vocab,
 };
+use nc2000_bot::belief::DEFAULT_REMATCH_SAME_PROB;
 use nc2000_bot::preview::MetaPool;
-use nc2000_bot::{BeliefPrior, PickPrior, ProtocolAgent, RmConfig, SplitMix64};
+use nc2000_bot::{BeliefPrior, Observer, PickPrior, ProtocolAgent, RmConfig, SplitMix64};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex};
 use nc2000_engine::rules::{CastleOverlayConfig, Ruleset};
@@ -90,6 +91,7 @@ pub struct CastleSession {
     pub picked: Option<[usize; 3]>,
     picked_confirmed: bool,
     pub known_max_hp: [HashMap<usize, i32>; 2],
+    rematch_observer: Option<Arc<Observer>>,
     agent: Option<ProtocolAgent>,
     cursor: Option<LlogCursor>,
     agent_seed: u64,
@@ -121,6 +123,7 @@ impl CastleSession {
             picked: None,
             picked_confirmed: false,
             known_max_hp: [HashMap::new(), HashMap::new()],
+            rematch_observer: None,
             agent: None,
             cursor: None,
             agent_seed: game_seed,
@@ -142,6 +145,30 @@ impl CastleSession {
 
     pub fn agent_seed(&self) -> u64 {
         self.agent_seed
+    }
+
+    pub fn has_agent(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>) {
+        if !prev_obs.has_set_evidence() {
+            return;
+        }
+        self.rematch_observer = Some(Arc::clone(&prev_obs));
+        if let Some(a) = self.agent.as_mut() {
+            a.set_rematch_observer(prev_obs, DEFAULT_REMATCH_SAME_PROB);
+        }
+    }
+
+    /// Resolve opponent name from a decoded preview roster without mutating session state.
+    pub fn peek_foe_name_for_roster(&self, preview: &PreviewRoster) -> String {
+        let side = detect_my_side(preview, &self.bot_name, &self.own_sets);
+        if side == 0 {
+            preview.p2_name.clone()
+        } else {
+            preview.p1_name.clone()
+        }
     }
 
     /// Record a server-confirmed 3-Pokémon preview pick (e.g., after `ACTION=SELECT`
@@ -176,6 +203,9 @@ impl CastleSession {
         }
         if let Some(p) = &self.cfg.pick_prior {
             agent.set_pick_prior(Arc::clone(p));
+        }
+        if let Some(prev_obs) = &self.rematch_observer {
+            agent.set_rematch_observer(Arc::clone(prev_obs), DEFAULT_REMATCH_SAME_PROB);
         }
         agent
     }

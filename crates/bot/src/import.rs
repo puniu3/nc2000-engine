@@ -431,6 +431,36 @@ impl ProtocolTracker {
         self.sides[1 - self.side].mons.len()
     }
 
+    /// Reconstruct an opponent `Observer` by replaying player-visible protocol
+    /// lines (e.g., from a previous match's decoded Castle LLOG) through the
+    /// exact same `ProtocolTracker` + `Observer` pipeline used live.
+    pub fn observe_protocol_lines<S: AsRef<str>>(
+        dex: &Dex,
+        side: usize,
+        ruleset: Ruleset,
+        lines: &[S],
+    ) -> Option<Observer> {
+        let mut preview_tracker = ProtocolTracker::new_with_ruleset(side, ruleset);
+        for line in lines {
+            let s = line.as_ref();
+            if s.starts_with("|poke|") {
+                preview_tracker.push_line(dex, s);
+            }
+        }
+        if preview_tracker.opp_roster_len() == 0 {
+            return None;
+        }
+        let mut obs = Observer::from_mons_with_ruleset(side, preview_tracker.observer_mons(), ruleset);
+        let mut tracker = ProtocolTracker::new_with_ruleset(side, ruleset);
+        for line in lines {
+            let s = line.as_ref();
+            tracker.push_line(dex, s);
+            sync_names(&mut obs, &tracker);
+            obs.ingest_line(s, dex);
+        }
+        Some(obs)
+    }
+
     /// Read-only public snapshot of `side`'s tracked state + active roster
     /// slot — for harnesses that fabricate requests from a public stream
     /// (M16b human-agreement corpus replay). Facts only; no imputation.
@@ -3241,6 +3271,7 @@ pub struct ProtocolAgent {
     /// `None` (the default) leaves it exactly as shipped.
     prior: Option<std::sync::Arc<crate::prior::BeliefPrior>>,
     pick_prior: Option<std::sync::Arc<crate::pick_prior::PickPrior>>,
+    rematch: Option<(std::sync::Arc<Observer>, f64)>,
     fallback_policy: crate::belief::FallbackPolicy,
     tracker: ProtocolTracker,
     history: Vec<String>,
@@ -3287,6 +3318,7 @@ impl ProtocolAgent {
             pinned_sets: None,
             prior: None,
             pick_prior: None,
+            rematch: None,
             fallback_policy: crate::belief::FallbackPolicy::default(),
             tracker: ProtocolTracker::new_with_ruleset(side, ruleset),
             history: Vec::new(),
@@ -3339,6 +3371,7 @@ impl ProtocolAgent {
                 self.belief = Some(new_belief);
                 self.pinned_sets = Some(sets);
                 self.pick_prior = None;
+                self.rematch = None;
                 self.rng = new_rng;
                 self.install_prepared(dex, req, pos);
                 return Ok(());
@@ -3347,6 +3380,7 @@ impl ProtocolAgent {
         }
         self.pinned_sets = Some(sets);
         self.pick_prior = None;
+        self.rematch = None;
         Ok(())
     }
 
@@ -3382,6 +3416,34 @@ impl ProtocolAgent {
 
     pub fn has_pick_prior(&self) -> bool {
         self.pinned_sets.is_none() && self.pick_prior.is_some()
+    }
+
+    /// Install a prior-match opponent observer for two-hypothesis rematch
+    /// Bayesian inference (inert when opponent sets are pinned).
+    pub fn set_rematch_observer(&mut self, prev_obs: std::sync::Arc<Observer>, same_prob: f64) {
+        if self.pinned_sets.is_some()
+            || !same_prob.is_finite()
+            || same_prob <= 0.0
+            || !prev_obs.has_set_evidence()
+        {
+            self.rematch = None;
+            if let Some(belief) = self.belief.as_mut() {
+                belief.clear_rematch_observer();
+            }
+            return;
+        }
+        let prob = same_prob.clamp(0.0, 1.0);
+        self.rematch = Some((std::sync::Arc::clone(&prev_obs), prob));
+        if let Some(belief) = self.belief.as_mut() {
+            belief.set_rematch_observer(prev_obs, prob);
+        }
+    }
+
+    pub fn clear_rematch_observer(&mut self) {
+        self.rematch = None;
+        if let Some(belief) = self.belief.as_mut() {
+            belief.clear_rematch_observer();
+        }
     }
 
     pub fn side(&self) -> usize {
@@ -3455,6 +3517,9 @@ impl ProtocolAgent {
             };
             if let (Some(prior), None) = (self.prior.clone(), &self.pinned_sets) {
                 belief.set_prior(prior);
+            }
+            if let (Some((prev_obs, prob)), None) = (&self.rematch, &self.pinned_sets) {
+                belief.set_rematch_observer(std::sync::Arc::clone(prev_obs), *prob);
             }
             self.observer = Some(obs);
             self.belief = Some(belief);
@@ -3719,12 +3784,23 @@ impl ProtocolAgent {
             Some(b) => {
                 let candidates: Vec<&str> =
                     b.alive().iter().map(|&i| b.candidate_id(i)).collect();
-                serde_json::json!({
-                    "count": b.candidate_count(),
-                    "fallback": b.is_fallback(),
-                    "candidates": candidates,
-                })
-                .to_string()
+                if b.rematch_active() {
+                    serde_json::json!({
+                        "count": b.candidate_count(),
+                        "fallback": b.is_fallback(),
+                        "candidates": candidates,
+                        "rematch_active": true,
+                        "rematch_prob": b.rematch_same_prob(),
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "count": b.candidate_count(),
+                        "fallback": b.is_fallback(),
+                        "candidates": candidates,
+                    })
+                    .to_string()
+                }
             }
             None => r#"{"count":0,"fallback":false,"candidates":[]}"#.to_string(),
         }
@@ -5521,6 +5597,9 @@ impl ProtocolAgent {
         };
         if let (Some(prior), None) = (self.prior.clone(), &self.pinned_sets) {
             new_belief.set_prior(prior);
+        }
+        if let (Some((prev_obs, prob)), None) = (&self.rematch, &self.pinned_sets) {
+            new_belief.set_rematch_observer(std::sync::Arc::clone(prev_obs), *prob);
         }
         let new_own_sets = resolved_spec.own_sets.clone();
         let mut new_rng = self.rng.clone();
