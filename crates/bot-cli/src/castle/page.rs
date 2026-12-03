@@ -1086,9 +1086,10 @@ pub fn parse_pdat_html(html: &str) -> ParsedPdat {
     let re_mv = RE_MV.get_or_init(|| Regex::new(r"^(.+?)\s*\(\s*(\d+)\s*\)$").unwrap());
     let re_rem = RE_REM.get_or_init(|| Regex::new(r"相手の残り[：:]\s*(\d+)").unwrap());
 
+    let clean = strip_html_comments(html);
     let dict = jp_dict();
     let mut mons = Vec::new();
-    for c in re_row.captures_iter(html) {
+    for c in re_row.captures_iter(&clean) {
         let level = c[1].parse::<u8>().unwrap_or(50);
         let raw_name = c[2].trim();
         let species_id = dict.lookup_species(raw_name).map(str::to_string);
@@ -1140,7 +1141,7 @@ pub fn parse_pdat_html(html: &str) -> ParsedPdat {
         });
     }
     let foe_remaining = re_rem
-        .captures(html)
+        .captures(&clean)
         .and_then(|c| c[1].parse::<usize>().ok());
     ParsedPdat {
         mons,

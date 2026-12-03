@@ -1,0 +1,25 @@
+<html>
+<head>
+ <meta Http-equiv="Content-Type" Content="text/html;charset=EUC-JP">
+<meta Http-equiv="Pragma" Content="no-cache">
+<meta Http-equiv="Cache-Control" Content="no-cache">
+<meta Http-equiv="Expires" Content="Thu, 01 Dec 1994 16:00:00 GMT">
+ <title>PokemonBattleシミュレーター</title>
+</head>
+<body Bgcolor="snow">
+<font Color="Goldenrod" Size=+3>PokemonBattleシミュレーター</font>
+<br><br>
+<form Action="PS.cgi" Method="POST">
+<input Type="hidden" Name="ACTION" Value="ENTORY">
+名前 <input Name="NAME" Type="text" Size="14" Value="" MaxaxLength="24">
+パス <input Name="PASS" Type="text" Size= "8" Value="" MaxaxLength= "8"><BR>
+メッセージ:<input NAME="MSG" Type="text" SIZE="50" MaxLength="50"> 
+<input Type="submit" Value="参加"><br>
+<br><br>
+<!--<input Type="CHECKBOX" Name='LANG' Value="e">mode with English<br>-->
+mobile mode:<input Type="CHECKBOX" Name='mobile' Value="1"><br>
+overflow mode:<input Type="CHECKBOX" Name='ovfl' Value="1"><br>
+ターン制限:<input Type="text" name="L_TURN" size="2" value="0"><font size="-1">(０で制限無し）</font><br>
+思考時間:<input Type="text" name="TLIMIT" size="2" value="0"><font size="-1">(０で制限無し）</font>
+
+</form></body></html>

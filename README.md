@@ -26,11 +26,14 @@ Rust battle engine, imperfect-information search bot, and native Gym Leader's Ca
 ## Verification Commands
 
 ```bash
-# Full Rust workspace tests (engine, conformance, bot, bot-cli)
+# Full Rust workspace tests (engine, conformance, bot, bot-cli; includes 737-log Castle corpus & live-captured PS.cgi HTML fixtures)
 cargo t
 
 # Offline native binary smoke & throughput check
 cargo run --release -p nc2000-bot-cli -- --internal-selftest 256
+
+# Pre-release live Castle bot-vs-bot E2E smoke on a real PBS room (e.g., Room N)
+cargo run -p nc2000-bot-cli --example live_castle_smoke -- --room N
 
 # Universal static Linux x86_64 release binary (`x86_64-unknown-linux-musl`)
 tools/build-bot-release.sh

@@ -499,9 +499,11 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
                 .ok_or_else(|| format!("invalid Level `{trimmed_lv}`"))?;
             set.level = lv;
         } else if let Some(rest) = strip_prefix_ascii_ci(line, "Happiness:") {
-            if let Ok(h) = rest.trim().parse::<u8>() {
-                set.happiness = Some(h);
-            }
+            let trimmed_h = rest.trim();
+            let h = trimmed_h
+                .parse::<u8>()
+                .map_err(|_| format!("invalid Happiness `{trimmed_h}`"))?;
+            set.happiness = Some(h);
         } else if let Some(rest) = strip_prefix_ascii_ci(line, "Hidden Power:") {
             let ty = rest.trim();
             if !ty.is_empty() {
@@ -510,9 +512,14 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
         } else if let Some(rest) = strip_prefix_ascii_ci(line, "EVs:") {
             let mut map = BTreeMap::new();
             for chunk in rest.split('/') {
-                if let Some((v, k)) = parse_stat_chunk::<u16>(chunk) {
-                    map.insert(k.to_string(), v);
+                let trimmed = chunk.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
+                let (v, k) = parse_stat_chunk::<u16>(trimmed)
+                    .filter(|&(v, _)| v <= 255)
+                    .ok_or_else(|| format!("invalid EV `{trimmed}`"))?;
+                map.insert(k.to_string(), v);
             }
             if !map.is_empty() {
                 set.evs = Some(map);
@@ -520,9 +527,14 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
         } else if let Some(rest) = strip_prefix_ascii_ci(line, "IVs:") {
             let mut map = BTreeMap::new();
             for chunk in rest.split('/') {
-                if let Some((v, k)) = parse_stat_chunk::<u8>(chunk) {
-                    map.insert(k.to_string(), v);
+                let trimmed = chunk.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
+                let (v, k) = parse_stat_chunk::<u8>(trimmed)
+                    .filter(|&(v, _)| v <= 31)
+                    .ok_or_else(|| format!("invalid IV `{trimmed}`"))?;
+                map.insert(k.to_string(), v);
             }
             if !map.is_empty() {
                 set.ivs = Some(map);

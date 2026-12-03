@@ -130,16 +130,21 @@ pub fn sanitize_forgiving_json(raw: &str) -> String {
             continue;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    no_comments.push(b'\n');
+            let start = i;
+            let mut k = i + 2;
+            let mut newlines = 0usize;
+            while k + 1 < len && !(bytes[k] == b'*' && bytes[k + 1] == b'/') {
+                if bytes[k] == b'\n' {
+                    newlines += 1;
                 }
-                i += 1;
+                k += 1;
             }
-            if i + 1 < len {
-                i += 2;
+            if k + 1 < len {
+                no_comments.extend(std::iter::repeat_n(b'\n', newlines));
+                i = k + 2;
             } else {
+                // Leave unterminated block comments intact so JSON parsing rejects truncated files.
+                no_comments.extend_from_slice(&bytes[start..]);
                 i = len;
             }
             continue;
