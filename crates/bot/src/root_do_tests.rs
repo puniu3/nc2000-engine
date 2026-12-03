@@ -374,8 +374,8 @@ fn forced_switch_handoff_at_exact_checkpoint_finalizes_the_driver() {
 fn legacy_early_stop_tracks_sole_candidate_agreement() {
     use crate::adaptive_budget::LegacyAdaptiveBudget;
     for (name, root, expect_stop) in [
-        ("safewin", settled_root(), Some(27_000u32)),
-        ("gap_safewin", gap_safewin_root(), Some(27_000)),
+        ("safewin", settled_root(), None),
+        ("gap_safewin", gap_safewin_root(), Some(27_000u32)),
         ("fastwin", fastwin_root(), None),
         ("comeback", comeback_root(), None),
     ] {
