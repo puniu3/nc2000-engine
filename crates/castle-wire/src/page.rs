@@ -532,7 +532,13 @@ pub fn decode_page(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> Pag
         if text.contains("エントリー待ち") && text.contains("対戦者を待っています") {
             return PageState::WaitingEntry;
         }
-        if text.contains("使用ポケモン選択") && text.contains("更新") && !has_any_action {
+        let has_refresh_control = text.contains("更新")
+            || forms.iter().any(|f| {
+                f.inputs
+                    .iter()
+                    .any(|i| i.input_type == "submit" && i.value.contains("更新"))
+            });
+        if text.contains("使用ポケモン選択") && has_refresh_control && !has_any_action {
             return PageState::WaitingSelect;
         }
     }

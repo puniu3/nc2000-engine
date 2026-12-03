@@ -189,7 +189,7 @@ Real `PS.cgi` emits malformed 1990s HTML observed directly in `castle_live_v1/*.
    - `"BATONN"` | `"CHANGE"` | `"INPUT"` → `PageState::BattleTurn(TurnForm)` with `phase = Batonn | Change | Input`.
 6. **`<meta http-equiv="refresh">` Fallbacks**:
    - Text contains `エントリー待ち` and `対戦者を待っています` → `PageState::WaitingEntry`.
-   - Text contains `使用ポケモン選択` and `更新` and no `<input name="ACTION">` → `PageState::WaitingSelect`.
+   - Text contains `使用ポケモン選択`, text or a `<input type="submit" value="...">` control contains `更新`, and no `<input name="ACTION">` → `PageState::WaitingSelect`.
 7. **Form Select Recovery** (only when `<input name="ACTION">` is absent):
    - If `decode_battle_turn` yields non-empty `options` AND `<input name="NOW">` is present (with non-empty or empty value; specifically `has_now_input == true` and `!now_token.is_empty()` OR all move options present):
      - Require `has_now_input == true` (so a random `<select name="MOVE">` without `NOW` does not false-trigger, while a Turn-0 `INPUT` form with `<input name="NOW" value="">` IS recoverable!).
