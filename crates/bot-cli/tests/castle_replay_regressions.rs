@@ -379,3 +379,20 @@ fn transformed_sketch_move_row_preserves_its_one_pp_maximum() {
     assert_eq!(row["pp"], slot.pp);
     assert_eq!(row["maxpp"], slot.maxpp);
 }
+
+#[test]
+fn castle_log_navigation_does_not_create_a_phantom_turn() {
+    let baseline = format!("{HEADER}{LEADS}<hr>{REST}<hr>");
+    let expected = transpile_llog(&baseline, None, &TranspileOptions::default()).unwrap();
+    for footer in [
+        r#"<p align=right><a href="ps.cgi?action=pdat">データ</a>／<a href="ps.cgi?action=slog">戻る</a></p>"#,
+        r#"<p align="right"><a href="ps.cgi?action=pdat">データ</a> / <a href="ps.cgi?action=slog">戻る</a></p>"#,
+        "<p align=right>\n<a href='ps.cgi?action=pdat'>データ</a>\n／\n<a href='ps.cgi?action=slog'>戻る</a>\n</p>",
+        r#"<p align=right><a class="nav" href="ps.cgi?action=pdat">データ</a> / <a class="nav" href="ps.cgi?action=slog">戻る</a></p>"#,
+    ] {
+        let actual = transpile_llog(&format!("{baseline}{footer}"), None, &TranspileOptions::default()).unwrap();
+        assert_eq!(actual.turns_seen, expected.turns_seen, "footer: {footer}");
+        assert_eq!(actual.lines, expected.lines, "footer: {footer}");
+        assert_eq!(actual.unrecognized_lines, expected.unrecognized_lines, "footer: {footer}");
+    }
+}

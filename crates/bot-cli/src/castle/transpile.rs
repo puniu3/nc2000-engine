@@ -129,7 +129,10 @@ fn trim_llog_body(raw_html: &str) -> (String, bool) {
         Regex::new(r#"(?is)<font[^>]*color\s*=\s*["']?(?:goldenrod|black)["']?[^>]*>[^<]*(?:ＷＩＮ|\bWIN!|\bWIN\b)[^<]*</font>"#).unwrap()
     });
     let re_back = RE_BACK.get_or_init(|| {
-        Regex::new(r#"(?is)<p\s+align\s*=\s*["']?right["']?[^>]*>\s*<a\s+href\s*=\s*["']?ps\.html["']?[^>]*>戻る</a>\s*</p>.*"#).unwrap()
+        Regex::new(
+            r#"(?is)<p\s+align\s*=\s*["']?right["']?[^>]*>\s*(?:<a\b[^>]*\bhref\s*=\s*["']?ps\.cgi\?action=pdat["']?[^>]*>\s*データ\s*</a>\s*[／/]\s*<a\b[^>]*\bhref\s*=\s*["']?ps\.cgi\?action=slog["']?[^>]*>\s*戻る\s*</a>|<a\b[^>]*\bhref\s*=\s*["']?ps\.html["']?[^>]*>\s*戻る\s*</a>)\s*</p>.*"#,
+        )
+        .unwrap()
     });
     let normalized = strip_html_comments(raw_html).replace('\u{2212}', "ー");
     let has_win_banner = re_win.is_match(&normalized);
@@ -187,7 +190,8 @@ fn parse_turn_blocks(seg_html: &str, players: &[String; 2]) -> Vec<ParsedBlock> 
                 .filter(|s| !s.is_empty())
                 .collect();
             let text = strip_html_tags(&no_img).trim().to_string();
-            if !text.is_empty() && text != "戻る" {
+            let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            if !text.is_empty() && !matches!(compact.as_str(), "戻る" | "データ／戻る" | "データ/戻る") {
                 lines.push(ParsedLine { text, bolds });
             }
         }

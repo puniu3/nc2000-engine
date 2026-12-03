@@ -275,3 +275,15 @@ fn redirect_back_to_the_unconsumed_select_form_allows_resubmission() {
     ])
     .unwrap();
 }
+
+#[test]
+fn select_submits_lead_and_roster_checkbox_fields() {
+    let select = "<input name=ACTION value=SELECT>";
+    play(vec![
+        exchange("GET", ROOM, html(select)),
+        Exchange {
+            required_fields: &[("ACTION", "SELECT"), ("SENTE", "1"), ("P2", "1"), ("P3", "1")],
+            ..exchange("POST", ROOM, html(ENTRY_FORM))
+        },
+    ]).unwrap();
+}

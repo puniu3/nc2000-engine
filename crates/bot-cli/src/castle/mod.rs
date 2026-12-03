@@ -1009,12 +1009,16 @@ where
                 };
 
                 human_delay(ctx.args.no_human_delay, ctx.control, started, 800);
+                let (sente, p1_key, p2_key) = preview_slot_fields(picked);
                 match http.post_form(
                     ctx.room_url,
                     &[
                         ("ACTION", "CHECK"),
                         ("NAME", &ctx.args.name),
                         ("PASS", &ctx.args.pass),
+                        ("SENTE", &sente),
+                        (&p1_key, "1"),
+                        (&p2_key, "1"),
                     ],
                     1,
                 ) {
@@ -1027,7 +1031,6 @@ where
                         res = http.get(ctx.room_url)?;
                     }
                 }
-                let _ = picked;
                 continue;
             }
             PageKind::TeamPreviewSelect => {
@@ -1062,18 +1065,16 @@ where
                             last_llog_html.as_deref(),
                         ));
                     }
-                    let s0 = (picked[0] + 1).to_string();
-                    let s1 = (picked[1] + 1).to_string();
-                    let s2 = (picked[2] + 1).to_string();
+                    let (sente, p1_key, p2_key) = preview_slot_fields(picked);
                     match http.post_form(
                         ctx.room_url,
                         &[
                             ("ACTION", "SELECT"),
                             ("NAME", &ctx.args.name),
                             ("PASS", &ctx.args.pass),
-                            ("SENTE", &s0),
-                            ("P1", &s1),
-                            ("P2", &s2),
+                            ("SENTE", &sente),
+                            (&p1_key, "1"),
+                            (&p2_key, "1"),
                         ],
                         1,
                     ) {
@@ -1457,6 +1458,16 @@ fn post_was_accepted(resp: &HttpResponse, room_url: &str, submit_key: &str) -> b
         }
         _ => false,
     }
+}
+
+/// Encode 0-based `[lead, bench1, bench2]` roster indices into `PS.cgi` `CHECK`/`SELECT`
+/// form values: `SENTE=<lead+1>` plus checkbox field names `P<bench1+1>=1` and `P<bench2+1>=1`.
+fn preview_slot_fields(picked: [usize; 3]) -> (String, String, String) {
+    (
+        (picked[0] + 1).to_string(),
+        format!("P{}", picked[1] + 1),
+        format!("P{}", picked[2] + 1),
+    )
 }
 
 fn fetch_llog_with_retry(
