@@ -30,6 +30,11 @@ pub struct SessionConfig {
     pub battle_iters: u32,
     pub preview_iters: u32,
     pub random_driver: bool,
+    /// Full-pipeline verification driver: executes `decode_llog`, `sync_llog`,
+    /// `build_battle_request`, `ProtocolAgent::on_request`, and `ActionTable`
+    /// resolution on every turn (including single-option turns) while replacing
+    /// only MCTS search with uniform selection over verified `ActionTable` bindings.
+    pub probe_driver: bool,
     pub seed_pinned: bool,
     pub base_seed: u64,
     pub belief_prior: Option<Arc<BeliefPrior>>,
@@ -149,6 +154,14 @@ impl CastleSession {
 
     pub fn has_agent(&self) -> bool {
         self.agent.is_some()
+    }
+
+    pub fn tracker(&self) -> Option<&nc2000_bot::ProtocolTracker> {
+        self.agent.as_ref().map(|a| a.tracker())
+    }
+
+    pub fn cursor(&self) -> Option<&LlogCursor> {
+        self.cursor.as_ref()
     }
 
     pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>) {
@@ -298,6 +311,36 @@ impl CastleSession {
         let mut iterations = 0u32;
         let mut root_policy = None;
         let mut belief_info = None;
+
+        if self.cfg.probe_driver {
+            match agent.on_request(dex, &req_json) {
+                Ok(true) => {
+                    belief_info = serde_json::from_str(&agent.belief_info()).ok();
+                }
+                Ok(false) => {
+                    fallback = Some("preview-no-decision".to_string());
+                }
+                Err(e) => {
+                    fallback = Some(format!("preview-on-request-err:{e}"));
+                }
+            }
+            let picked = random_legal_pick(&self.own_sets, &mut self.rng)?;
+            let team_choice = format!("team {}{}{}", picked[0] + 1, picked[1] + 1, picked[2] + 1);
+            self.picked = Some(picked);
+            self.picked_confirmed = true;
+            self.agent = Some(agent);
+            return Ok(PreviewDecision {
+                my_side,
+                foe_name,
+                picked,
+                agent_choice: Some(team_choice),
+                iterations: 0,
+                think_ms: t0.elapsed().as_millis() as u64,
+                root_policy: None,
+                belief_info,
+                fallback,
+            });
+        }
 
         match agent.on_request(dex, &req_json) {
             Ok(true) => {
@@ -528,7 +571,9 @@ impl CastleSession {
         }
 
         // Single-option fast path (after syncing LLOG so persistent agent stays completely up to date).
-        if playable.len() == 1 {
+        // In `probe_driver` mode, intentionally run `build_battle_request` + `on_request` even for
+        // single-option turns so `Value="A"` auto-moves and last-survivor forced switches are verified.
+        if playable.len() == 1 && !self.cfg.probe_driver {
             return Ok(TurnDecision {
                 form_value: playable[0].value.clone(),
                 resolution: "sole-legal-option".to_string(),
@@ -700,6 +745,58 @@ impl CastleSession {
                     fallback: Some(format!("on-request-err:{e}")),
                 });
             }
+        }
+
+        if self.cfg.probe_driver {
+            let belief_info: Option<Value> = serde_json::from_str(&agent.belief_info()).ok();
+            let mut verified_choices: Vec<(String, String)> = Vec::new();
+            let mut seen_vals = std::collections::HashSet::new();
+            for (choice, form_val) in &table.bindings {
+                if playable.iter().any(|o| o.value == *form_val) && seen_vals.insert(form_val.clone())
+                {
+                    verified_choices.push((choice.clone(), form_val.clone()));
+                }
+            }
+            if let Some(auto_val) = &table.auto_value {
+                if playable.iter().any(|o| o.value == *auto_val)
+                    && seen_vals.insert(auto_val.clone())
+                {
+                    verified_choices.push(("move struggle".to_string(), auto_val.clone()));
+                }
+            }
+            let unmapped: Vec<&str> = playable
+                .iter()
+                .filter(|o| !seen_vals.contains(&o.value))
+                .map(|o| o.value.as_str())
+                .collect();
+            let (form_value, agent_choice, resolution, fallback) = if verified_choices.is_empty() {
+                (
+                    playable[0].value.clone(),
+                    None,
+                    "fallback-first-legal".to_string(),
+                    Some("probe-empty-action-table".to_string()),
+                )
+            } else {
+                let idx = self.rng.below(verified_choices.len());
+                let (choice, val) = verified_choices[idx].clone();
+                let fb = (!unmapped.is_empty())
+                    .then(|| format!("probe-unmapped-playable:{}", unmapped.join(",")));
+                (val, Some(choice), "probe-driver".to_string(), fb)
+            };
+            return Ok(TurnDecision {
+                form_value,
+                resolution,
+                agent_choice,
+                iterations: 0,
+                think_ms: t0.elapsed().as_millis() as u64,
+                root_policy: None,
+                belief_info,
+                request_json: Some(req_json),
+                protocol_delta,
+                protocol_rebuilt,
+                unrecognized_llog_lines,
+                fallback,
+            });
         }
 
         let step_res = if self.cfg.adaptive_battle {

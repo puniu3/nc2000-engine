@@ -1003,6 +1003,7 @@ fn handle_message_create(
                 lturn: 0,
                 no_human_delay: false,
                 random: false,
+                probe_driver: false,
                 events_stdout: false,
                 log_dir: Some(log_dir_clone.to_string_lossy().into_owned()),
                 belief_prior: None,

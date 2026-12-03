@@ -1100,6 +1100,12 @@ impl ProtocolTracker {
         let turn = self.turn;
         {
             let mon = &mut self.sides[side].mons[slot];
+            // Gen 2 `ToxSwitchIn`: switching a badly-poisoned mon back in downgrades
+            // `tox` -> `psn`. PS emits `|-status|...|psn|[silent]`, while Castle LLOG
+            // omits it, so mirror the Gen 2 switch-in downgrade directly in Castle mode.
+            if self.ruleset.is_castle() && mon.status == Status::Tox {
+                mon.status = Status::Psn;
+            }
             mon.appeared = true;
             mon.appear_count += 1;
             mon.switch_in_turn = turn;

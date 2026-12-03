@@ -117,36 +117,54 @@ pub fn build_battle_request(
     let (tracker_mons, _) = tracker.snapshot(my_side);
 
     // 1. Determine active roster slot (must be one of `picked`).
+    //    On `ACTION=CHANGE`, the active mon is fainted and therefore CANNOT be a
+    //    living bench switch option (`hp > 0`) when distinct species exist.
+    let living_switch_sps: Vec<&str> = if phase == TurnPhase::Change {
+        form.options
+            .iter()
+            .filter(|o| o.kind == OptionKind::Switch && o.hp.is_none_or(|h| h > 0))
+            .filter_map(|o| o.species_id.as_deref())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let slot_ok_for_change = |slot: usize| -> bool {
+        if phase != TurnPhase::Change || living_switch_sps.is_empty() {
+            return true;
+        }
+        let sp = preview_own.get(slot).map(|p| p.species_id.as_str());
+        // Reject a candidate whose species is uniquely claimed by a living switch option.
+        let Some(sp) = sp else {
+            return true;
+        };
+        let picked_same_sp = picked
+            .iter()
+            .filter(|&&s| preview_own.get(s).is_some_and(|p| p.species_id == sp))
+            .count();
+        let living_same_sp = living_switch_sps.iter().filter(|&&x| x == sp).count();
+        living_same_sp < picked_same_sp
+    };
+
     let top_sp = form.active_sides[my_side].species_id.as_deref();
     let active_slot = top_sp
         .and_then(|sp| {
-            picked
-                .iter()
-                .copied()
-                .find(|&slot| preview_own.get(slot).is_some_and(|p| p.species_id == sp))
+            picked.iter().copied().find(|&slot| {
+                preview_own.get(slot).is_some_and(|p| p.species_id == sp)
+                    && slot_ok_for_change(slot)
+            })
         })
         .or_else(|| {
             tracker
                 .side_active_slot(my_side)
-                .filter(|s| picked.contains(s))
+                .filter(|&s| picked.contains(&s) && slot_ok_for_change(s))
         })
         .or_else(|| {
             llog.and_then(|t| t.active_slot[my_side])
-                .filter(|s| picked.contains(s))
+                .filter(|&s| picked.contains(&s) && slot_ok_for_change(s))
         })
         .or_else(|| {
             if phase.is_force_switch() {
-                let living_switch_sps: Vec<&str> = form
-                    .options
-                    .iter()
-                    .filter(|o| o.kind == OptionKind::Switch && o.hp.is_none_or(|h| h > 0))
-                    .filter_map(|o| o.species_id.as_deref())
-                    .collect();
-                picked.iter().copied().find(|&slot| {
-                    preview_own
-                        .get(slot)
-                        .is_some_and(|p| !living_switch_sps.contains(&p.species_id.as_str()))
-                })
+                picked.iter().copied().find(|&slot| slot_ok_for_change(slot))
             } else {
                 None
             }
@@ -161,7 +179,8 @@ pub fn build_battle_request(
         }
     }
 
-    // 3. Validate PDAT freshness against confirmed faints and live form HP before trusting it.
+    // 3. Validate PDAT freshness against confirmed faints, live form HP/status/PP, and
+    //    synced tracker state before trusting it.
     let tracker_fainted: Vec<bool> = tracker_mons.iter().map(|m| m.fainted).collect();
     let pdat = pdat.filter(|pd| {
         !pdat_contradicts_live_state(
@@ -172,6 +191,7 @@ pub fn build_battle_request(
             picked,
             form,
             llog,
+            tracker,
             &tracker_fainted,
         )
     });
@@ -515,6 +535,13 @@ pub fn build_battle_request(
     ))
 }
 
+fn castle_status_compatible(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        if s == "tox" { "psn" } else { s }
+    }
+    norm(a) == norm(b)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pdat_contradicts_live_state(
     pdat: &PdatState,
@@ -524,6 +551,7 @@ fn pdat_contradicts_live_state(
     picked: &[usize; 3],
     form: &TurnForm,
     llog: Option<&LlogState>,
+    tracker: &ProtocolTracker,
     tracker_fainted: &[bool],
 ) -> bool {
     let mut used = vec![false; pdat.mons.len()];
@@ -564,10 +592,53 @@ fn pdat_contradicts_live_state(
                 if pdat_mon.hp != live_hp {
                     return true;
                 }
+            } else if let Some(llog_hp) = llog
+                .and_then(|t| t.last_cur_hp[my_side].get(slot).copied())
+                .flatten()
+            {
+                if !is_known_fainted && pdat_mon.hp != llog_hp {
+                    return true;
+                }
             }
-        } else if let Some(live_hp) = sw_opt.and_then(|o| o.hp) {
-            if pdat_mon.hp != live_hp {
+            if form.active_sides[my_side].status_parsed
+                && !is_known_fainted
+                && !castle_status_compatible(&pdat_mon.status, &form.active_sides[my_side].status)
+            {
                 return true;
+            }
+            if form.phase.is_force_switch() && !is_known_fainted && llog.is_some() {
+                let tracked_st = tracker.mon_status(my_side, slot).as_str();
+                if !castle_status_compatible(&pdat_mon.status, tracked_st) {
+                    return true;
+                }
+            }
+            // Verify live `<select>` W1..W4 PP agrees with PDAT move PP.
+            for o in form.options.iter().filter(|o| o.kind == OptionKind::Move) {
+                if let (Some(mid), Some(live_pp)) = (o.move_id.as_deref(), o.pp) {
+                    if let Some(pmv) = pdat_mon.moves.iter().find(|m| m.move_id == mid) {
+                        if pmv.pp != live_pp {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else if let Some(o) = sw_opt {
+            if let Some(live_hp) = o.hp {
+                if pdat_mon.hp != live_hp {
+                    return true;
+                }
+            }
+            if !is_known_fainted {
+                match &o.status {
+                    OptionStatus::None if !pdat_mon.status.is_empty() => return true,
+                    OptionStatus::MaskedDot if pdat_mon.status.is_empty() => return true,
+                    OptionStatus::Explicit(s)
+                        if !castle_status_compatible(&pdat_mon.status, s) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
         }
     }

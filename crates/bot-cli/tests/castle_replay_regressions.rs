@@ -43,6 +43,7 @@ fn session() -> CastleSession {
             battle_iters: 1,
             preview_iters: 1,
             random_driver: false,
+            probe_driver: false,
             seed_pinned: true,
             base_seed: 3,
             belief_prior: None,

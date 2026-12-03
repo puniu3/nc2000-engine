@@ -28,10 +28,11 @@ pub use llog::{
 };
 pub use page::{
     decode_battle_turn, decode_page, decode_pdat, decode_pdat_flat_rows, decode_preview,
-    parse_room_turn_limit, parse_status_text, resolve_banner_outcome, resolve_outcome,
-    ActiveSideSummary, BattleSubmitKey, CheckForm, EntryForm, FinishedReason, MatchOutcome,
-    MoveOption, OptionKind, OptionStatus, OutcomeBanner, PageState, ParseError, PdatMon, PdatMove,
-    PdatState, PreviewMon, PreviewRoster, SelectConfirmForm, TurnForm, TurnPhase,
+    extract_page_features, parse_room_turn_limit, parse_status_text, resolve_banner_outcome,
+    resolve_outcome, structural_fingerprint, ActiveSideSummary, BattleSubmitKey, CheckForm,
+    EntryForm, FinishedReason, MatchOutcome, MoveOption, OptionKind, OptionStatus, OutcomeBanner,
+    PageFeatures, PageState, ParseError, PdatMon, PdatMove, PdatState, PreviewMon, PreviewRoster,
+    SelectConfirmForm, TurnForm, TurnPhase,
 };
 pub use vocab::{fold_fullwidth_ascii, norm_key, norm_trainer_compare, pdinput_item_code, toid, Vocab};
 pub use wire::{

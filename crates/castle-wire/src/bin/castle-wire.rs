@@ -9,8 +9,9 @@ use std::path::PathBuf;
 
 use castle_wire::{
     commit_action, decode_euc_jp, decode_http, decode_llog, decode_page, decode_pdat,
-    encode_pd0_cookie, sync_llog, ActionCommit, HttpWire, LlogCursor, LlogOptions, RoomContext,
-    RoomUrl, TeamSlotSpec, TurnForm, TurnPhase, Vocab,
+    encode_pd0_cookie, extract_page_features, structural_fingerprint, sync_llog, ActionCommit,
+    HttpWire, LlogCursor, LlogOptions, RoomContext, RoomUrl, TeamSlotSpec, TurnForm, TurnPhase,
+    Vocab,
 };
 use serde_json::{json, Value};
 
@@ -24,6 +25,7 @@ Usage:
   castle-wire decode-llog [--emit-next-turn] [--euc-jp] [--format json|ps] [--file PATH]
   castle-wire commit --room-url URL --name NAME --pass PASS --commit-json JSON [--status 200] [--location STR] [--euc-jp] [--file PATH]
   castle-wire encode-pd0 [--file TEAM_JSON]
+  castle-wire fingerprint --room-url URL [--status 200] [--location STR] [--euc-jp] [--file PATH]
   castle-wire verify-corpus --dir DIR [--incremental] [--strict]";
 
 fn read_input_bytes(file: Option<&PathBuf>) -> Result<Vec<u8>, String> {
@@ -421,6 +423,61 @@ fn cmd_verify_corpus(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_fingerprint(args: &[String]) -> Result<(), String> {
+    let mut room_url = None;
+    let mut status = 200u16;
+    let mut location = String::new();
+    let mut euc_jp = false;
+    let mut file = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--room-url" => room_url = Some(next_arg(args, &mut i, "--room-url")?.to_string()),
+            "--status" => {
+                status = next_arg(args, &mut i, "--status")?
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --status: {e}"))?;
+            }
+            "--location" => location = next_arg(args, &mut i, "--location")?.to_string(),
+            "--euc-jp" => euc_jp = true,
+            "--file" => file = Some(PathBuf::from(next_arg(args, &mut i, "--file")?)),
+            other => return Err(format!("unknown arg `{other}`")),
+        }
+        i += 1;
+    }
+    let room_url = RoomUrl::parse(room_url.as_deref().ok_or("missing --room-url")?)
+        .map_err(|e| e.to_string())?;
+    let (html, bad) = if matches!(status, 301 | 302) && !location.trim().is_empty() {
+        (String::new(), false)
+    } else {
+        read_html(file.as_ref(), euc_jp)?
+    };
+    let wire = HttpWire {
+        status_code: status,
+        location,
+        set_cookies: Vec::new(),
+        html: html.clone(),
+        had_encoding_errors: bad,
+    };
+    let state = decode_page(&wire, &room_url, Vocab::shared());
+    let fp = structural_fingerprint(&wire, &room_url, Vocab::shared());
+    let features = extract_page_features(&html);
+    println!(
+        "{}",
+        json!({
+            "fingerprint": fp,
+            "page": state,
+            "actions": features.action_values,
+            "inputs": features.input_names,
+            "selects": features.select_names,
+            "submits": features.submit_values,
+            "has_meta_refresh": features.has_meta_refresh,
+            "has_action_end_link": features.has_action_end_link,
+        })
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
@@ -434,6 +491,7 @@ fn main() {
         "decode-llog" => cmd_decode_llog(&args[1..]),
         "commit" => cmd_commit(&args[1..]),
         "encode-pd0" => cmd_encode_pd0(&args[1..]),
+        "fingerprint" => cmd_fingerprint(&args[1..]),
         "verify-corpus" => cmd_verify_corpus(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     };

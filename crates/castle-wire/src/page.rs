@@ -362,6 +362,189 @@ pub(crate) fn parse_banner_text(raw: &str) -> Option<OutcomeBanner> {
     }
 }
 
+/// Normalized structural features extracted from comment-stripped `PS.cgi` HTML.
+///
+/// Centralizing control text (`submit_values`), form actions, headings, banners, and
+/// `<meta http-equiv="refresh">` prevents classification drift where visible-only
+/// `plain_text()` misses `<input type="submit" value="...">` or button labels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageFeatures {
+    pub title: String,
+    pub h1: Option<(String, String)>,
+    pub text: String,
+    pub has_any_action: bool,
+    pub action_values: Vec<String>,
+    pub input_names: Vec<String>,
+    pub select_names: Vec<String>,
+    pub submit_values: Vec<String>,
+    pub has_meta_refresh: bool,
+    pub has_action_end_link: bool,
+    pub banner: Option<OutcomeBanner>,
+}
+
+impl PageFeatures {
+    /// True iff `needle` appears in visible body text OR any submit/button control value.
+    pub fn has_control_text(&self, needle: &str) -> bool {
+        self.text.contains(needle) || self.submit_values.iter().any(|v| v.contains(needle))
+    }
+
+    /// True iff the page is a `PS.cgi` `ERROR!` document (`<title>` or `<h1>`).
+    pub fn is_server_error(&self) -> bool {
+        self.title.eq_ignore_ascii_case("ERROR!")
+            || self
+                .h1
+                .as_ref()
+                .is_some_and(|(h1, _)| h1.eq_ignore_ascii_case("ERROR!"))
+    }
+}
+
+/// Extract normalized structural features from raw `PS.cgi` HTML.
+pub fn extract_page_features(html: &str) -> PageFeatures {
+    let tokens = tokenize(html);
+    let (features, _) = extract_page_features_from_tokens(&tokens);
+    features
+}
+
+fn extract_page_features_from_tokens(tokens: &[Token]) -> (PageFeatures, Vec<HtmlForm>) {
+    use std::collections::BTreeSet;
+
+    let title = extract_title(tokens);
+    let h1 = extract_h1_and_after(tokens);
+    let text = plain_text(tokens);
+    let forms = extract_forms(tokens);
+    let has_meta_refresh = has_meta_refresh(tokens);
+    let banner = parse_official_banner_from_tokens(tokens);
+    let has_action_end_link = extract_links(tokens)
+        .iter()
+        .any(|l| l.href.to_ascii_uppercase().contains("PS.CGI?ACTION=END"))
+        || text.to_ascii_uppercase().contains("PS.CGI?ACTION=END");
+
+    let mut action_set = BTreeSet::new();
+    let mut input_set = BTreeSet::new();
+    let mut select_set = BTreeSet::new();
+    let mut submit_set = BTreeSet::new();
+    let mut has_any_action = false;
+
+    for f in &forms {
+        for inp in &f.inputs {
+            if inp.name.eq_ignore_ascii_case("ACTION") {
+                has_any_action = true;
+                let v = inp.value.trim().to_ascii_uppercase();
+                if !v.is_empty() {
+                    action_set.insert(v);
+                }
+            }
+            if !inp.name.is_empty() {
+                input_set.insert(inp.name.to_ascii_uppercase());
+            }
+            if matches!(inp.input_type.as_str(), "submit" | "button") && !inp.value.trim().is_empty()
+            {
+                submit_set.insert(inp.value.trim().to_string());
+            }
+        }
+        for sel in &f.selects {
+            if !sel.name.is_empty() {
+                select_set.insert(sel.name.to_ascii_uppercase());
+            }
+        }
+    }
+
+    for t in tokens {
+        if let Token::StartTag { name, attrs, .. } = t {
+            if name == "button" {
+                let btn_ty = Token::attr(attrs, "type")
+                    .unwrap_or("submit")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(btn_ty.as_str(), "" | "submit" | "button") {
+                    if let Some(val) = Token::attr(attrs, "value") {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            submit_set.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let features = PageFeatures {
+        title,
+        h1,
+        text,
+        has_any_action,
+        action_values: action_set.into_iter().collect(),
+        input_names: input_set.into_iter().collect(),
+        select_names: select_set.into_iter().collect(),
+        submit_values: submit_set.into_iter().collect(),
+        has_meta_refresh,
+        has_action_end_link,
+        banner,
+    };
+    (features, forms)
+}
+
+/// Compute a deterministic, PII-free structural fingerprint for a `PS.cgi` response.
+///
+/// Independent of trainer names, HP numbers, move labels, and timestamps; groups
+/// structurally identical HTML pages for fixture promotion and anomaly deduplication.
+pub fn structural_fingerprint(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> String {
+    let page = decode_page(wire, request_url, vocab);
+    let page_tag = match &page {
+        PageState::RedirectPdinput { .. } => "redirect_pdinput",
+        PageState::RedirectOther { .. } => "redirect_other",
+        PageState::Finished {
+            reason: FinishedReason::RedirectPsHtml,
+            ..
+        } => "finished_redirect",
+        PageState::Finished {
+            reason: FinishedReason::MatchEndPage,
+            ..
+        } => "finished_page",
+        PageState::ServerError { .. } => "server_error",
+        PageState::WaitingEntry => "waiting_entry",
+        PageState::WaitingSelect => "waiting_select",
+        PageState::SelectDone => "select_done",
+        PageState::WaitingTurn => "waiting_turn",
+        PageState::Entry(f) => {
+            if f.p1_waiting {
+                "entry_occupied"
+            } else {
+                "entry_empty"
+            }
+        }
+        PageState::PreviewCheck(_) => "preview_check",
+        PageState::PreviewSelect(_) => "preview_select",
+        PageState::BattleTurn(f) => match f.phase {
+            TurnPhase::Input => "battle_input",
+            TurnPhase::Change => "battle_change",
+            TurnPhase::Batonn => "battle_batonn",
+        },
+        PageState::Unknown => "unknown",
+    };
+    if matches!(wire.status_code, 301 | 302) && !wire.location.trim().is_empty() {
+        return format!("http={}|page={page_tag}", wire.status_code);
+    }
+    let feat = extract_page_features(&wire.html);
+    let err_flag = u8::from(feat.is_server_error());
+    let ref_flag = u8::from(feat.has_meta_refresh);
+    let end_flag = u8::from(feat.has_action_end_link);
+    let ban_flag = match &feat.banner {
+        Some(OutcomeBanner::Win { .. }) => "win",
+        Some(OutcomeBanner::Lose { .. }) => "lose",
+        Some(OutcomeBanner::Draw) => "draw",
+        None => "none",
+    };
+    format!(
+        "http={}|page={page_tag}|err={err_flag}|refresh={ref_flag}|end={end_flag}|banner={ban_flag}|actions={}|inputs={}|selects={}|submits={}",
+        wire.status_code,
+        feat.action_values.join(","),
+        feat.input_names.join(","),
+        feat.select_names.join(","),
+        feat.submit_values.len(),
+    )
+}
+
 /// Classify and parse a `PS.cgi` HTTP response into a typed `PageState`.
 pub fn decode_page(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> PageState {
     let loc = wire.location.trim();
@@ -390,21 +573,12 @@ pub fn decode_page(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> Pag
     }
 
     let tokens = tokenize(&wire.html);
-    let title = extract_title(&tokens);
-    let h1_info = extract_h1_and_after(&tokens);
-    let text = plain_text(&tokens);
-    let forms = extract_forms(&tokens);
-    let has_any_action = forms
-        .iter()
-        .any(|f| f.inputs.iter().any(|i| i.name.eq_ignore_ascii_case("ACTION")));
+    let (feat, forms) = extract_page_features_from_tokens(&tokens);
 
     // 2. Server Error
-    if title.eq_ignore_ascii_case("ERROR!")
-        || h1_info
-            .as_ref()
-            .is_some_and(|(h1, _)| h1.eq_ignore_ascii_case("ERROR!"))
-    {
-        let message = h1_info
+    if feat.is_server_error() {
+        let message = feat
+            .h1
             .map(|(_, after)| after)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "ERROR".to_string());
@@ -412,31 +586,26 @@ pub fn decode_page(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> Pag
     }
 
     // 3. Match Finished
-    let banner = parse_official_banner_from_tokens(&tokens);
-    let has_action_end_link = extract_links(&tokens)
-        .iter()
-        .any(|l| l.href.to_ascii_uppercase().contains("PS.CGI?ACTION=END"))
-        || text.to_ascii_uppercase().contains("PS.CGI?ACTION=END");
-    if banner.is_some() || has_action_end_link {
+    if feat.banner.is_some() || feat.has_action_end_link {
         return PageState::Finished {
             reason: FinishedReason::MatchEndPage,
-            outcome_banner: banner,
+            outcome_banner: feat.banner,
         };
     }
 
     // 4. Waiting states
-    if (text.contains("エントリーしました") || text.contains("エントリー完了しました"))
-        && !has_any_action
+    if (feat.text.contains("エントリーしました") || feat.text.contains("エントリー完了しました"))
+        && !feat.has_any_action
     {
         return PageState::WaitingEntry;
     }
-    if text.contains("入力終了、相手の入力を待って下さい") {
+    if feat.text.contains("入力終了、相手の入力を待って下さい") {
         return PageState::WaitingSelect;
     }
-    if text.contains("入力が完了しました") && !has_any_action {
+    if feat.text.contains("入力が完了しました") && !feat.has_any_action {
         return PageState::SelectDone;
     }
-    if text.contains("相手の入力を待っています") || title.contains("入力待ち") {
+    if feat.text.contains("相手の入力を待っています") || feat.title.contains("入力待ち") {
         return PageState::WaitingTurn;
     }
 
@@ -444,8 +613,8 @@ pub fn decode_page(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> Pag
     if let Some((action_val, form)) = find_known_action_form(&forms) {
         match action_val {
             "ENTORY" => {
-                let p1_name = extract_entory_p1_name(&tokens, &text);
-                let host_lturn = parse_room_turn_limit_from_tokens(&tokens, &forms, &text);
+                let p1_name = extract_entory_p1_name(&tokens, &feat.text);
+                let host_lturn = parse_room_turn_limit_from_tokens(&tokens, &forms, &feat.text);
                 let declared_inputs = form
                     .inputs
                     .iter()
@@ -461,7 +630,7 @@ pub fn decode_page(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> Pag
             }
             "CHECK" => {
                 let roster = decode_preview_from_tokens(&tokens, vocab).ok();
-                let host_lturn = parse_room_turn_limit_from_tokens(&tokens, &forms, &text);
+                let host_lturn = parse_room_turn_limit_from_tokens(&tokens, &forms, &feat.text);
                 let sente_values = form
                     .inputs
                     .iter()
@@ -528,23 +697,21 @@ pub fn decode_page(wire: &HttpWire, request_url: &RoomUrl, vocab: &Vocab) -> Pag
     }
 
     // 6. `<meta http-equiv="refresh">` fallbacks
-    if has_meta_refresh(&tokens) {
-        if text.contains("エントリー待ち") && text.contains("対戦者を待っています") {
+    if feat.has_meta_refresh {
+        if feat.text.contains("エントリー待ち") && feat.text.contains("対戦者を待っています")
+        {
             return PageState::WaitingEntry;
         }
-        let has_refresh_control = text.contains("更新")
-            || forms.iter().any(|f| {
-                f.inputs
-                    .iter()
-                    .any(|i| i.input_type == "submit" && i.value.contains("更新"))
-            });
-        if text.contains("使用ポケモン選択") && has_refresh_control && !has_any_action {
+        if feat.text.contains("使用ポケモン選択")
+            && feat.has_control_text("更新")
+            && !feat.has_any_action
+        {
             return PageState::WaitingSelect;
         }
     }
 
     // 7. Form select recovery (ONLY when `<input name="ACTION">` is absent!)
-    if !has_any_action {
+    if !feat.has_any_action {
         let mut recovered = decode_battle_turn_from_tokens(&tokens, None, TurnPhase::Input, vocab);
         if !recovered.options.is_empty() && recovered.has_now_input {
             let all_switches = recovered

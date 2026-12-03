@@ -8,6 +8,7 @@
 //!   `mod.rs`       — thin polling/submission shell, plaintext logs, NDJSON `--events-stdout`
 
 pub mod bridge;
+pub mod fsm;
 pub mod session;
 pub mod transport;
 
@@ -34,9 +35,14 @@ use crate::assets::{
     live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso,
 };
+use crate::castle::fsm::{
+    BattleTurnDecision, CheckDecision, EntryDecision, FinishedDecision, PdinputDecision,
+    PendingPost, RedirectDecision, RunnerFsm, SelectDecision, ServerErrorDecision,
+    UnknownDecision, MAX_POST_RETRIES,
+};
 use crate::castle::session::{
-    base_meta_pool, castle_ruleset_for_lturn, first_legal_pick, legal_options_json, CastleSession,
-    SessionConfig,
+    base_meta_pool, castle_ruleset_for_lturn, detect_my_side, first_legal_pick, legal_options_json,
+    CastleSession, SessionConfig,
 };
 use crate::castle::transport::{prepare_castle_team, CastleTransport, PbsTcpTransport};
 use crate::logger::{append_jsonl, safe_eprintln, safe_println, write_text_atomic};
@@ -78,8 +84,10 @@ pub struct CastleArgs {
     pub lturn: u16,
     /// Disable human-like minimum pacing delays
     pub no_human_delay: bool,
-    /// Uniform legal driver (no search)
+    /// Uniform legal driver (no search, skips protocol bridge)
     pub random: bool,
+    /// Full-pipeline probe driver (runs LLOG sync, bridge, `on_request`, `ActionTable`, skips MCTS)
+    pub probe_driver: bool,
     /// Emit NDJSON lifecycle events to stdout (diagnostic logs go to stderr)
     pub events_stdout: bool,
     /// Directory for plaintext decision/match/anomaly/raw-HTML logs
@@ -113,6 +121,7 @@ impl Default for CastleArgs {
             lturn: 0,
             no_human_delay: false,
             random: false,
+            probe_driver: false,
             events_stdout: false,
             log_dir: None,
             belief_prior: None,
@@ -180,7 +189,7 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
 }
 
 pub fn run_with_hooks<S, F>(
-    args: CastleArgs,
+    mut args: CastleArgs,
     is_shutdown: S,
     on_entry: F,
 ) -> Result<(), String>
@@ -188,6 +197,8 @@ where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
 {
+    // Always enforce polite >=500ms polling floor on real network transport.
+    args.poll_ms = args.poll_ms.max(500);
     run_loop(args, is_shutdown, on_entry, |ctx, game_idx, team, pd0, session, on_entry| {
         let mut transport = PbsTcpTransport::new();
         play_one_game(ctx, &mut transport, game_idx, team, pd0, session, on_entry)
@@ -337,6 +348,7 @@ where
             battle_iters,
             preview_iters,
             random_driver: args.random,
+            probe_driver: args.probe_driver,
             seed_pinned,
             base_seed,
             belief_prior: belief_prior.clone(),
@@ -377,7 +389,7 @@ where
         if is_shutdown() || (args.games > 0 && game_idx >= args.games) {
             break;
         }
-        if !sleep_ctrl(&is_shutdown, Duration::from_secs(3)) {
+        if !args.no_human_delay && !sleep_ctrl(&is_shutdown, Duration::from_secs(3)) {
             break;
         }
     }
@@ -400,16 +412,6 @@ struct GameCtx<'a> {
 
 struct GameSummary {
     outcome: String,
-}
-
-const MAX_POST_RETRIES: u32 = 3;
-const MAX_SELECT_RETRIES: u32 = 5;
-
-#[derive(Clone, Debug)]
-struct PendingPost {
-    submit_key: BattleSubmitKey,
-    option_value: String,
-    attempts: u32,
 }
 
 fn log_anomaly(
@@ -493,26 +495,13 @@ where
     transport.set_cookie(room_url_str, "PASS", &encode_euc_jp_percent(&ctx.args.pass))?;
     transport.set_cookie(room_url_str, "NAME", &encode_euc_jp_percent(&ctx.args.name))?;
 
-    let mut entered = false;
+    let mut fsm = RunnerFsm::new();
     let mut entry_emitted = false;
-    let mut entry_attempts = 0u32;
-    let mut match_started = false;
     let mut waiting_since: Option<Instant> = None;
-    let mut joined_as_p2 = false;
-    let mut last_submitted_key: Option<BattleSubmitKey> = None;
-    let mut pending_retry: Option<PendingPost> = None;
-    let mut preview_sent = false;
-    let mut select_attempts = 0u32;
-    let mut check_attempts = 0u32;
-    let mut redirect_streak = 0u32;
-    let mut pdinput_attempts = 0u32;
-    let mut stale_title_resets = 0u32;
     let mut decisions = 0u32;
     let mut last_turn = 0u16;
     let mut last_llog_html: Option<String> = None;
     let mut rematch_checked = false;
-    let mut unknown_streak = 0u32;
-    let mut error_streak = 0u32;
 
     let mut emit_entry = |status: &str, reason: Option<&str>| {
         if entry_emitted {
@@ -612,7 +601,7 @@ where
         }
     };
 
-    let poll_dur = Duration::from_millis(ctx.args.poll_ms.max(500));
+    let poll_dur = Duration::from_millis(ctx.args.poll_ms);
     if (ctx.control)() {
         return Ok(finish_game(
             "ABORTED",
@@ -629,8 +618,7 @@ where
     loop {
         let page = decode_page(&wire, &current_url, Vocab::shared());
         if (ctx.control)() {
-            let confirmed_waiting = entered || matches!(page, PageState::WaitingEntry);
-            if confirmed_waiting && !match_started {
+            if fsm.should_withdraw_on_shutdown(&page) {
                 if let Ok(op) = commit_action(&page, &ActionCommit::Withdraw, &room_ctx) {
                     let _ = transport.execute(&op, 1);
                 }
@@ -653,26 +641,26 @@ where
 
         match page {
             PageState::Finished { reason, .. } => {
-                if !entered
-                    && !match_started
-                    && decisions == 0
-                    && reason == FinishedReason::MatchEndPage
-                    && stale_title_resets < 2
-                {
-                    stale_title_resets += 1;
-                    let op = commit_action(&page, &ActionCommit::ResetStaleTitle, &room_ctx)
-                        .map_err(|e| e.to_string())?;
-                    current_url = op_target_url(&op, ctx.room_url);
-                    wire = transport.execute(&op, 6)?;
-                    continue;
-                }
-                if !entered {
-                    emit_entry("failed", Some(finished_reason_str(reason)));
+                match fsm.on_finished(reason, decisions) {
+                    FinishedDecision::ResetStaleTitle => {
+                        let op = commit_action(&page, &ActionCommit::ResetStaleTitle, &room_ctx)
+                            .map_err(|e| e.to_string())?;
+                        current_url = op_target_url(&op, ctx.room_url);
+                        wire = transport.execute(&op, 6)?;
+                        continue;
+                    }
+                    FinishedDecision::FinishMatch { emit_entry_failed } => {
+                        if emit_entry_failed {
+                            emit_entry("failed", Some(finished_reason_str(reason)));
+                        }
+                    }
                 }
                 let final_llog = fetch_llog_with_retry(
                     transport,
                     ctx.room_url,
-                    session.preview.as_ref(),
+                    &session,
+                    None,
+                    !ctx.args.no_human_delay,
                     ctx.control,
                 )
                 .or_else(|| last_llog_html.clone());
@@ -697,27 +685,32 @@ where
                 ));
             }
             PageState::RedirectOther { ref location } => {
-                redirect_streak += 1;
-                if redirect_streak > 10 {
-                    log_anomaly(
-                        ctx,
-                        &match_id,
-                        "REDIRECT_LOOP",
-                        &format!("redirect_streak={redirect_streak} location={location}"),
-                        Some(&wire.html),
-                    );
-                    if !entered {
-                        emit_entry("failed", Some("redirect_loop"));
+                let throttle = match fsm.on_redirect_other() {
+                    RedirectDecision::Follow { throttle, .. } => throttle,
+                    RedirectDecision::AbortLoop {
+                        streak,
+                        emit_entry_failed,
+                    } => {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "REDIRECT_LOOP",
+                            &format!("redirect_streak={streak} location={location}"),
+                            Some(&wire.html),
+                        );
+                        if emit_entry_failed {
+                            emit_entry("failed", Some("redirect_loop"));
+                        }
+                        return Ok(finish_game(
+                            "ERROR",
+                            false,
+                            decisions,
+                            last_turn,
+                            &session,
+                            last_llog_html.as_deref(),
+                        ));
                     }
-                    return Ok(finish_game(
-                        "ERROR",
-                        false,
-                        decisions,
-                        last_turn,
-                        &session,
-                        last_llog_html.as_deref(),
-                    ));
-                }
+                };
                 let op = match commit_action(&page, &ActionCommit::FollowRedirect, &room_ctx) {
                     Ok(op) => op,
                     Err(CommitError::CrossOriginRedirect { target }) => {
@@ -734,7 +727,7 @@ where
                     }
                     Err(e) => return Err(e.to_string()),
                 };
-                if redirect_streak > 2 && !sleep_ctrl(ctx.control, Duration::from_millis(500)) {
+                if throttle && !sleep_ctrl(ctx.control, Duration::from_millis(500)) {
                     continue;
                 }
                 current_url = op_target_url(&op, ctx.room_url);
@@ -742,25 +735,35 @@ where
                 continue;
             }
             PageState::ServerError { ref message } => {
-                error_streak += 1;
-                diag(ctx.args, &format!("PS.cgi ERROR ({error_streak}): {message}"));
-                log_anomaly(ctx, &match_id, "SERVER_ERROR", message, Some(&wire.html));
-                if !entered && message.contains("入室") {
-                    emit_entry("failed", Some("room_occupied"));
-                    return Ok(finish_game("FAILED", false, decisions, last_turn, &session, None));
-                }
-                if error_streak >= 10 {
-                    if !entered {
-                        emit_entry("failed", Some("server_error"));
+                match fsm.on_server_error(message) {
+                    ServerErrorDecision::FailRoomOccupied => {
+                        diag(ctx.args, &format!("PS.cgi ERROR: {message}"));
+                        log_anomaly(ctx, &match_id, "SERVER_ERROR", message, Some(&wire.html));
+                        emit_entry("failed", Some("room_occupied"));
+                        return Ok(finish_game("FAILED", false, decisions, last_turn, &session, None));
                     }
-                    return Ok(finish_game(
-                        "ERROR",
-                        false,
-                        decisions,
-                        last_turn,
-                        &session,
-                        last_llog_html.as_deref(),
-                    ));
+                    ServerErrorDecision::AbortMaxErrors {
+                        streak,
+                        emit_entry_failed,
+                    } => {
+                        diag(ctx.args, &format!("PS.cgi ERROR ({streak}): {message}"));
+                        log_anomaly(ctx, &match_id, "SERVER_ERROR", message, Some(&wire.html));
+                        if emit_entry_failed {
+                            emit_entry("failed", Some("server_error"));
+                        }
+                        return Ok(finish_game(
+                            "ERROR",
+                            false,
+                            decisions,
+                            last_turn,
+                            &session,
+                            last_llog_html.as_deref(),
+                        ));
+                    }
+                    ServerErrorDecision::RetryPoll { streak } => {
+                        diag(ctx.args, &format!("PS.cgi ERROR ({streak}): {message}"));
+                        log_anomaly(ctx, &match_id, "SERVER_ERROR", message, Some(&wire.html));
+                    }
                 }
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
@@ -770,9 +773,8 @@ where
                 continue;
             }
             PageState::Entry(ref entry_form) => {
-                error_streak = 0;
-                unknown_streak = 0;
-                if entered {
+                if fsm.is_entered() {
+                    fsm.on_entry_wait();
                     return Ok(finish_game(
                         "END",
                         false,
@@ -790,6 +792,7 @@ where
                 };
                 match commit_action(&page, &commit, &room_ctx) {
                     Err(CommitError::RoomOccupied { p1_name }) => {
+                        fsm.on_entry_wait();
                         diag(
                             ctx.args,
                             &format!("room {room_tag} occupied (P1={p1_name:?}); cannot host"),
@@ -800,6 +803,7 @@ where
                     Ok(HttpOp::Wait {
                         reason: WaitReason::WaitingForHost,
                     }) => {
+                        fsm.on_entry_wait();
                         if !sleep_ctrl(ctx.control, poll_dur) {
                             continue;
                         }
@@ -808,21 +812,33 @@ where
                         continue;
                     }
                     Ok(op) => {
-                        entry_attempts += 1;
-                        if entry_attempts > 3 {
-                            emit_entry("failed", Some("entry_rejected"));
-                            return Ok(finish_game("FAILED", false, 0, 0, &session, None));
+                        match fsm.on_entry_page(entry_form.p1_waiting) {
+                            EntryDecision::FinishAlreadyEntered => {
+                                return Ok(finish_game(
+                                    "END",
+                                    false,
+                                    decisions,
+                                    last_turn,
+                                    &session,
+                                    last_llog_html.as_deref(),
+                                ));
+                            }
+                            EntryDecision::FailEntryRejected => {
+                                emit_entry("failed", Some("entry_rejected"));
+                                return Ok(finish_game("FAILED", false, 0, 0, &session, None));
+                            }
+                            EntryDecision::SubmitEntry { joined_as_p2 } => {
+                                if joined_as_p2 {
+                                    adopt_host_lturn(entry_form.host_lturn, true, &mut session);
+                                    diag(ctx.args, &format!("joining room {room_tag} as P2..."));
+                                } else {
+                                    diag(ctx.args, &format!("hosting room {room_tag} as P1..."));
+                                }
+                                current_url = op_target_url(&op, ctx.room_url);
+                                wire = transport.execute(&op, 2)?;
+                                continue;
+                            }
                         }
-                        if entry_form.p1_waiting {
-                            joined_as_p2 = true;
-                            adopt_host_lturn(entry_form.host_lturn, true, &mut session);
-                            diag(ctx.args, &format!("joining room {room_tag} as P2..."));
-                        } else {
-                            diag(ctx.args, &format!("hosting room {room_tag} as P1..."));
-                        }
-                        current_url = op_target_url(&op, ctx.room_url);
-                        wire = transport.execute(&op, 2)?;
-                        continue;
                     }
                     Err(e) => return Err(e.to_string()),
                 }
@@ -831,17 +847,19 @@ where
                 ref location,
                 ref sim,
             } => {
-                redirect_streak = 0;
-                pdinput_attempts += 1;
-                if pdinput_attempts > 6 {
+                if let PdinputDecision::AbortMaxRetries {
+                    attempt,
+                    emit_entry_failed,
+                } = fsm.on_redirect_pdinput()
+                {
                     log_anomaly(
                         ctx,
                         &match_id,
                         "PDINPUT_RETRY_MAX",
-                        &format!("attempts={pdinput_attempts} location={location}"),
+                        &format!("attempts={attempt} location={location}"),
                         Some(&wire.html),
                     );
-                    if !entered {
+                    if emit_entry_failed {
                         emit_entry("failed", Some("pdinput_loop"));
                     }
                     return Ok(finish_game(
@@ -904,11 +922,7 @@ where
                 continue;
             }
             PageState::WaitingEntry => {
-                error_streak = 0;
-                unknown_streak = 0;
-                redirect_streak = 0;
-                if !entered {
-                    entered = true;
+                if fsm.on_waiting_entry() {
                     waiting_since = Some(Instant::now());
                     diag(
                         ctx.args,
@@ -937,35 +951,37 @@ where
                 continue;
             }
             PageState::PreviewCheck(ref check_form) => {
-                error_streak = 0;
-                unknown_streak = 0;
-                redirect_streak = 0;
-                check_attempts += 1;
-                if check_attempts > MAX_SELECT_RETRIES {
-                    log_anomaly(
-                        ctx,
-                        &match_id,
-                        "CHECK_REJECTED_MAX",
-                        &format!("attempts={check_attempts}"),
-                        Some(&wire.html),
-                    );
-                    return Ok(finish_game(
-                        "ERROR",
-                        false,
-                        decisions,
-                        last_turn,
-                        &session,
-                        last_llog_html.as_deref(),
-                    ));
-                }
-                if !entered {
-                    entered = true;
+                let (needs_poll_sleep, newly_entered) = match fsm.on_preview_check() {
+                    CheckDecision::Proceed {
+                        needs_poll_sleep,
+                        newly_entered,
+                        ..
+                    } => (needs_poll_sleep, newly_entered),
+                    CheckDecision::AbortMaxRetries { attempt } => {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "CHECK_REJECTED_MAX",
+                            &format!("attempts={attempt}"),
+                            Some(&wire.html),
+                        );
+                        return Ok(finish_game(
+                            "ERROR",
+                            false,
+                            decisions,
+                            last_turn,
+                            &session,
+                            last_llog_html.as_deref(),
+                        ));
+                    }
+                };
+                if newly_entered {
                     emit_entry("success", None);
                 }
-                if check_attempts > 1 && !sleep_ctrl(ctx.control, poll_dur) {
+                if needs_poll_sleep && !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
-                adopt_host_lturn(check_form.host_lturn, joined_as_p2, &mut session);
+                adopt_host_lturn(check_form.host_lturn, fsm.joined_as_p2(), &mut session);
 
                 let started = Instant::now();
                 let picked = if let Some(prev_pick) = session.picked {
@@ -986,8 +1002,8 @@ where
                         }
                     }
                     let dec = session.decide_preview_roster(ctx.dex, preview_roster)?;
-                    if !match_started {
-                        match_started = true;
+                    if !fsm.is_in_match() {
+                        fsm.mark_match_started();
                         emit_event(
                             ctx.args.events_stdout,
                             &json!({
@@ -1064,14 +1080,7 @@ where
                 continue;
             }
             PageState::PreviewSelect(ref select_form) => {
-                error_streak = 0;
-                unknown_streak = 0;
-                redirect_streak = 0;
-                if !entered {
-                    entered = true;
-                    emit_entry("success", None);
-                }
-                match_started = true;
+                let select_dec = fsm.on_preview_select();
                 let picked = match session.picked {
                     Some(p) => p,
                     None => {
@@ -1084,14 +1093,13 @@ where
                         }
                     }
                 };
-                if !preview_sent {
-                    select_attempts += 1;
-                    if select_attempts > MAX_SELECT_RETRIES {
+                match select_dec {
+                    SelectDecision::AbortMaxRetries { attempt } => {
                         log_anomaly(
                             ctx,
                             &match_id,
                             "SELECT_REJECTED_MAX",
-                            &format!("attempts={select_attempts}"),
+                            &format!("attempts={attempt}"),
                             Some(&wire.html),
                         );
                         return Ok(finish_game(
@@ -1103,93 +1111,101 @@ where
                             last_llog_html.as_deref(),
                         ));
                     }
-                    let op = match commit_action(
-                        &page,
-                        &ActionCommit::ConfirmPreview {
-                            picked: picked.to_vec(),
-                        },
-                        &room_ctx,
-                    ) {
-                        Ok(op) => op,
-                        Err(e) => {
-                            log_anomaly(
-                                ctx,
-                                &match_id,
-                                "SELECT_COMMIT_ERROR",
-                                &e.to_string(),
-                                Some(&wire.html),
-                            );
-                            return Err(e.to_string());
+                    SelectDecision::WaitAlreadySent { newly_entered } => {
+                        if newly_entered {
+                            emit_entry("success", None);
                         }
-                    };
-                    match transport.execute(&op, 1) {
-                        Ok(r) => {
-                            let post_url = op_target_url(&op, ctx.room_url);
-                            let post_page = decode_page(&r, &post_url, Vocab::shared());
-                            match verify_select_post_outcome(&post_page) {
-                                SelectPostOutcome::Rejected => {
-                                    if let PageState::ServerError { ref message } = post_page {
-                                        log_anomaly(
-                                            ctx,
-                                            &match_id,
-                                            "SELECT_POST_REJECTED",
-                                            message,
-                                            Some(&r.html),
-                                        );
-                                    } else {
-                                        log_anomaly(
-                                            ctx,
-                                            &match_id,
-                                            "SELECT_UNCONSUMED",
-                                            &format!("attempt={select_attempts}"),
-                                            Some(&r.html),
-                                        );
+                        if !sleep_ctrl(ctx.control, poll_dur) {
+                            continue;
+                        }
+                        current_url = ctx.room_url.clone();
+                        wire = transport.get(room_url_str)?;
+                    }
+                    SelectDecision::SubmitConfirm {
+                        attempt,
+                        newly_entered,
+                    } => {
+                        if newly_entered {
+                            emit_entry("success", None);
+                        }
+                        let op = match commit_action(
+                            &page,
+                            &ActionCommit::ConfirmPreview {
+                                picked: picked.to_vec(),
+                            },
+                            &room_ctx,
+                        ) {
+                            Ok(op) => op,
+                            Err(e) => {
+                                log_anomaly(
+                                    ctx,
+                                    &match_id,
+                                    "SELECT_COMMIT_ERROR",
+                                    &e.to_string(),
+                                    Some(&wire.html),
+                                );
+                                return Err(e.to_string());
+                            }
+                        };
+                        match transport.execute(&op, 1) {
+                            Ok(r) => {
+                                let post_url = op_target_url(&op, ctx.room_url);
+                                let post_page = decode_page(&r, &post_url, Vocab::shared());
+                                let outcome = verify_select_post_outcome(&post_page);
+                                fsm.on_select_post_outcome(outcome);
+                                match outcome {
+                                    SelectPostOutcome::Rejected => {
+                                        if let PageState::ServerError { ref message } = post_page {
+                                            log_anomaly(
+                                                ctx,
+                                                &match_id,
+                                                "SELECT_POST_REJECTED",
+                                                message,
+                                                Some(&r.html),
+                                            );
+                                        } else {
+                                            log_anomaly(
+                                                ctx,
+                                                &match_id,
+                                                "SELECT_UNCONSUMED",
+                                                &format!("attempt={attempt}"),
+                                                Some(&r.html),
+                                            );
+                                        }
+                                        if !sleep_ctrl(ctx.control, poll_dur) {
+                                            continue;
+                                        }
+                                        current_url = ctx.room_url.clone();
+                                        wire = transport.get(room_url_str)?;
                                     }
-                                    if !sleep_ctrl(ctx.control, poll_dur) {
-                                        continue;
+                                    SelectPostOutcome::FollowRedirect => {
+                                        current_url = post_url;
+                                        wire = r;
                                     }
-                                    current_url = ctx.room_url.clone();
-                                    wire = transport.get(room_url_str)?;
-                                }
-                                SelectPostOutcome::FollowRedirect => {
-                                    current_url = post_url;
-                                    wire = r;
-                                }
-                                SelectPostOutcome::Accepted => {
-                                    preview_sent = true;
-                                    session.confirm_picked(picked);
-                                    current_url = post_url;
-                                    wire = r;
+                                    SelectPostOutcome::Accepted => {
+                                        session.confirm_picked(picked);
+                                        current_url = post_url;
+                                        wire = r;
+                                    }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            log_anomaly(ctx, &match_id, "SELECT_POST_ERROR", &e, None);
-                            if !sleep_ctrl(ctx.control, poll_dur) {
-                                continue;
+                            Err(e) => {
+                                log_anomaly(ctx, &match_id, "SELECT_POST_ERROR", &e, None);
+                                if !sleep_ctrl(ctx.control, poll_dur) {
+                                    continue;
+                                }
+                                current_url = ctx.room_url.clone();
+                                wire = transport.get(room_url_str)?;
                             }
-                            current_url = ctx.room_url.clone();
-                            wire = transport.get(room_url_str)?;
                         }
                     }
-                } else {
-                    if !sleep_ctrl(ctx.control, poll_dur) {
-                        continue;
-                    }
-                    current_url = ctx.room_url.clone();
-                    wire = transport.get(room_url_str)?;
                 }
                 continue;
             }
             PageState::WaitingSelect | PageState::SelectDone | PageState::WaitingTurn => {
-                error_streak = 0;
-                unknown_streak = 0;
-                redirect_streak = 0;
-                if !entered {
-                    entered = true;
+                if fsm.on_waiting_match() {
                     emit_entry("success", None);
                 }
-                match_started = true;
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
@@ -1200,53 +1216,51 @@ where
                 continue;
             }
             PageState::BattleTurn(ref form) => {
-                error_streak = 0;
-                unknown_streak = 0;
-                redirect_streak = 0;
-                if !entered {
-                    entered = true;
-                    emit_entry("success", None);
-                }
-                match_started = true;
-
                 let action_type = form.phase.action_name();
                 let submit_key = form.submit_key();
 
-                if last_submitted_key.as_ref() == Some(&submit_key) {
-                    if !sleep_ctrl(ctx.control, poll_dur) {
+                match fsm.on_battle_turn(&submit_key) {
+                    BattleTurnDecision::SkipAlreadySubmitted { newly_entered } => {
+                        if newly_entered {
+                            emit_entry("success", None);
+                        }
+                        if !sleep_ctrl(ctx.control, poll_dur) {
+                            continue;
+                        }
+                        current_url = ctx.room_url.clone();
+                        wire = transport.get(room_url_str)?;
                         continue;
                     }
-                    current_url = ctx.room_url.clone();
-                    wire = transport.get(room_url_str)?;
-                    continue;
-                }
-
-                if let Some(mut pending) = pending_retry.take() {
-                    if pending.submit_key == submit_key {
-                        if pending.attempts >= MAX_POST_RETRIES {
-                            log_anomaly(
-                                ctx,
-                                &match_id,
-                                "POST_RETRY_EXHAUSTED",
-                                &format!(
-                                    "action={} MOVE={} NOW={} attempts={}",
-                                    pending.submit_key.phase.action_name(),
-                                    pending.option_value,
-                                    pending.submit_key.now_token,
-                                    pending.attempts
-                                ),
-                                Some(&wire.html),
-                            );
-                            return Ok(finish_game(
-                                "ERROR",
-                                false,
-                                decisions,
-                                last_turn,
-                                &session,
-                                last_llog_html.as_deref(),
-                            ));
+                    BattleTurnDecision::AbortPostRetryExhausted { pending } => {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "POST_RETRY_EXHAUSTED",
+                            &format!(
+                                "action={} MOVE={} NOW={} attempts={}",
+                                pending.submit_key.phase.action_name(),
+                                pending.option_value,
+                                pending.submit_key.now_token,
+                                pending.attempts
+                            ),
+                            Some(&wire.html),
+                        );
+                        return Ok(finish_game(
+                            "ERROR",
+                            false,
+                            decisions,
+                            last_turn,
+                            &session,
+                            last_llog_html.as_deref(),
+                        ));
+                    }
+                    BattleTurnDecision::RetryPending {
+                        pending,
+                        newly_entered,
+                    } => {
+                        if newly_entered {
+                            emit_entry("success", None);
                         }
-                        pending.attempts += 1;
                         diag(
                             ctx.args,
                             &format!(
@@ -1271,7 +1285,7 @@ where
                                 let post_url = op_target_url(&op, ctx.room_url);
                                 let post_page = decode_page(&r, &post_url, Vocab::shared());
                                 if verify_battle_post_accepted(&post_page, &pending.submit_key) {
-                                    last_submitted_key = Some(pending.submit_key);
+                                    fsm.on_battle_post_accepted(pending.submit_key);
                                     current_url = post_url;
                                     wire = r;
                                 } else {
@@ -1281,13 +1295,11 @@ where
                                         "POST_RETRY_REJECTED",
                                         &format!(
                                             "attempt={} action={} now={}",
-                                            pending.attempts,
-                                            action_type,
-                                            form.now_token
+                                            pending.attempts, action_type, form.now_token
                                         ),
                                         Some(&r.html),
                                     );
-                                    pending_retry = Some(pending);
+                                    fsm.on_battle_post_rejected(pending);
                                     if !sleep_ctrl(ctx.control, poll_dur) {
                                         continue;
                                     }
@@ -1298,7 +1310,7 @@ where
                             }
                             Err(e) => {
                                 log_anomaly(ctx, &match_id, "POST_RETRY_ERROR", &e, None);
-                                pending_retry = Some(pending);
+                                fsm.on_battle_post_rejected(pending);
                                 if !sleep_ctrl(ctx.control, poll_dur) {
                                     continue;
                                 }
@@ -1306,6 +1318,11 @@ where
                                 wire = transport.get(room_url_str)?;
                                 continue;
                             }
+                        }
+                    }
+                    BattleTurnDecision::DecideFresh { newly_entered } => {
+                        if newly_entered {
+                            emit_entry("success", None);
                         }
                     }
                 }
@@ -1327,7 +1344,9 @@ where
                 let llog_html = fetch_llog_with_retry(
                     transport,
                     ctx.room_url,
-                    session.preview.as_ref(),
+                    &session,
+                    Some(form),
+                    !ctx.args.no_human_delay,
                     ctx.control,
                 );
                 if let Some(ref lh) = llog_html {
@@ -1445,7 +1464,7 @@ where
                         let post_url = op_target_url(&op, ctx.room_url);
                         let post_page = decode_page(&r, &post_url, Vocab::shared());
                         if verify_battle_post_accepted(&post_page, &submit_key) {
-                            last_submitted_key = Some(submit_key);
+                            fsm.on_battle_post_accepted(submit_key);
                             current_url = post_url;
                             wire = r;
                         } else {
@@ -1459,7 +1478,7 @@ where
                                 ),
                                 Some(&r.html),
                             );
-                            pending_retry = Some(PendingPost {
+                            fsm.on_battle_post_rejected(PendingPost {
                                 submit_key,
                                 option_value: dec.form_value,
                                 attempts: 1,
@@ -1473,7 +1492,7 @@ where
                     }
                     Err(e) => {
                         log_anomaly(ctx, &match_id, "POST_ERROR", &e, None);
-                        pending_retry = Some(PendingPost {
+                        fsm.on_battle_post_rejected(PendingPost {
                             submit_key,
                             option_value: dec.form_value,
                             attempts: 1,
@@ -1488,26 +1507,39 @@ where
                 continue;
             }
             PageState::Unknown => {
-                unknown_streak += 1;
-                log_anomaly(
-                    ctx,
-                    &match_id,
-                    "UNKNOWN_PAGE",
-                    &format!("streak={unknown_streak}"),
-                    Some(&wire.html),
-                );
-                if unknown_streak >= 15 {
-                    if !entered {
-                        emit_entry("failed", Some("unknown_page"));
+                match fsm.on_unknown_page() {
+                    UnknownDecision::AbortMaxUnknown {
+                        streak,
+                        emit_entry_failed,
+                    } => {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "UNKNOWN_PAGE",
+                            &format!("streak={streak}"),
+                            Some(&wire.html),
+                        );
+                        if emit_entry_failed {
+                            emit_entry("failed", Some("unknown_page"));
+                        }
+                        return Ok(finish_game(
+                            "ERROR",
+                            false,
+                            decisions,
+                            last_turn,
+                            &session,
+                            last_llog_html.as_deref(),
+                        ));
                     }
-                    return Ok(finish_game(
-                        "ERROR",
-                        false,
-                        decisions,
-                        last_turn,
-                        &session,
-                        last_llog_html.as_deref(),
-                    ));
+                    UnknownDecision::RetryPoll { streak } => {
+                        log_anomaly(
+                            ctx,
+                            &match_id,
+                            "UNKNOWN_PAGE",
+                            &format!("streak={streak}"),
+                            Some(&wire.html),
+                        );
+                    }
                 }
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
@@ -1569,10 +1601,14 @@ fn recover_select_hidden_pick(
 fn fetch_llog_with_retry<T: CastleTransport>(
     transport: &mut T,
     room_url: &RoomUrl,
-    expected_preview: Option<&PreviewRoster>,
+    session: &CastleSession,
+    target_form: Option<&castle_wire::TurnForm>,
+    retry_backoff: bool,
     is_shutdown: &dyn Fn() -> bool,
 ) -> Option<String> {
     let url = room_url.with_action("LLOG").ok()?;
+    let expected_preview = session.preview.as_ref();
+    let mut last_identity_ok: Option<String> = None;
     for attempt in 0..3 {
         if let Ok(r) = transport.get(&url) {
             if r.status_code == 200
@@ -1603,17 +1639,78 @@ fn fetch_llog_with_retry<T: CastleTransport>(
                         None => true,
                     };
                     if identity_ok {
-                        return Some(r.html);
+                        let effective_side = if expected_preview.is_some() {
+                            session.my_side
+                        } else {
+                            detect_my_side(&parsed, &session.bot_name, &session.own_sets)
+                        };
+                        let fresh_ok = match target_form {
+                            Some(form) => {
+                                let req_turns = form.now_token.trim().parse::<u16>().unwrap_or(0)
+                                    + u16::from(form.phase.is_force_switch());
+                                decode_llog(
+                                    &r.html,
+                                    Some(&parsed),
+                                    &LlogOptions::default(),
+                                    Vocab::shared(),
+                                )
+                                .is_ok_and(|ll| {
+                                    if ll.turns_seen < req_turns {
+                                        return false;
+                                    }
+                                    match form.phase {
+                                        castle_wire::TurnPhase::Change => {
+                                            ll.active_slot[effective_side]
+                                                .and_then(|sl| {
+                                                    ll.fainted[effective_side].get(sl).copied()
+                                                })
+                                                .unwrap_or(true)
+                                        }
+                                        castle_wire::TurnPhase::Input => {
+                                            // Verify LLOG active mon matches live top table (catches
+                                            // post-faint/pre-replacement stale LLOG at same `NOW`).
+                                            for s in 0..2 {
+                                                if let Some(live_sp) =
+                                                    form.active_sides[s].species_id.as_deref()
+                                                {
+                                                    if let Some(sl) = ll.active_slot[s] {
+                                                        let llog_sp = ll.rosters[s]
+                                                            .get(sl)
+                                                            .map(|m| m.species_id.as_str());
+                                                        let llog_fnt = ll.fainted[s]
+                                                            .get(sl)
+                                                            .copied()
+                                                            .unwrap_or(false);
+                                                        if llog_sp != Some(live_sp) || llog_fnt {
+                                                            return false;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            true
+                                        }
+                                        castle_wire::TurnPhase::Batonn => true,
+                                    }
+                                })
+                            }
+                            None => true,
+                        };
+                        if fresh_ok {
+                            return Some(r.html);
+                        }
+                        last_identity_ok = Some(r.html);
                     }
                 }
             }
         }
-        if attempt < 2 && !sleep_ctrl(is_shutdown, Duration::from_millis(300 * (attempt + 1) as u64))
+        if attempt < 2
+            && retry_backoff
+            && !sleep_ctrl(is_shutdown, Duration::from_millis(300 * (attempt + 1) as u64))
         {
             break;
         }
     }
-    None
+    last_identity_ok
 }
 
 /// Look up the **last** logged match against `foe_name` in
@@ -1790,6 +1887,7 @@ Level: 50
             battle_iters: 64,
             preview_iters: 64,
             random_driver: false,
+            probe_driver: false,
             seed_pinned: true,
             base_seed: 123,
             belief_prior: None,
