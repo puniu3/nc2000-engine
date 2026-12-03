@@ -5,7 +5,7 @@
 //! directly inside a browser Web Worker, rendering authentic `PS.cgi` Japanese turn logs
 //! and snapshots for `refuge/app.js`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use nc2000_bot::belief::DEFAULT_REMATCH_SAME_PROB;
@@ -18,6 +18,11 @@ use nc2000_engine::state::{Battle, Gender, RequestKind, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
+
+/// Wire schema version shared with `refuge/wasm-backend.js` to fail loud on mixed cached releases.
+pub const REFUGE_SCHEMA_VERSION: u32 = 2;
+
+const MAX_TOTAL_LEVEL_CAP: u32 = 155;
 
 const DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
 const I18N_JA_JSON: &str = include_str!("../../../data/i18n-ja.json");
@@ -90,7 +95,13 @@ fn assets() -> &'static SharedAssets {
             serde_json::from_str(LIVE_SEARCH_JSON).expect("embedded live-search.json");
         let profiles: SearchProfilesCfg =
             serde_json::from_str(SEARCH_PROFILES_JSON).expect("embedded search-profiles.json");
-        let prod_battle_adaptive_cap = live_search.battle.get("adaptive").copied().unwrap_or(243_000);
+        let prod_battle_adaptive_cap = live_search
+            .battle
+            .get("adaptive")
+            .copied()
+            .unwrap_or(243_000)
+            .max(200);
+        let prod_preview_iters = live_search.unknown_preview.max(200);
         SharedAssets {
             dex,
             i18n,
@@ -98,7 +109,7 @@ fn assets() -> &'static SharedAssets {
             team_pool: raw_pool.teams,
             prod_search_c: profiles.blind.c,
             prod_battle_adaptive_cap,
-            prod_preview_iters: live_search.unknown_preview,
+            prod_preview_iters,
         }
     })
 }
@@ -128,31 +139,38 @@ fn default_dos() -> Vec<u16> {
     vec![63, 63, 63, 63, 63]
 }
 
-fn parse_ko(ko: &str) -> [u8; 4] {
+fn parse_ko_strict(ko: &str) -> Result<[u8; 4], String> {
     let bytes = ko.trim().as_bytes();
-    if bytes.len() == 4 {
-        let mut out = [15u8; 4];
-        for i in 0..4 {
-            out[i] = match bytes[i] {
-                b'0'..=b'9' => bytes[i] - b'0',
-                b'a'..=b'f' => bytes[i] - b'a' + 10,
-                b'A'..=b'F' => bytes[i] - b'A' + 10,
-                _ => 15,
-            };
-        }
-        return out;
+    if bytes.len() != 4 {
+        return Err(format!("個体値は4桁の16進数(0〜F)で指定してください: {ko}"));
     }
-    [15, 15, 15, 15]
+    let mut out = [0u8; 4];
+    for i in 0..4 {
+        out[i] = match bytes[i] {
+            b'0'..=b'9' => bytes[i] - b'0',
+            b'a'..=b'f' => bytes[i] - b'a' + 10,
+            b'A'..=b'F' => bytes[i] - b'A' + 10,
+            _ => return Err(format!("個体値は4桁の16進数(0〜F)で指定してください: {ko}")),
+        };
+    }
+    Ok(out)
 }
 
-fn js_mon_to_pokemon_set(dex: &Dex, m: &JsMonSpec) -> Result<PokemonSet, String> {
+fn js_mon_to_pokemon_set(
+    dex: &Dex,
+    m: &JsMonSpec,
+    unique_nick: Option<String>,
+) -> Result<(PokemonSet, Vec<u8>, String), String> {
+    if m.level == 0 || m.level > 100 {
+        return Err(format!("レベルは1〜100で指定してください: {}", m.level));
+    }
     let sp_id = dex
         .species
         .id(&toid(&m.species_id))
-        .ok_or_else(|| format!("unknown species: {}", m.species_id))?;
+        .ok_or_else(|| format!("不明な種族です: {}", m.species_id))?;
     let sp = dex.species.get(sp_id);
 
-    let [atk_dv, def_dv, spe_dv, spc_dv] = parse_ko(&m.ko);
+    let [atk_dv, def_dv, spe_dv, spc_dv] = parse_ko_strict(&m.ko)?;
     let hp_dv = ((atk_dv & 1) << 3) | ((def_dv & 1) << 2) | ((spe_dv & 1) << 1) | (spc_dv & 1);
     let mut ivs = BTreeMap::new();
     ivs.insert("hp".to_string(), hp_dv * 2);
@@ -162,21 +180,31 @@ fn js_mon_to_pokemon_set(dex: &Dex, m: &JsMonSpec) -> Result<PokemonSet, String>
     ivs.insert("spd".to_string(), spc_dv * 2);
     ivs.insert("spe".to_string(), spe_dv * 2);
 
-    let dos = if m.dos.len() == 5 {
-        [m.dos[0], m.dos[1], m.dos[2], m.dos[3], m.dos[4]]
-    } else {
-        [63, 63, 63, 63, 63]
-    };
+    if m.dos.len() != 5 {
+        return Err(format!("努力値は5項目で指定してください: {:?}", m.dos));
+    }
+    let mut dos = [0u16; 5];
+    for (i, &v) in m.dos.iter().enumerate() {
+        if v > 63 {
+            return Err(format!("努力値は0〜63で指定してください: {v}"));
+        }
+        dos[i] = v;
+    }
     let mut evs = BTreeMap::new();
-    evs.insert("hp".to_string(), (dos[0].min(63)) * 4 + 3);
-    evs.insert("atk".to_string(), (dos[1].min(63)) * 4 + 3);
-    evs.insert("def".to_string(), (dos[2].min(63)) * 4 + 3);
-    evs.insert("spa".to_string(), (dos[4].min(63)) * 4 + 3);
-    evs.insert("spd".to_string(), (dos[4].min(63)) * 4 + 3);
-    evs.insert("spe".to_string(), (dos[3].min(63)) * 4 + 3);
+    evs.insert("hp".to_string(), dos[0] * 4 + 3);
+    evs.insert("atk".to_string(), dos[1] * 4 + 3);
+    evs.insert("def".to_string(), dos[2] * 4 + 3);
+    evs.insert("spa".to_string(), dos[4] * 4 + 3);
+    evs.insert("spd".to_string(), dos[4] * 4 + 3);
+    evs.insert("spe".to_string(), dos[3] * 4 + 3);
 
+    if m.moves.len() > 4 {
+        return Err(format!("技は最大4つまでです ({})", m.moves.len()));
+    }
     let mut moves = Vec::with_capacity(4);
-    for raw in m.moves.iter().take(4) {
+    let mut move_ppups = Vec::with_capacity(4);
+    let mut seen_moves: HashSet<MoveId> = HashSet::new();
+    for (i, raw) in m.moves.iter().enumerate() {
         let mid = toid(raw);
         if mid.is_empty() {
             continue;
@@ -184,25 +212,41 @@ fn js_mon_to_pokemon_set(dex: &Dex, m: &JsMonSpec) -> Result<PokemonSet, String>
         let move_id = dex
             .moves
             .id(&mid)
-            .ok_or_else(|| format!("unknown move: {raw}"))?;
+            .ok_or_else(|| format!("不明な技です: {raw}"))?;
+        let canon_id = dex.canonical_move_id(move_id);
+        if !seen_moves.insert(canon_id) {
+            return Err(format!("同じ技が重複しています: {raw}"));
+        }
+        let ppup = m.ppups.get(i).copied().unwrap_or(3);
+        if ppup > 3 {
+            return Err(format!("ポイントアップは0〜3で指定してください: {ppup}"));
+        }
+        let ms = dex.move_static(canon_id);
+        let eff_ppup = if ms.no_pp_boosts { 0 } else { ppup };
         moves.push(dex.moves.get(move_id).name.clone());
+        move_ppups.push(eff_ppup);
     }
     if moves.is_empty() {
-        return Err(format!("no moves on {}", m.species_id));
+        return Err(format!("技が1つも設定されていません: {}", m.species_id));
     }
 
-    let item = if m.item_id.is_empty() {
+    let raw_item_id = toid(&m.item_id);
+    let item = if raw_item_id.is_empty() {
         String::new()
-    } else if let Some(iid) = dex.items.id(&toid(&m.item_id)) {
-        dex.items.get(iid).name.clone()
+    } else if dex.castle_item_id(&raw_item_id).is_some() {
+        if let Some(iid) = dex.items.id(&raw_item_id) {
+            dex.items.get(iid).name.clone()
+        } else {
+            raw_item_id.clone()
+        }
     } else {
-        m.item_id.clone()
+        return Err(format!("未対応のアイテムです: {}", m.item_id));
     };
 
     let has_frustration = moves.iter().any(|mv| toid(mv) == "frustration");
 
-    Ok(PokemonSet {
-        name: sp.name.clone(),
+    let set = PokemonSet {
+        name: unique_nick.unwrap_or_else(|| sp.name.clone()),
         species: sp.name.clone(),
         item,
         ability: String::new(),
@@ -212,10 +256,11 @@ fn js_mon_to_pokemon_set(dex: &Dex, m: &JsMonSpec) -> Result<PokemonSet, String>
         ivs: Some(ivs),
         happiness: Some(if has_frustration { 0 } else { 255 }),
         gender: None,
-    })
+    };
+    Ok((set, move_ppups, raw_item_id))
 }
 
-fn pokemon_set_to_js_roster(set: &PokemonSet) -> Value {
+fn pokemon_set_to_js_roster(set: &PokemonSet, override_item_id: Option<&str>) -> Value {
     let iv = |k: &str, fb: Option<&str>| -> u8 {
         set.ivs
             .as_ref()
@@ -227,16 +272,25 @@ fn pokemon_set_to_js_roster(set: &PokemonSet) -> Value {
     let spe_dv = (iv("spe", None) / 2).min(15);
     let spc_dv = (iv("spa", Some("spd")) / 2).min(15);
     let ko = format!("{atk_dv:X}{def_dv:X}{spe_dv:X}{spc_dv:X}");
+    let item_id = match override_item_id {
+        Some(id) => id.to_string(),
+        None => toid(&set.item),
+    };
     json!({
         "speciesId": toid(&set.species),
         "level": set.level,
-        "itemId": toid(&set.item),
+        "itemId": item_id,
         "ko": ko,
     })
 }
 
+fn strip_internal_nick(raw: &str) -> &str {
+    raw.split_once('#').map_or(raw, |(base, _)| base)
+}
+
 fn jp_species(i18n: &RawI18nJa, dex: &Dex, raw_id_or_name: &str) -> String {
-    let id = toid(raw_id_or_name);
+    let clean = strip_internal_nick(raw_id_or_name);
+    let id = toid(clean);
     if let Some(jp) = i18n.species.get(&id) {
         return jp.clone();
     }
@@ -247,11 +301,14 @@ fn jp_species(i18n: &RawI18nJa, dex: &Dex, raw_id_or_name: &str) -> String {
         }
         return dex.species.get(sid).name.clone();
     }
-    raw_id_or_name.to_string()
+    clean.to_string()
 }
 
 fn jp_move(i18n: &RawI18nJa, dex: &Dex, raw_id_or_name: &str) -> String {
     let mut id = toid(raw_id_or_name);
+    if id == "recharge" {
+        return "反動で動けない".to_string();
+    }
     if id.starts_with("hiddenpower") {
         return "めざめるパワー".to_string();
     }
@@ -273,28 +330,51 @@ fn jp_item(i18n: &RawI18nJa, dex: &Dex, raw_id_or_name: &str) -> String {
     if id.is_empty() {
         return String::new();
     }
+    // Authentic Gym Leader's Castle item names take precedence over generic labels.
+    match id.as_str() {
+        "mail" | "flowermail" => return "はながらメール".to_string(),
+        "sportball" | "parkball" => return "パークボール".to_string(),
+        "surfmail" => return "なみのりメール".to_string(),
+        "litebluemail" => return "みずいろメール".to_string(),
+        "portraitmail" => return "にがおえメール".to_string(),
+        "lovelymail" => return "ラブリーメール".to_string(),
+        "eonmail" => return "ブイブイメール".to_string(),
+        "morphmail" => return "へんしんメール".to_string(),
+        "blueskymail" => return "あおぞらメール".to_string(),
+        "musicmail" => return "おんぷメール".to_string(),
+        "miragemail" => return "まぼろしメール".to_string(),
+        _ => {}
+    }
     if let Some(jp) = i18n.items.get(&id) {
         return jp.clone();
     }
-    match id.as_str() {
-        "mail" | "flowermail" => "はながらメール".to_string(),
-        "sportball" | "parkball" => "パークボール".to_string(),
-        "surfmail" => "なみのりメール".to_string(),
-        "litebluemail" => "みずいろメール".to_string(),
-        "portraitmail" => "にがおえメール".to_string(),
-        "lovelymail" => "ラブリーメール".to_string(),
-        "eonmail" => "ブイメール".to_string(),
-        "morphmail" => "へんしんメール".to_string(),
-        "blueskymail" => "あおぞらメール".to_string(),
-        "musicmail" => "おんぷメール".to_string(),
-        "miragemail" => "まぼろしメール".to_string(),
-        _ => {
-            if let Some(iid) = dex.items.id(&id) {
-                dex.items.get(iid).name.clone()
-            } else {
-                raw_id_or_name.to_string()
-            }
-        }
+    if let Some(iid) = dex.items.id(&id) {
+        dex.items.get(iid).name.clone()
+    } else {
+        raw_id_or_name.to_string()
+    }
+}
+
+fn jp_type(raw_type: &str) -> &str {
+    match raw_type.trim() {
+        "Normal" => "ノーマル",
+        "Fire" => "ほのお",
+        "Water" => "みず",
+        "Electric" => "でんき",
+        "Grass" => "くさ",
+        "Ice" => "こおり",
+        "Fighting" => "かくとう",
+        "Poison" => "どく",
+        "Ground" => "じめん",
+        "Flying" => "ひこう",
+        "Psychic" => "エスパー",
+        "Bug" => "むし",
+        "Rock" => "いわ",
+        "Ghost" => "ゴースト",
+        "Dragon" => "ドラゴン",
+        "Dark" => "あく",
+        "Steel" => "はがね",
+        other => other,
     }
 }
 
@@ -327,6 +407,7 @@ fn escape_html(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
             _ => out.push(ch),
         }
     }
@@ -380,18 +461,29 @@ fn extract_from_tag<'a>(parts: &'a [&'a str]) -> Option<&'a str> {
     None
 }
 
-fn draw_bot_team(pool: &[RawPoolTeam], rng: &mut SplitMix64) -> (String, Vec<PokemonSet>) {
-    let total: f64 = pool.iter().map(|t| t.draw_weight.max(0.0)).sum();
-    let mut r = rng.next_f64() * total;
-    for t in pool {
-        let w = t.draw_weight.max(0.0);
-        if r <= w {
-            return (t.id.clone(), t.sets.clone());
-        }
-        r -= w;
+fn has_tag(parts: &[&str], tag: &str) -> bool {
+    parts.iter().any(|&p| p == tag)
+}
+
+fn draw_bot_team(pool: &[RawPoolTeam], rng: &mut SplitMix64) -> Result<(String, Vec<PokemonSet>), String> {
+    if pool.is_empty() {
+        return Err("内蔵チームプールが空です".to_string());
     }
-    let last = pool.last().expect("non-empty team-pool-v5");
-    (last.id.clone(), last.sets.clone())
+    let total: f64 = pool.iter().map(|t| t.draw_weight.max(0.0)).sum();
+    if total > 0.0 {
+        let mut r = rng.next_f64() * total;
+        for t in pool {
+            let w = t.draw_weight.max(0.0);
+            if r <= w {
+                return Ok((t.id.clone(), t.sets.clone()));
+            }
+            r -= w;
+        }
+    }
+    let last = pool
+        .last()
+        .ok_or_else(|| "内蔵チームプールが空です".to_string())?;
+    Ok((last.id.clone(), last.sets.clone()))
 }
 
 struct CastleLogRenderer {
@@ -400,7 +492,9 @@ struct CastleLogRenderer {
     log_cursor: usize,
     active_hp: [i32; 2],
     active_sp: [String; 2],
+    active_fainted: [bool; 2],
     last_actor_side: usize,
+    pain_split_announced_this_turn: bool,
 }
 
 impl CastleLogRenderer {
@@ -411,13 +505,19 @@ impl CastleLogRenderer {
             log_cursor: 0,
             active_hp: [0, 0],
             active_sp: [String::new(), String::new()],
+            active_fainted: [true, true],
             last_actor_side: 0,
+            pain_split_announced_this_turn: false,
         }
     }
 
     fn p_line(&self, side: usize, inner: &str) -> String {
         let align = if side == 0 { "left" } else { "right" };
         format!("<P ALIGN=\"{align}\">{inner}</P>")
+    }
+
+    fn p_center(&self, inner: &str) -> String {
+        format!("<P ALIGN=\"center\">{inner}</P>")
     }
 
     fn trainer_name(&self, side: usize) -> &str {
@@ -428,9 +528,18 @@ impl CastleLogRenderer {
         }
     }
 
+    fn resolve_sp(&self, side: usize, raw_name: &str, dex: &Dex, i18n: &RawI18nJa) -> String {
+        if self.active_sp[side].is_empty() {
+            jp_species(i18n, dex, raw_name)
+        } else {
+            self.active_sp[side].clone()
+        }
+    }
+
     fn consume_new_lines(&mut self, log: &[String], dex: &Dex, i18n: &RawI18nJa) -> String {
         let mut out: Vec<String> = Vec::new();
         let mut i = self.log_cursor;
+        self.pain_split_announced_this_turn = false;
 
         while i < log.len() {
             let line = &log[i];
@@ -455,28 +564,41 @@ impl CastleLogRenderer {
             return;
         }
         let tag = parts[1];
+        let is_silent = has_tag(&parts[2..], "[silent]");
+
         match tag {
+            "turn" => {
+                self.pain_split_announced_this_turn = false;
+            }
             "switch" | "drag" => {
                 if parts.len() >= 5 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
+                        let prev_sp = self.active_sp[side].clone();
+                        let was_standing = !prev_sp.is_empty() && !self.active_fainted[side] && self.active_hp[side] > 0;
                         let raw_sp = parts[3].split(',').next().unwrap_or(raw_name);
                         let sp = jp_species(i18n, dex, raw_sp);
                         if let Some((cur, _)) = parse_hp_token(parts[4]) {
                             self.active_hp[side] = cur;
                         }
                         self.active_sp[side] = sp.clone();
+                        self.active_fainted[side] = false;
                         let tr = escape_html(self.trainer_name(side));
                         if tag == "drag" {
                             out.push(self.p_line(
-                                side,
+                                self.last_actor_side,
                                 &format!("<B>{}</B>がひきずりだされた！", escape_html(&sp)),
                             ));
                         } else {
+                            let recall = if was_standing {
+                                format!("<B>{tr}</B>は<B>{}</B>をひっこめた！<BR>", escape_html(&prev_sp))
+                            } else {
+                                String::new()
+                            };
                             out.push(format!(
                                 "{}<BR><BR>",
                                 self.p_line(
                                     side,
-                                    &format!("<B>{tr}</B>は<B>{}</B>を繰り出した！", escape_html(&sp))
+                                    &format!("{recall}<B>{tr}</B>は<B>{}</B>を繰り出した！", escape_html(&sp))
                                 )
                             ));
                         }
@@ -487,11 +609,8 @@ impl CastleLogRenderer {
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
                         self.last_actor_side = side;
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        self.pain_split_announced_this_turn = false;
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let mv = jp_move(i18n, dex, parts[3]);
                         if !out.is_empty() {
                             out.push("<BR>".to_string());
@@ -503,50 +622,102 @@ impl CastleLogRenderer {
                     }
                 }
             }
+            "-prepare" => {
+                if parts.len() >= 4 {
+                    if let Some((side, raw_name)) = parse_ident(parts[2]) {
+                        let sp = escape_html(&self.resolve_sp(side, raw_name, dex, i18n));
+                        let mv_id = toid(parts[3]);
+                        let msg = match mv_id.as_str() {
+                            "fly" => format!("<B>{sp}</B>は空高く飛び上がった！"),
+                            "dig" => format!("<B>{sp}</B>は穴を掘った！"),
+                            "solarbeam" => format!("<B>{sp}</B>はひかりを吸収した！"),
+                            "skullbash" => format!("<B>{sp}</B>は首をひっこめた！"),
+                            "skyattack" => format!("<B>{sp}</B>は激しい光に包まれた！"),
+                            "razorwind" => format!("<B>{sp}</B>のまわりを空気がうずまく！"),
+                            _ => {
+                                let mv = escape_html(&jp_move(i18n, dex, parts[3]));
+                                format!("<B>{sp}</B>は<B>{mv}</B>の準備をした！")
+                            }
+                        };
+                        out.push(self.p_line(side, &msg));
+                    }
+                }
+            }
             "-damage" => {
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let prev = self.active_hp[side];
                         let cur = parse_hp_token(parts[3]).map(|(c, _)| c).unwrap_or(0);
                         self.active_hp[side] = cur;
-                        let from = extract_from_tag(&parts[4..]);
-                        let align_side = if from.is_some() { side } else { self.last_actor_side };
-                        let flavor = match from {
-                            Some(f) if f.eq_ignore_ascii_case("recoil") => {
-                                Some(format!("<B>{}</B>は攻撃の反動をうけた！<BR>", escape_html(&sp)))
-                            }
-                            Some("psn") | Some("tox") => {
-                                Some(format!("<B>{}</B>はどくのダメージをうけた！<BR>", escape_html(&sp)))
-                            }
-                            Some("brn") => {
-                                Some(format!("<B>{}</B>はやけどのダメージをうけた！<BR>", escape_html(&sp)))
-                            }
-                            Some(f) if f.eq_ignore_ascii_case("leech seed") => {
-                                Some(format!("<B>{}</B>はやどりぎで体力を奪われた！<BR>", escape_html(&sp)))
-                            }
-                            Some(f) if f.eq_ignore_ascii_case("spikes") => {
-                                Some(format!("<B>{}</B>はまきびしのダメージを受けた！<BR>", escape_html(&sp)))
-                            }
-                            Some(f) if f.eq_ignore_ascii_case("sandstorm") => {
-                                Some(format!("すなあらしが<B>{}</B>を襲う！<BR>", escape_html(&sp)))
-                            }
-                            Some(f) if f.eq_ignore_ascii_case("curse") => {
-                                Some(format!("<B>{}</B>はのろわれている！<BR>", escape_html(&sp)))
-                            }
-                            Some(f) if f.eq_ignore_ascii_case("confusion") => {
-                                Some(format!("<B>{}</B>はわけもわからず自分を攻撃した！<BR>", escape_html(&sp)))
-                            }
-                            Some(f) if f.eq_ignore_ascii_case("nightmare") => {
-                                Some(format!("<B>{}</B>はあくむにうなされている！<BR>", escape_html(&sp)))
-                            }
-                            _ => None,
+                        let extra = &parts[4..];
+                        let from = extract_from_tag(extra);
+                        let is_trap = has_tag(extra, "[partiallytrapped]");
+                        let align_side = if from.is_some() || is_trap {
+                            side
+                        } else {
+                            self.last_actor_side
                         };
-                        let hp_line = format!("<B>{}</B>の HP {prev}→ {cur}", escape_html(&sp));
+                        let sp_esc = escape_html(&sp);
+                        let flavor = if is_trap {
+                            let trap_mv = from
+                                .map(|f| f.trim_start_matches("move: "))
+                                .unwrap_or("");
+                            match toid(trap_mv).as_str() {
+                                "bind" => Some(format!("<B>{sp_esc}</B>はしめつけられている！<BR>")),
+                                "wrap" => Some(format!("<B>{sp_esc}</B>はまきつかれている！<BR>")),
+                                "firespin" => Some(format!("<B>{sp_esc}</B>はほのおのうずに閉じ込められている！<BR>")),
+                                "whirlpool" => Some(format!("<B>{sp_esc}</B>はうずしおに閉じ込められている！<BR>")),
+                                "clamp" => Some(format!("<B>{sp_esc}</B>はからではさまれている！<BR>")),
+                                _ => Some(format!("<B>{sp_esc}</B>は締め付けのダメージをうけた！<BR>")),
+                            }
+                        } else {
+                            match from {
+                                Some(f) if f.eq_ignore_ascii_case("recoil") => {
+                                    Some(format!("<B>{sp_esc}</B>は攻撃の反動をうけた！<BR>"))
+                                }
+                                Some(f)
+                                    if f.eq_ignore_ascii_case("highjumpkick")
+                                        || f.eq_ignore_ascii_case("jumpkick")
+                                        || f.eq_ignore_ascii_case("move: high jump kick")
+                                        || f.eq_ignore_ascii_case("move: jump kick") =>
+                                {
+                                    Some(format!("<B>{sp_esc}</B>はいきおいあまって地面に激突した！<BR>"))
+                                }
+                                Some("psn") | Some("tox") => {
+                                    Some(format!("<B>{sp_esc}</B>は毒のダメージを受けている！<BR>"))
+                                }
+                                Some("brn") => {
+                                    Some(format!("<B>{sp_esc}</B>は火傷のダメージを受けている！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("leech seed") => {
+                                    Some(format!("<B>{sp_esc}</B>はやどりぎで体力を奪われた！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("spikes") => {
+                                    Some(format!("<B>{sp_esc}</B>はまきびしのダメージをうけた！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("sandstorm") => {
+                                    Some(format!("<B>{sp_esc}</B>はすなあらしのダメージを受けている！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("curse") => {
+                                    Some(format!("<B>{sp_esc}</B>はのろわれている！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("confusion") => {
+                                    Some(format!("<B>{sp_esc}</B>はわけもわからず自分を攻撃した！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("nightmare") => {
+                                    Some(format!("<B>{sp_esc}</B>はあくむにうなされている！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("bellydrum") || f.eq_ignore_ascii_case("move: belly drum") => {
+                                    Some(format!("<B>{sp_esc}</B>は体力を削ってこうげきを最大まで上げた！<BR>"))
+                                }
+                                Some(f) if f.eq_ignore_ascii_case("move: future sight") || f.eq_ignore_ascii_case("futuresight") => {
+                                    Some(format!("<B>{sp_esc}</B>にみらいよちの攻撃が当たった！<BR>"))
+                                }
+                                _ => None,
+                            }
+                        };
+                        let hp_line = format!("<B>{sp_esc}</B>の HP {prev}→ {cur}");
                         let inner = match flavor {
                             Some(fl) => format!("{fl}{hp_line}"),
                             None => hp_line,
@@ -556,45 +727,53 @@ impl CastleLogRenderer {
                 }
             }
             "-heal" => {
+                // Note: Rest and Leech Seed emit `[silent]` in PS protocol, so always render HP recovery.
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let prev = self.active_hp[side];
                         let cur = parse_hp_token(parts[3]).map(|(c, _)| c).unwrap_or(prev);
                         self.active_hp[side] = cur;
                         let from = extract_from_tag(&parts[4..]);
+                        let sp_esc = escape_html(&sp);
                         let prefix = match from {
                             Some(f) if f.to_ascii_lowercase().contains("leftovers") => {
-                                format!("<B>{}</B>はたべのこしでＨＰを回復<BR>", escape_html(&sp))
+                                format!("<B>{sp_esc}</B>はたべのこしでＨＰを回復<BR>")
+                            }
+                            Some(f) if f.eq_ignore_ascii_case("drain") => {
+                                format!("<B>{sp_esc}</B>は相手から体力を吸い取った！<BR>")
                             }
                             Some(f) if f.starts_with("item: ") => {
                                 let it = jp_item(i18n, dex, f.trim_start_matches("item: "));
-                                format!("<B>{}</B>は<B>{}</B>でＨＰを回復した！<BR>", escape_html(&sp), escape_html(&it))
+                                format!("<B>{sp_esc}</B>は<B>{}</B>でＨＰを回復した！<BR>", escape_html(&it))
                             }
-                            _ => format!("<B>{}</B>はＨＰを回復した。<BR>", escape_html(&sp)),
+                            _ => format!("<B>{sp_esc}</B>はＨＰを回復した。<BR>"),
                         };
                         out.push(self.p_line(
                             side,
-                            &format!("{prefix}<B>{}</B>の HP {prev}→ {cur}", escape_html(&sp)),
+                            &format!("{prefix}<B>{sp_esc}</B>の HP {prev}→ {cur}"),
                         ));
                     }
                 }
             }
             "-sethp" => {
+                // Pain Split emits `[silent]` on the first mon's `-sethp`; always render both HP changes.
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let prev = self.active_hp[side];
                         let cur = parse_hp_token(parts[3]).map(|(c, _)| c).unwrap_or(prev);
                         self.active_hp[side] = cur;
+                        let from = extract_from_tag(&parts[4..]);
+                        if from.is_some_and(|f| f.eq_ignore_ascii_case("move: pain split"))
+                            && !self.pain_split_announced_this_turn
+                        {
+                            self.pain_split_announced_this_turn = true;
+                            out.push(self.p_line(
+                                self.last_actor_side,
+                                "おたがいの体力をわかちあった！",
+                            ));
+                        }
                         out.push(self.p_line(
                             side,
                             &format!("<B>{}</B>の HP {prev}→ {cur}", escape_html(&sp)),
@@ -612,16 +791,21 @@ impl CastleLogRenderer {
                 out.push(self.p_line(self.last_actor_side, "<B>効果抜群だ！</B>"));
             }
             "-resisted" => {
-                out.push(self.p_line(self.last_actor_side, "効果はいまひとつのようだ"));
+                out.push(self.p_line(self.last_actor_side, "効果はイマイチのようだ…"));
+            }
+            "-ohko" => {
+                out.push(self.p_line(self.last_actor_side, "<B>一撃必殺！</B>"));
+            }
+            "-hitcount" => {
+                if parts.len() >= 4 {
+                    let count = escape_html(parts[3].trim());
+                    out.push(self.p_line(self.last_actor_side, &format!("{count}回当たった！")));
+                }
             }
             "-immune" => {
                 if parts.len() >= 3 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         out.push(self.p_line(
                             self.last_actor_side,
                             &format!("<B>{}</B>には効果がないみたいだ…", escape_html(&sp)),
@@ -633,16 +817,24 @@ impl CastleLogRenderer {
                 out.push(self.p_line(self.last_actor_side, "しかし攻撃は外れた！"));
             }
             "-fail" => {
-                out.push(self.p_line(self.last_actor_side, "しかしうまく決まらなかった！"));
+                let extra = if parts.len() > 3 { &parts[3..] } else { &[] };
+                let msg = if has_tag(extra, "[weak]") {
+                    "しかしＨＰが足りなかった！"
+                } else {
+                    "しかし、うまくきまらなかった！"
+                };
+                out.push(self.p_line(self.last_actor_side, msg));
+            }
+            "-notarget" => {
+                out.push(self.p_line(self.last_actor_side, "しかし相手がいなかった！"));
+            }
+            "-nothing" => {
+                out.push(self.p_line(self.last_actor_side, "しかし何も起こらなかった！"));
             }
             "-status" => {
-                if parts.len() >= 4 {
+                if !is_silent && parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let msg = match parts[3] {
                             "slp" => "は眠ってしまった！",
                             "par" => "はまひして技が出にくくなった！",
@@ -657,16 +849,15 @@ impl CastleLogRenderer {
                 }
             }
             "-curestatus" => {
-                if parts.len() >= 4 {
+                if !is_silent && parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let msg = match parts[3] {
                             "slp" => "は目を覚ました！",
                             "frz" => "のこおりがとけた！",
+                            "par" => "のまひがなおった！",
+                            "psn" | "tox" => "のどくがなおった！",
+                            "brn" => "のやけどがなおった！",
                             _ => "の状態異常がなおった！",
                         };
                         out.push(self.p_line(side, &format!("<B>{}</B>{msg}", escape_html(&sp))));
@@ -681,13 +872,9 @@ impl CastleLogRenderer {
                 }
             }
             "-boost" | "-unboost" => {
-                if parts.len() >= 5 {
+                if !is_silent && parts.len() >= 5 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let st = jp_stat(parts[3]);
                         let amt: i32 = parts[4].parse().unwrap_or(1);
                         let verb = match (tag, amt >= 2) {
@@ -706,65 +893,130 @@ impl CastleLogRenderer {
             "-clearallboost" => {
                 out.push(self.p_line(self.last_actor_side, "すべてのステータス変化がもとに戻った！"));
             }
+            "-copyboost" => {
+                if parts.len() >= 3 {
+                    if let Some((side, raw_name)) = parse_ident(parts[2]) {
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        out.push(self.p_line(
+                            side,
+                            &format!("<B>{}</B>は相手の能力変化をコピーした！", escape_html(&sp)),
+                        ));
+                    }
+                }
+            }
+            "-transform" => {
+                if parts.len() >= 4 {
+                    if let Some((side, raw_name)) = parse_ident(parts[2]) {
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let target_sp = if let Some((tside, traw)) = parse_ident(parts[3]) {
+                            self.resolve_sp(tside, traw, dex, i18n)
+                        } else {
+                            jp_species(i18n, dex, parts[3])
+                        };
+                        out.push(self.p_line(
+                            side,
+                            &format!(
+                                "<B>{}</B>は<B>{}</B>に変身した！",
+                                escape_html(&sp),
+                                escape_html(&target_sp)
+                            ),
+                        ));
+                        self.active_sp[side] = target_sp;
+                    }
+                }
+            }
+            "-item" => {
+                if parts.len() >= 4 {
+                    if let Some((side, raw_name)) = parse_ident(parts[2]) {
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let it = jp_item(i18n, dex, parts[3]);
+                        let from = extract_from_tag(&parts[4..]);
+                        if from.is_some_and(|f| f.eq_ignore_ascii_case("move: thief")) {
+                            out.push(self.p_line(
+                                side,
+                                &format!(
+                                    "<B>{}</B>は相手から<B>{}</B>を奪った！",
+                                    escape_html(&sp),
+                                    escape_html(&it)
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
             "-enditem" => {
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let item_id = toid(parts[3]);
+                        if item_id == "berserkgene" {
+                            out.push(self.p_line(
+                                side,
+                                &format!("<B>{}</B>のはかいのいでんしがさどうした！", escape_html(&sp)),
+                            ));
                         } else {
-                            self.active_sp[side].clone()
-                        };
-                        let it = jp_item(i18n, dex, parts[3]);
-                        out.push(self.p_line(
-                            side,
-                            &format!("<B>{}</B>は<B>{}</B>を使った！", escape_html(&sp), escape_html(&it)),
-                        ));
+                            let it = jp_item(i18n, dex, parts[3]);
+                            out.push(self.p_line(
+                                side,
+                                &format!(
+                                    "<B>{}</B>は<B>{}</B>を使った！",
+                                    escape_html(&sp),
+                                    escape_html(&it)
+                                ),
+                            ));
+                        }
                     }
                 }
             }
             "cant" => {
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let sp_esc = escape_html(&sp);
+                        let line_html = match parts[3] {
+                            "slp" => format!("<B>{sp_esc}</B>はぐうぐう眠っている！"),
+                            "par" => format!("<B>{sp_esc}</B>はしびれて動けない！"),
+                            "frz" => format!("<B>{sp_esc}</B>は凍って動けない！"),
+                            "flinch" => format!("<B>{sp_esc}</B>はひるんで技が出せない！"),
+                            "recharge" => format!("<B>{sp_esc}</B>は反動で動けない！"),
+                            "Attract" => format!("<B>{sp_esc}</B>はメロメロで技が出せない！"),
+                            "Disable" => {
+                                if let Some(raw_mv) = parts.get(4) {
+                                    let mv = escape_html(&jp_move(i18n, dex, raw_mv));
+                                    format!("<B>{sp_esc}</B>の<B>{mv}</B>は封じられている！")
+                                } else {
+                                    format!("<B>{sp_esc}</B>の技は封じられている！")
+                                }
+                            }
+                            "nopp" => format!("<B>{sp_esc}</B>の技はＰＰが足りない！"),
+                            _ => format!("<B>{sp_esc}</B>は動けない！"),
                         };
-                        let msg = match parts[3] {
-                            "slp" => "はぐうぐう眠っている！",
-                            "par" => "はしびれて動けない！",
-                            "frz" => "は凍って動けない！",
-                            "flinch" => "はひるんで技が出せない！",
-                            "recharge" => "は反動で動けない！",
-                            "Disable" => "の技はふうじられている！",
-                            _ => "は動けない！",
-                        };
-                        out.push(self.p_line(side, &format!("<B>{}</B>{msg}", escape_html(&sp))));
+                        out.push(self.p_line(side, &line_html));
                     }
                 }
             }
-            "-start" => {
+            "-singleturn" => {
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let eff = parts[3].trim_start_matches("move: ");
+                        if eff == "Endure" {
+                            out.push(self.p_line(
+                                side,
+                                &format!("<B>{}</B>は攻撃をこらえる体制をとった！", escape_html(&sp)),
+                            ));
+                        }
+                    }
+                }
+            }
+            "-singlemove" => {
+                if parts.len() >= 4 {
+                    if let Some((side, raw_name)) = parse_ident(parts[2]) {
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         let eff = parts[3].trim_start_matches("move: ");
                         let msg = match eff {
-                            "confusion" => Some("は混乱した！"),
-                            "Substitute" => Some("は身代わりを出した！"),
-                            "Leech Seed" => Some("にたねをうえつけた！"),
-                            "Disable" => Some("の技をふうじた！"),
-                            "Encore" => Some("はアンコールを受けた！"),
-                            "perish3" => Some("はほろびのカウントがはじまった！（あと3）"),
-                            "perish2" => Some("はほろびのカウントが2になった！"),
-                            "perish1" => Some("はほろびのカウントが1になった！"),
-                            "perish0" => Some("はほろびのカウントが0になった！"),
-                            "Curse" => Some("はのろいをかけられた！"),
-                            "Focus Energy" => Some("ははりきっている！"),
-                            "Attract" => Some("はメロメロになった！"),
+                            "Destiny Bond" => Some("は相手を道連れにしようとしている！"),
+                            "Rage" => Some("のいかりが高まっている！"),
                             _ => None,
                         };
                         if let Some(m) = msg {
@@ -773,24 +1025,83 @@ impl CastleLogRenderer {
                     }
                 }
             }
-            "-end" => {
-                if parts.len() >= 4 {
+            "-start" => {
+                if !is_silent && parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let sp_esc = escape_html(&sp);
                         let eff = parts[3].trim_start_matches("move: ");
-                        let msg = match eff {
-                            "confusion" => Some("の混乱がとけた！"),
-                            "Substitute" => Some("の身代わりは消えた…"),
-                            "Disable" => Some("のかなしばりがとけた！"),
-                            "Encore" => Some("のアンコール状態がとけた！"),
+                        let custom = match eff {
+                            "Disable" => {
+                                if let Some(raw_mv) = parts.get(4) {
+                                    let mv = escape_html(&jp_move(i18n, dex, raw_mv));
+                                    Some(format!("<B>{sp_esc}</B>の<B>{mv}</B>が封じられた！"))
+                                } else {
+                                    Some(format!("<B>{sp_esc}</B>の技が封じられた！"))
+                                }
+                            }
+                            "typechange" => {
+                                let ty = parts.get(4).map(|t| escape_html(jp_type(t))).unwrap_or_default();
+                                if !ty.is_empty() {
+                                    Some(format!("<B>{sp_esc}</B>は<B>{ty}</B>タイプに変わった！"))
+                                } else {
+                                    None
+                                }
+                            }
                             _ => None,
                         };
-                        if let Some(m) = msg {
-                            out.push(self.p_line(side, &format!("<B>{}</B>{m}", escape_html(&sp))));
+                        if let Some(html) = custom {
+                            out.push(self.p_line(side, &html));
+                        } else {
+                            let msg = match eff {
+                                "confusion" => Some("は混乱した！"),
+                                "Substitute" => Some("は分身をつくりだした！"),
+                                "Leech Seed" => Some("にたねをうえつけた！"),
+                                "Encore" => Some("はアンコールを受けた！"),
+                                "perish3" => Some("のほろびのカウントが3になった！"),
+                                "perish2" => Some("のほろびのカウントが2になった！"),
+                                "perish1" => Some("のほろびのカウントが1になった！"),
+                                "perish0" => Some("のほろびのカウントが0になった！"),
+                                "Curse" => Some("はのろいをかけられた！"),
+                                "Focus Energy" => Some("ははりきっている！"),
+                                "Attract" => Some("はメロメロになった！"),
+                                "Foresight" => Some("は正体を見破られた！"),
+                                "Mist" => Some("は白い霧に包まれた！"),
+                                "Nightmare" => Some("はあくむを見始めた！"),
+                                "Bide" => Some("はがまんを始めた！"),
+                                "Future Sight" => Some("は未来に攻撃を予知した！"),
+                                _ => None,
+                            };
+                            if let Some(m) = msg {
+                                out.push(self.p_line(side, &format!("<B>{sp_esc}</B>{m}")));
+                            }
+                        }
+                    }
+                }
+            }
+            "-end" => {
+                if !is_silent && parts.len() >= 4 {
+                    if let Some((side, raw_name)) = parse_ident(parts[2]) {
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let sp_esc = escape_html(&sp);
+                        let eff = parts[3].trim_start_matches("move: ");
+                        if has_tag(&parts[4..], "[partiallytrapped]") {
+                            let mv = escape_html(&jp_move(i18n, dex, eff));
+                            out.push(self.p_line(side, &format!("<B>{sp_esc}</B>は<B>{mv}</B>から解放された！")));
+                        } else {
+                            let msg = match eff {
+                                "confusion" => Some("の混乱がとけた！"),
+                                "Substitute" => Some("の分身はきえてしまった…"),
+                                "Disable" => Some("のかなしばりがとけた！"),
+                                "Encore" => Some("のアンコール状態がとけた！"),
+                                "Bide" => Some("のがまんが解けた！"),
+                                "Future Sight" => Some("のみらいよちの攻撃！"),
+                                "Leech Seed" => Some("のやどりぎのタネが吹き飛んだ！"),
+                                _ => None,
+                            };
+                            if let Some(m) = msg {
+                                out.push(self.p_line(side, &format!("<B>{sp_esc}</B>{m}")));
+                            }
                         }
                     }
                 }
@@ -798,25 +1109,90 @@ impl CastleLogRenderer {
             "-activate" => {
                 if parts.len() >= 4 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
+                        let sp_esc = escape_html(&sp);
                         let eff = parts[3];
-                        let msg = match eff {
-                            "move: Protect" => Some("は攻撃から身を守った！"),
-                            "item: Quick Claw" => Some("はせんせいのツメで先制した！"),
-                            "item: Focus Band" => Some("はきあいのハチマキで持ちこたえた！"),
-                            "confusion" => Some("は混乱している！"),
-                            "Substitute" => Some("の身代わりがダメージをうけた！"),
-                            "move: Destiny Bond" => Some("は相手を道連れにした！"),
-                            "trapped" => Some("は逃げられなくなった！"),
-                            _ => None,
+                        let eff_bare = eff.trim_start_matches("move: ");
+                        let html = match eff {
+                            "Protect" | "move: Protect" => {
+                                Some(format!("<B>{sp_esc}</B>は攻撃から身を守った！"))
+                            }
+                            "item: Quick Claw" => {
+                                Some(format!("<B>{sp_esc}</B>はせんせいのツメで先制した！"))
+                            }
+                            "item: Focus Band" => {
+                                Some(format!("<B>{sp_esc}</B>はきあいのハチマキで持ちこたえた！"))
+                            }
+                            "item: Mystery Berry" => {
+                                if let Some(raw_mv) = parts.get(4) {
+                                    let mv = escape_html(&jp_move(i18n, dex, raw_mv));
+                                    Some(format!("<B>{sp_esc}</B>はふしぎなきのみで<B>{mv}</B>のＰＰを回復した！"))
+                                } else {
+                                    Some(format!("<B>{sp_esc}</B>はふしぎなきのみでＰＰを回復した！"))
+                                }
+                            }
+                            "confusion" => Some(format!("<B>{sp_esc}</B>は混乱している！")),
+                            "Substitute" => {
+                                if parts.get(4).copied() == Some("[damage]") {
+                                    Some(format!("<B>{sp_esc}</B>にかわって分身が攻撃を受けた！"))
+                                } else {
+                                    Some(format!("<B>{sp_esc}</B>の分身が攻撃を防いだ！"))
+                                }
+                            }
+                            "move: Destiny Bond" => Some(format!("<B>{sp_esc}</B>は相手を道連れにした！")),
+                            "move: Endure" => Some(format!("<B>{sp_esc}</B>は攻撃をこらえた！")),
+                            "move: Mist" => Some(format!("<B>{sp_esc}</B>は白い霧に守られている！")),
+                            "move: Safeguard" => Some(format!("<B>{sp_esc}</B>は神秘のベールに守られている！")),
+                            "move: Bide" => Some(format!("<B>{sp_esc}</B>はがまんしている！")),
+                            "move: Attract" => Some(format!("<B>{sp_esc}</B>はメロメロだ！")),
+                            "trapped" | "move: Mean Look" | "move: Spider Web" => {
+                                Some(format!("<B>{sp_esc}</B>は逃げられなくなった！"))
+                            }
+                            "move: Lock-On" | "move: Mind Reader" => {
+                                Some(format!("<B>{sp_esc}</B>は照準を合わせた！"))
+                            }
+                            "move: Magnitude" => {
+                                let mag = parts.get(4).map(|s| escape_html(s)).unwrap_or_default();
+                                Some(format!("マグニチュード{mag}！"))
+                            }
+                            "move: Beat Up" => Some(format!("<B>{sp_esc}</B>の攻撃！")),
+                            "move: Spite" => {
+                                let mv = parts.get(4).map(|m| escape_html(&jp_move(i18n, dex, m))).unwrap_or_default();
+                                let n = parts.get(5).map(|s| escape_html(s)).unwrap_or_default();
+                                Some(format!("<B>{sp_esc}</B>の<B>{mv}</B>のＰＰが{n}減った！"))
+                            }
+                            "move: Mimic" => {
+                                let mv = parts.get(4).map(|m| escape_html(&jp_move(i18n, dex, m))).unwrap_or_default();
+                                Some(format!("<B>{sp_esc}</B>は<B>{mv}</B>をコピーした！"))
+                            }
+                            "move: Sketch" => {
+                                let mv = parts.get(4).map(|m| escape_html(&jp_move(i18n, dex, m))).unwrap_or_default();
+                                Some(format!("<B>{sp_esc}</B>は<B>{mv}</B>をスケッチした！"))
+                            }
+                            _ => match toid(eff_bare).as_str() {
+                                "bind" | "wrap" | "firespin" | "whirlpool" | "clamp" => {
+                                    let mv = escape_html(&jp_move(i18n, dex, eff_bare));
+                                    Some(format!("<B>{sp_esc}</B>は<B>{mv}</B>に閉じ込められた！"))
+                                }
+                                _ => None,
+                            },
                         };
-                        if let Some(m) = msg {
-                            out.push(self.p_line(side, &format!("<B>{}</B>{m}", escape_html(&sp))));
+                        if let Some(inner) = html {
+                            out.push(self.p_line(side, &inner));
                         }
+                    }
+                }
+            }
+            "-fieldactivate" => {
+                if parts.len() >= 3 {
+                    match parts[2] {
+                        "move: Perish Song" => {
+                            out.push(self.p_center("おたがいのポケモンは３ターン後にほろんでしまう！"));
+                        }
+                        "move: Pay Day" => {
+                            out.push(self.p_line(self.last_actor_side, "あたりに小判が散らばった！"));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -831,33 +1207,63 @@ impl CastleLogRenderer {
                         "Safeguard" => "しんぴのまもり",
                         other => other,
                     };
-                    let verb = if tag == "-sidestart" { "の効果が現れた！" } else { "の効果が切れた。" };
-                    out.push(self.p_line(side, &format!("<B>{jp}</B>{verb}")));
+                    let verb = if tag == "-sidestart" {
+                        "の効果が現れた！"
+                    } else {
+                        "の効果が切れた。"
+                    };
+                    out.push(self.p_line(side, &format!("<B>{}</B>{verb}", escape_html(jp))));
                 }
             }
             "-weather" => {
                 if parts.len() >= 3 {
-                    let msg = match parts[2] {
-                        "SunnyDay" => Some("日差しが強くなった！"),
-                        "RainDance" => Some("雨が降り始めた！"),
-                        "Sandstorm" => Some("砂嵐が吹き始めた！"),
-                        "none" => Some("天気が元に戻った。"),
-                        _ => None,
+                    let is_upkeep = has_tag(&parts[3..], "[upkeep]");
+                    let msg = if is_upkeep {
+                        match parts[2] {
+                            "SunnyDay" => Some("日差しが強い！"),
+                            "RainDance" => Some("雨が降り続いている！"),
+                            "Sandstorm" => Some("砂嵐が吹き荒れている！"),
+                            _ => None,
+                        }
+                    } else {
+                        match parts[2] {
+                            "SunnyDay" => Some("日差しが強くなった！"),
+                            "RainDance" => Some("雨が降り始めた！"),
+                            "Sandstorm" => Some("砂嵐が吹き始めた！"),
+                            "none" => Some("天気が元に戻った。"),
+                            _ => None,
+                        }
                     };
                     if let Some(m) = msg {
-                        out.push(self.p_line(self.last_actor_side, m));
+                        out.push(self.p_center(m));
+                    }
+                }
+            }
+            "-message" | "message" => {
+                if parts.len() >= 3 {
+                    let raw = parts[2];
+                    let msg = if raw.contains("Sleep Clause violated") {
+                        Some("スリープクローズ違反により反則負け！")
+                    } else if raw.contains("Sleep Clause") {
+                        Some("スリープクローズが発動した！")
+                    } else if raw.contains("Freeze Clause") {
+                        Some("フリーズクローズが発動した！")
+                    } else if raw.contains("turn limit") {
+                        Some("1000ターンに達したため引き分け！")
+                    } else {
+                        None
+                    };
+                    if let Some(m) = msg {
+                        out.push(self.p_center(m));
                     }
                 }
             }
             "faint" => {
                 if parts.len() >= 3 {
                     if let Some((side, raw_name)) = parse_ident(parts[2]) {
-                        let sp = if self.active_sp[side].is_empty() {
-                            jp_species(i18n, dex, raw_name)
-                        } else {
-                            self.active_sp[side].clone()
-                        };
+                        let sp = self.resolve_sp(side, raw_name, dex, i18n);
                         self.active_hp[side] = 0;
+                        self.active_fainted[side] = true;
                         out.push(self.p_line(side, &format!("<BR><B>{}</B>は倒れた。。", escape_html(&sp))));
                     }
                 }
@@ -893,9 +1299,9 @@ fn export_p1_protocol_lines(log: &[String]) -> Vec<String> {
 pub struct RefugeCore {
     bot_name: String,
     player_name: String,
-    bot_team_id: String,
     bot_sets: Vec<PokemonSet>,
     player_sets: Vec<PokemonSet>,
+    player_item_ids: Vec<String>,
     battle: Battle,
     bot_agent: BlindAgent,
     renderer: CastleLogRenderer,
@@ -913,25 +1319,93 @@ impl RefugeCore {
         battle_iters: u32,
         preview_iters: u32,
     ) -> Result<Self, String> {
-        let a = assets();
-        let mut rng = SplitMix64::new(seed ^ 0x9e3779b97f4a7c15);
-        let (bot_team_id, bot_sets) = draw_bot_team(&a.team_pool, &mut rng);
-
-        let mut player_sets = Vec::with_capacity(player_mons.len());
-        for m in &player_mons {
-            player_sets.push(js_mon_to_pokemon_set(&a.dex, m)?);
+        if player_mons.len() < 3 || player_mons.len() > 6 {
+            return Err(format!(
+                "パーティは3〜6匹で指定してください ({}匹)",
+                player_mons.len()
+            ));
         }
 
+        let a = assets();
+
+        // Count species frequency so duplicate-species teams get distinct internal nicknames
+        // for ProtocolTracker while CastleLogRenderer continues showing clean species names.
+        let mut sp_counts: HashMap<String, usize> = HashMap::new();
+        for m in &player_mons {
+            *sp_counts.entry(toid(&m.species_id)).or_insert(0) += 1;
+        }
+        let mut sp_seen: HashMap<String, usize> = HashMap::new();
+
+        let mut player_sets = Vec::with_capacity(player_mons.len());
+        let mut player_ppups: Vec<Vec<u8>> = Vec::with_capacity(player_mons.len());
+        let mut player_item_ids = Vec::with_capacity(player_mons.len());
+        for m in &player_mons {
+            let sid = toid(&m.species_id);
+            let nick = if sp_counts.get(&sid).copied().unwrap_or(0) > 1 {
+                let occ = sp_seen.entry(sid.clone()).or_insert(0);
+                *occ += 1;
+                let base_name = a
+                    .dex
+                    .species
+                    .id(&sid)
+                    .map(|id| a.dex.species.get(id).name.as_str())
+                    .unwrap_or(m.species_id.as_str());
+                Some(format!("{base_name}#{occ}"))
+            } else {
+                None
+            };
+            let (set, ppups, raw_item_id) = js_mon_to_pokemon_set(&a.dex, m, nick)?;
+            player_sets.push(set);
+            player_ppups.push(ppups);
+            player_item_ids.push(raw_item_id);
+        }
+
+        // Verify at least one legal 3-mon selection exists under the 155 total-level cap.
+        let mut sorted_levels: Vec<u32> = player_sets.iter().map(|s| s.level as u32).collect();
+        sorted_levels.sort_unstable();
+        let min_triple_sum: u32 = sorted_levels.iter().take(3).sum();
+        if min_triple_sum > MAX_TOTAL_LEVEL_CAP {
+            return Err(format!(
+                "どの3匹を選んでもレベル合計が{MAX_TOTAL_LEVEL_CAP}を超えてしまいます（最小3匹合計：{min_triple_sum}）。"
+            ));
+        }
+
+        let mut rng = SplitMix64::new(seed ^ 0x9e3779b97f4a7c15);
+        let (_bot_team_id, bot_sets) = draw_bot_team(&a.team_pool, &mut rng)?;
         let seed_str = rng.battle_seed();
 
-        let battle = Battle::from_fixture_with_ruleset(
+        let mut battle = Battle::from_fixture_with_ruleset(
             &a.dex,
             &seed_str,
             &bot_sets,
             &player_sets,
             Ruleset::castle_free(),
         )
-        .map_err(|e| format!("battle init failed: {e:?}"))?;
+        .map_err(|e| format!("対戦の初期化に失敗しました: {e:?}"))?;
+
+        // Apply each player mon's configured PP Ups (0..=3) consistently with PD0 / Castle PBS.
+        for (slot_idx, ppups) in player_ppups.iter().enumerate() {
+            if let Some(mon) = battle.sides[1].roster.get_mut(slot_idx) {
+                for (m_idx, &pp_up) in ppups.iter().enumerate() {
+                    if m_idx < mon.base_move_slots.len() {
+                        let move_id = mon.base_move_slots[m_idx].id;
+                        let ms = a.dex.move_static(move_id);
+                        let eff_up = if ms.no_pp_boosts { 0 } else { (pp_up.min(3)) as i32 };
+                        let pp = ms.pp * (5 + eff_up) / 5;
+                        mon.base_move_slots[m_idx].pp = pp;
+                        mon.base_move_slots[m_idx].maxpp = pp;
+                    }
+                    if m_idx < mon.move_slots.len() {
+                        let move_id = mon.move_slots[m_idx].id;
+                        let ms = a.dex.move_static(move_id);
+                        let eff_up = if ms.no_pp_boosts { 0 } else { (pp_up.min(3)) as i32 };
+                        let pp = ms.pp * (5 + eff_up) / 5;
+                        mon.move_slots[m_idx].pp = pp;
+                        mon.move_slots[m_idx].maxpp = pp;
+                    }
+                }
+            }
+        }
 
         let use_adaptive = battle_iters == 0;
         let effective_battle_iters = if battle_iters == 0 {
@@ -960,9 +1434,9 @@ impl RefugeCore {
         Ok(Self {
             bot_name,
             player_name,
-            bot_team_id,
             bot_sets,
             player_sets,
+            player_item_ids,
             battle,
             bot_agent,
             renderer,
@@ -973,7 +1447,27 @@ impl RefugeCore {
     }
 
     pub fn bot_roster_json(&self) -> Value {
-        Value::Array(self.bot_sets.iter().map(pokemon_set_to_js_roster).collect())
+        let a = assets();
+        Value::Array(
+            self.battle.sides[0]
+                .roster
+                .iter()
+                .enumerate()
+                .map(|(i, mon)| {
+                    let has_item = self
+                        .bot_sets
+                        .get(i)
+                        .map(|s| !s.item.is_empty())
+                        .unwrap_or(mon.item.is_some());
+                    json!({
+                        "speciesId": a.dex.species.key(mon.species),
+                        "level": mon.level,
+                        "gender": gender_jp(mon.gender),
+                        "hasItem": has_item,
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>) {
@@ -999,6 +1493,10 @@ impl RefugeCore {
         export_p1_protocol_lines(&self.battle.log)
     }
 
+    pub fn turn_logs(&self) -> &[String] {
+        &self.turn_logs
+    }
+
     pub fn rematch_active(&self) -> bool {
         self.bot_agent
             .belief()
@@ -1006,27 +1504,80 @@ impl RefugeCore {
     }
 
     pub fn select_teams(&mut self, p1_1based: u8, p2_1based: u8, p3_1based: u8) -> Result<Value, String> {
+        self.select_teams_inner(p1_1based, p2_1based, p3_1based, true)
+    }
+
+    fn select_teams_inner(
+        &mut self,
+        p1_1based: u8,
+        p2_1based: u8,
+        p3_1based: u8,
+        include_turn_logs: bool,
+    ) -> Result<Value, String> {
         let a = assets();
+        if self.battle.outcome().is_some()
+            || self.battle.sides[1].request_state() != Some(RequestKind::TeamPreview)
+        {
+            return Err("現在はポケモン選択画面ではありません。".into());
+        }
+
+        let party_len = self.battle.sides[1].party.len();
+        let picks = [p1_1based, p2_1based, p3_1based];
+        for (i, &slot_1based) in picks.iter().enumerate() {
+            if slot_1based == 0 || (slot_1based as usize) > party_len {
+                return Err(format!("不正な選出番号です: {slot_1based}"));
+            }
+            if picks[..i].contains(&slot_1based) {
+                return Err("同じポケモンが重複して選ばれています。".into());
+            }
+        }
+        let total_lv: u32 = picks
+            .iter()
+            .filter_map(|&p| {
+                let r_slot = *self.battle.sides[1].party.get((p - 1) as usize)? as usize;
+                self.battle.sides[1].roster.get(r_slot).map(|m| m.level as u32)
+            })
+            .sum();
+        if total_lv > MAX_TOTAL_LEVEL_CAP {
+            return Err(format!(
+                "選出した3匹のレベル合計が {total_lv} です（{MAX_TOTAL_LEVEL_CAP}以下にしてください）。"
+            ));
+        }
+
         let bot_choices = self.battle.legal_choices(&a.dex, 0);
         if bot_choices.is_empty() {
-            return Err("bot has no legal team preview choices".into());
+            return Err("AI側の選出候補がありません。".into());
         }
         let bot_pick = self.bot_agent.choose(&self.battle, &a.dex, 0, &bot_choices);
-        let player_pick = SearchChoice::Team([p1_1based, p2_1based, p3_1based]);
+        let player_pick = SearchChoice::Team(picks);
 
         self.battle
             .apply_choices(&a.dex, [Some(bot_pick), Some(player_pick)])
-            .map_err(|e| format!("team preview failed: {e:?}"))?;
+            .map_err(|e| format!("選出の確定に失敗しました: {e:?}"))?;
 
         let html = self.renderer.consume_new_lines(&self.battle.log, &a.dex, &a.i18n);
         self.last_turn_html = html.clone();
-        self.turn_logs.push(html);
+        self.turn_logs.clear();
+        if !html.is_empty() {
+            self.turn_logs.push(html);
+        }
 
-        Ok(self.snapshot_json())
+        Ok(self.snapshot_json_with_logs(include_turn_logs))
     }
 
     pub fn submit_option(&mut self, option_value: &str) -> Result<Value, String> {
+        self.submit_option_inner(option_value, true)
+    }
+
+    fn submit_option_inner(
+        &mut self,
+        option_value: &str,
+        include_turn_logs: bool,
+    ) -> Result<Value, String> {
         let a = assets();
+        if self.battle.outcome().is_some() {
+            return Err("この対戦は既に終了しています。".into());
+        }
         // Refresh legal choice map if needed.
         if self.option_map.is_empty() {
             let _ = self.build_player_options();
@@ -1034,7 +1585,15 @@ impl RefugeCore {
         let player_choice = *self
             .option_map
             .get(option_value)
-            .ok_or_else(|| format!("illegal option `{option_value}`"))?;
+            .ok_or_else(|| format!("選択できない行動です: {option_value}"))?;
+
+        let p_legal = self.battle.legal_choices(&a.dex, 1);
+        if !p_legal.contains(&player_choice) {
+            return Err(format!("現在選択できない行動です: {option_value}"));
+        }
+
+        let was_forced_switch =
+            self.battle.sides[1].request_state() == Some(RequestKind::Switch);
 
         let bot_choices = self.battle.legal_choices(&a.dex, 0);
         let bot_pick = if bot_choices.is_empty() {
@@ -1045,7 +1604,7 @@ impl RefugeCore {
 
         self.battle
             .apply_choices(&a.dex, [bot_pick, Some(player_choice)])
-            .map_err(|e| format!("apply_choices failed: {e:?}"))?;
+            .map_err(|e| format!("ターンの進行に失敗しました: {e:?}"))?;
 
         // Auto-resolve any bot-only forced switches so player always lands on an actionable state or end.
         let mut guard = 0u32;
@@ -1061,17 +1620,28 @@ impl RefugeCore {
             let b_pick = self.bot_agent.choose(&self.battle, &a.dex, 0, &b_choices);
             self.battle
                 .apply_choices(&a.dex, [Some(b_pick), None])
-                .map_err(|e| format!("bot forced switch failed: {e:?}"))?;
+                .map_err(|e| format!("相手の交代処理に失敗しました: {e:?}"))?;
             guard += 1;
         }
 
         let html = self.renderer.consume_new_lines(&self.battle.log, &a.dex, &a.i18n);
         self.last_turn_html = html.clone();
         if !html.is_empty() {
-            self.turn_logs.push(html);
+            if was_forced_switch {
+                if let Some(last) = self.turn_logs.last_mut() {
+                    if !last.is_empty() {
+                        last.push('\n');
+                    }
+                    last.push_str(&html);
+                } else {
+                    self.turn_logs.push(html);
+                }
+            } else {
+                self.turn_logs.push(html);
+            }
         }
 
-        Ok(self.snapshot_json())
+        Ok(self.snapshot_json_with_logs(include_turn_logs))
     }
 
     fn build_player_options(&mut self) -> Vec<Value> {
@@ -1090,56 +1660,80 @@ impl RefugeCore {
                 if let SearchChoice::Switch(pos) = ch {
                     let idx = (pos as usize).saturating_sub(1);
                     if let Some(&slot) = self.battle.sides[1].party.get(idx) {
-                        let mon = &self.battle.sides[1].roster[slot as usize];
-                        let sp = jp_species(&a.i18n, &a.dex, a.dex.species.key(mon.species));
-                        let st = if mon.status != Status::None && !mon.fainted {
-                            "●"
-                        } else {
-                            "　"
-                        };
-                        let val = format!("C{pos}");
-                        let label = format!("{}[{}/{}]{st}", pad_castle(&sp, 12), mon.hp, mon.maxhp);
-                        self.option_map.insert(val.clone(), ch);
-                        opts.push(json!({ "value": val, "label": label, "disabled": false }));
+                        if let Some(mon) = self.battle.sides[1].roster.get(slot as usize) {
+                            let sp = jp_species(&a.i18n, &a.dex, a.dex.species.key(mon.species));
+                            let st = if mon.status != Status::None && !mon.fainted {
+                                "●"
+                            } else {
+                                "　"
+                            };
+                            let val = format!("C{pos}");
+                            let label =
+                                format!("{}[{}/{}]{st}", pad_castle(&sp, 12), mon.hp, mon.maxhp);
+                            self.option_map.insert(val.clone(), ch);
+                            opts.push(json!({ "value": val, "label": label, "disabled": false }));
+                        }
                     }
                 }
             }
             return opts;
         }
 
-        // RequestKind::Move: show active moves in slot order (W1..W4), Struggle/Lock as A if not in slots, then switches (C2..C3).
-        let active_slot = self.battle.sides[1].active.unwrap_or(0) as usize;
-        let active_mon = &self.battle.sides[1].roster[active_slot];
+        let Some(active_slot) = self.battle.sides[1].active.map(|s| s as usize) else {
+            return Vec::new();
+        };
+        let Some(active_mon) = self.battle.sides[1].roster.get(active_slot) else {
+            return Vec::new();
+        };
+
         let mut legal_moves: HashMap<MoveId, SearchChoice> = HashMap::new();
+        let mut has_pass = false;
         for &ch in &legal {
-            if let SearchChoice::Move(mid) = ch {
-                legal_moves.insert(mid, ch);
+            match ch {
+                SearchChoice::Move(mid) => {
+                    legal_moves.insert(mid, ch);
+                }
+                SearchChoice::Pass => {
+                    has_pass = true;
+                }
+                _ => {}
             }
         }
 
+        // If Struggle is forced when learned Struggle has 0 PP, show it as automatic `A`
+        // rather than matching the exhausted slot.
         let mut matched_any_slot = false;
         for (i, slot) in active_mon.move_slots.iter().enumerate() {
             let mv_key = a.dex.moves.key(slot.id);
             let mv_jp = jp_move(&a.i18n, &a.dex, mv_key);
             let val = format!("W{}", i + 1);
             let label = format!("{} [{}]", pad_castle(&mv_jp, 16), slot.pp);
-            if let Some(&ch) = legal_moves.get(&slot.id) {
-                matched_any_slot = true;
-                self.option_map.insert(val.clone(), ch);
-                opts.push(json!({ "value": val, "label": label, "disabled": false }));
-            } else {
-                opts.push(json!({ "value": val, "label": label, "disabled": true }));
+            let exhausted_struggle = mv_key == "struggle" && slot.pp == 0;
+            if !exhausted_struggle {
+                if let Some(&ch) = legal_moves.get(&slot.id) {
+                    matched_any_slot = true;
+                    self.option_map.insert(val.clone(), ch);
+                    opts.push(json!({ "value": val, "label": label, "disabled": false }));
+                    continue;
+                }
             }
+            opts.push(json!({ "value": val, "label": label, "disabled": true }));
         }
 
-        // Locked / recharge / Struggle fallback (`Value="A"` like Castle).
+        // Locked / recharge / Struggle / Pass fallback (`Value="A"` like Castle).
         if !matched_any_slot {
             if let Some((&mid, &ch)) = legal_moves.iter().next() {
                 let mv_jp = jp_move(&a.i18n, &a.dex, a.dex.moves.key(mid));
                 self.option_map.insert("A".to_string(), ch);
                 opts.insert(
                     0,
-                    json!({ "value": "A", "label": format!("{} (自動)", mv_jp), "disabled": false }),
+                    json!({ "value": "A", "label": format!("{mv_jp} (自動)"), "disabled": false }),
+                );
+            } else if has_pass {
+                self.option_map.insert("A".to_string(), SearchChoice::Pass);
+                opts.insert(
+                    0,
+                    json!({ "value": "A", "label": "待機 (自動)", "disabled": false }),
                 );
             }
         }
@@ -1148,17 +1742,19 @@ impl RefugeCore {
             if let SearchChoice::Switch(pos) = ch {
                 let idx = (pos as usize).saturating_sub(1);
                 if let Some(&slot) = self.battle.sides[1].party.get(idx) {
-                    let mon = &self.battle.sides[1].roster[slot as usize];
-                    let sp = jp_species(&a.i18n, &a.dex, a.dex.species.key(mon.species));
-                    let st = if mon.status != Status::None && !mon.fainted {
-                        "●"
-                    } else {
-                        ""
-                    };
-                    let val = format!("C{pos}");
-                    let label = format!("{}[{}/{}]{st}", pad_castle(&sp, 10), mon.hp, mon.maxhp);
-                    self.option_map.insert(val.clone(), ch);
-                    opts.push(json!({ "value": val, "label": label, "disabled": false }));
+                    if let Some(mon) = self.battle.sides[1].roster.get(slot as usize) {
+                        let sp = jp_species(&a.i18n, &a.dex, a.dex.species.key(mon.species));
+                        let st = if mon.status != Status::None && !mon.fainted {
+                            "●"
+                        } else {
+                            ""
+                        };
+                        let val = format!("C{pos}");
+                        let label =
+                            format!("{}[{}/{}]{st}", pad_castle(&sp, 10), mon.hp, mon.maxhp);
+                        self.option_map.insert(val.clone(), ch);
+                        opts.push(json!({ "value": val, "label": label, "disabled": false }));
+                    }
                 }
             }
         }
@@ -1167,6 +1763,10 @@ impl RefugeCore {
     }
 
     pub fn snapshot_json(&mut self) -> Value {
+        self.snapshot_json_with_logs(true)
+    }
+
+    fn snapshot_json_with_logs(&mut self, include_turn_logs: bool) -> Value {
         let a = assets();
         let outcome = self.battle.outcome();
         let (phase, winner) = if let Some(o) = outcome {
@@ -1181,7 +1781,7 @@ impl RefugeCore {
                 Some(RequestKind::TeamPreview) => ("PREVIEW", None),
                 Some(RequestKind::Switch) => ("CHANGE", None),
                 Some(RequestKind::Move) => ("INPUT", None),
-                _ => ("INPUT", None),
+                _ => ("ERROR", None),
             }
         };
 
@@ -1191,11 +1791,19 @@ impl RefugeCore {
             Vec::new()
         };
 
+        let effective_phase = if (phase == "INPUT" || phase == "CHANGE") && options.is_empty() {
+            "ERROR"
+        } else {
+            phase
+        };
+
         let active_view = |side: usize| -> Value {
             let Some(slot) = self.battle.sides[side].active else {
                 return Value::Null;
             };
-            let mon = &self.battle.sides[side].roster[slot as usize];
+            let Some(mon) = self.battle.sides[side].roster.get(slot as usize) else {
+                return Value::Null;
+            };
             json!({
                 "jp": jp_species(&a.i18n, &a.dex, a.dex.species.key(mon.species)),
                 "gender": gender_jp(mon.gender),
@@ -1206,11 +1814,12 @@ impl RefugeCore {
             })
         };
 
+        let mail_item_id = a.dex.items.id("mail");
         let player_team: Vec<Value> = self.battle.sides[1]
             .party
             .iter()
-            .map(|&slot| {
-                let mon = &self.battle.sides[1].roster[slot as usize];
+            .filter_map(|&slot| {
+                let mon = self.battle.sides[1].roster.get(slot as usize)?;
                 let moves: Vec<Value> = mon
                     .move_slots
                     .iter()
@@ -1224,11 +1833,23 @@ impl RefugeCore {
                         })
                     })
                     .collect();
-                let item_jp = mon
-                    .item
-                    .map(|iid| jp_item(&a.i18n, &a.dex, a.dex.items.key(iid)))
-                    .unwrap_or_default();
-                json!({
+                let item_jp = match mon.item {
+                    Some(iid) if Some(iid) == mail_item_id => {
+                        let orig = self
+                            .player_item_ids
+                            .get(slot as usize)
+                            .map(|s| s.as_str())
+                            .unwrap_or("mail");
+                        if orig.is_empty() {
+                            jp_item(&a.i18n, &a.dex, "mail")
+                        } else {
+                            jp_item(&a.i18n, &a.dex, orig)
+                        }
+                    }
+                    Some(iid) => jp_item(&a.i18n, &a.dex, a.dex.items.key(iid)),
+                    None => String::new(),
+                };
+                Some(json!({
                     "jp": jp_species(&a.i18n, &a.dex, a.dex.species.key(mon.species)),
                     "gender": gender_jp(mon.gender),
                     "level": mon.level,
@@ -1237,7 +1858,7 @@ impl RefugeCore {
                     "status": if mon.fainted { "fnt" } else { mon.status.as_str() },
                     "itemJp": item_jp,
                     "moves": moves,
-                })
+                }))
             })
             .collect();
 
@@ -1245,30 +1866,50 @@ impl RefugeCore {
             .party
             .iter()
             .filter(|&&slot| {
-                let m = &self.battle.sides[0].roster[slot as usize];
-                !m.fainted && m.hp > 0
+                self.battle.sides[0]
+                    .roster
+                    .get(slot as usize)
+                    .is_some_and(|m| !m.fainted && m.hp > 0)
             })
             .count();
 
-        json!({
+        // Castle displays TURN-0 right after leads come out (`battle.turn == 1`),
+        // TURN-1 after Turn 1 finishes (`battle.turn == 2`), etc.
+        let display_turn = if effective_phase == "PREVIEW" {
+            0
+        } else {
+            self.battle.turn.saturating_sub(1)
+        };
+
+        let player_roster: Vec<Value> = self
+            .player_sets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let ov = self.player_item_ids.get(i).map(|id| id.as_str());
+                pokemon_set_to_js_roster(s, ov)
+            })
+            .collect();
+
+        let mut obj = json!({
+            "schemaVersion": REFUGE_SCHEMA_VERSION,
             "engine": "wasm-castle-free",
             "policyEpoch": nc2000_bot::compiled_preview::POLICY_EPOCH,
-            "botTeamId": self.bot_team_id,
             "rematchActive": self.rematch_active(),
             "botName": self.bot_name,
             "playerName": self.player_name,
-            "turn": self.battle.turn,
-            "phase": phase,
+            "turn": display_turn,
+            "phase": effective_phase,
             "winner": winner,
             "botActive": active_view(0),
             "playerActive": active_view(1),
             "botRemaining": bot_remaining,
             "playerTeam": player_team,
             "botRoster": self.bot_roster_json(),
-            "playerRoster": self.player_sets.iter().map(pokemon_set_to_js_roster).collect::<Vec<_>>(),
+            "playerRoster": player_roster,
             "options": options,
             "lastTurnHtml": self.last_turn_html,
-            "turnLogs": self.turn_logs,
+            "turnLogCount": self.turn_logs.len(),
             "statusJp": {
                 "": "　",
                 "slp": "ねむり",
@@ -1279,7 +1920,11 @@ impl RefugeCore {
                 "frz": "こおり",
                 "fnt": "ひんし"
             }
-        })
+        });
+        if include_turn_logs {
+            obj["turnLogs"] = json!(self.turn_logs);
+        }
+        obj
     }
 }
 
@@ -1302,7 +1947,7 @@ impl RefugeSession {
         preview_iters: u32,
     ) -> Result<RefugeSession, JsValue> {
         let player_mons: Vec<JsMonSpec> = serde_json::from_str(&player_mons_json)
-            .map_err(|e| JsValue::from_str(&format!("invalid player_mons_json: {e}")))?;
+            .map_err(|e| JsValue::from_str(&format!("パーティデータの形式が不正です: {e}")))?;
         let seed = ((seed_hi as u64) << 32) | (seed_lo as u64);
         let core = RefugeCore::new(
             bot_name,
@@ -1317,21 +1962,25 @@ impl RefugeSession {
     }
 
     pub fn snapshot(&mut self) -> String {
-        self.core.snapshot_json().to_string()
+        self.core.snapshot_json_with_logs(false).to_string()
     }
 
     pub fn select_teams(&mut self, p1: u8, p2: u8, p3: u8) -> Result<String, JsValue> {
         self.core
-            .select_teams(p1, p2, p3)
+            .select_teams_inner(p1, p2, p3, false)
             .map(|v| v.to_string())
             .map_err(|e| JsValue::from_str(&e))
     }
 
     pub fn submit_option(&mut self, option_value: String) -> Result<String, JsValue> {
         self.core
-            .submit_option(&option_value)
+            .submit_option_inner(&option_value, false)
             .map(|v| v.to_string())
             .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn get_turn_logs(&self) -> String {
+        serde_json::to_string(self.core.turn_logs()).unwrap_or_else(|_| "[]".into())
     }
 
     pub fn set_rematch_log(&mut self, prev_log_json: String) -> bool {
@@ -1351,6 +2000,7 @@ pub fn warmup_assets() -> String {
     let a = assets();
     json!({
         "ok": true,
+        "schemaVersion": REFUGE_SCHEMA_VERSION,
         "policyEpoch": nc2000_bot::compiled_preview::POLICY_EPOCH,
         "castlePolicyEpoch": nc2000_bot::compiled_preview::CASTLE_POLICY_EPOCH,
         "teamPoolCount": a.team_pool.len(),

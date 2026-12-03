@@ -1044,20 +1044,63 @@ impl ProtocolTracker {
     fn on_switch(&mut self, dex: &Dex, parts: &[&str], is_drag: bool) {
         let subj = parts.get(1).copied().unwrap_or("");
         let Some(side) = Self::side_subject(subj) else { return };
-        let Some((sp, lv, _g)) = Self::parse_details(dex, parts.get(2).copied().unwrap_or(""))
+        let Some((sp, lv, g)) = Self::parse_details(dex, parts.get(2).copied().unwrap_or(""))
         else {
             return;
         };
-        // resolve incoming slot by species (+level; Species Clause ⇒ unique)
-        let Some(slot) = self.sides[side]
-            .mons
-            .iter()
-            .position(|m| m.species == sp && m.level == lv)
+        // Resolve incoming slot by species + level + gender, excluding already-active
+        // and fainted slots so duplicate-species / same-named reserves replace cleanly
+        // while staying identical to unique `(species, level)` matching under Species Clause.
+        let nick = subj.split_once(": ").map(|(_, n)| n).filter(|n| !n.is_empty());
+        let active_slot = self.sides[side].active;
+        let mons = &self.sides[side].mons;
+        let eligible = |i: usize, m: &TrackMon| -> bool { !m.fainted && active_slot != Some(i) };
+        let Some(slot) = nick
+            .and_then(|n| {
+                mons.iter()
+                    .enumerate()
+                    .find_map(|(i, m)| (eligible(i, m) && m.species == sp && m.level == lv && m.gender == g && m.name == n).then_some(i))
+            })
+            .or_else(|| {
+                mons.iter().enumerate().find_map(|(i, m)| {
+                    (eligible(i, m) && m.species == sp && m.level == lv && m.gender == g && m.name.is_empty())
+                        .then_some(i)
+                })
+            })
+            .or_else(|| {
+                mons.iter().enumerate().find_map(|(i, m)| {
+                    (eligible(i, m) && m.species == sp && m.level == lv && m.gender == g)
+                        .then_some(i)
+                })
+            })
+            .or_else(|| {
+                nick.and_then(|n| {
+                    mons.iter()
+                        .enumerate()
+                        .find_map(|(i, m)| (eligible(i, m) && m.species == sp && m.level == lv && m.name == n).then_some(i))
+                })
+            })
+            .or_else(|| {
+                mons.iter().enumerate().find_map(|(i, m)| {
+                    (eligible(i, m) && m.species == sp && m.level == lv && m.name.is_empty())
+                        .then_some(i)
+                })
+            })
+            .or_else(|| {
+                mons.iter().enumerate().find_map(|(i, m)| {
+                    (eligible(i, m) && m.species == sp && m.level == lv).then_some(i)
+                })
+            })
+            .or_else(|| {
+                mons.iter()
+                    .position(|m| m.species == sp && m.level == lv && m.gender == g)
+            })
+            .or_else(|| mons.iter().position(|m| m.species == sp && m.level == lv))
         else {
             return;
         };
         // learn nickname
-        if let Some(name) = subj.split_once(": ").map(|(_, n)| n) {
+        if let Some(name) = nick {
             self.sides[side].mons[slot].name = name.to_string();
         }
         // outgoing

@@ -9,19 +9,17 @@ on:
       - 'crates/refuge-wasm/**'
       - 'crates/engine/**'
       - 'crates/bot/**'
-      - 'data/gen2stadium2.json'
-      - 'data/i18n-ja.json'
-      - 'data/belief-pool-v3/belief-pool.json'
-      - 'data/team-pool-v5/team-pool.json'
-      - 'data/live-search.json'
-      - 'data/search-profiles.json'
+      - 'crates/castle-wire/src/vocab.rs'
+      - 'tools/build-refuge-data.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'data/**'
       - '.github/workflows/pages-refuge.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -30,9 +28,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust (with wasm32 target)
         uses: dtolnay/rust-toolchain@stable
@@ -42,19 +44,30 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify refuge/data.js and PDINPUT item codes
+        run: python3 tools/build-refuge-data.py --check
+
       - name: Install wasm-pack
-        run: curl -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
+        run: curl -sSf https://drager.github.io/wasm-pack/installer/init.sh | sh
 
       - name: Test refuge-wasm natively
-        run: cargo test -p refuge-wasm --release
+        run: cargo test --locked -p refuge-wasm --release
 
       - name: Build refuge-wasm for web
-        run: wasm-pack build crates/refuge-wasm --target web --release --no-pack --out-dir ../../refuge/pkg
+        run: wasm-pack build crates/refuge-wasm --target web --release --no-pack --out-dir ../../refuge/pkg -- --locked
+
+      - name: Run Refuge JS/WASM regression tests
+        run: node --test refuge/tests/*.test.cjs refuge/tests/*.test.mjs
 
       - name: Stage static Pages artifact
         run: |
           mkdir -p pages-dist/pkg
-          cp refuge/index.html refuge/app.js refuge/data.js refuge/pd0.js refuge/mock-engine.js refuge/wasm-backend.js refuge/worker.js pages-dist/
+          cp refuge/index.html refuge/app.js refuge/data.js refuge/pd0.js refuge/wasm-backend.js refuge/worker.js pages-dist/
           cp refuge/pkg/refuge_wasm.js refuge/pkg/refuge_wasm_bg.wasm pages-dist/pkg/
           touch pages-dist/.nojekyll
           ls -lh pages-dist pages-dist/pkg
@@ -70,6 +83,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

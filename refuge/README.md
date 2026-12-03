@@ -3,6 +3,7 @@
 本館（`psense.lib.net`）の部屋が混雑している際のバックアップとして案内する、`PS.cgi` / `PDINPUT.cgi` / `PDINPUT2.cgi` 忠実クローン UI です。ブラウザ上の Web Worker で `nc2000-engine`（`castle-free`）と `nc2000-bot`（`BlindAgent` / `AlphaRed`）の本番フルパワー WASM を直接動かします。
 
 - **GitHub Pages 公開先**：`https://puniu3.github.io/nc2000-engine/`（`.github/workflows/pages-refuge.yml` で自動ビルド・配信）
+- **Fail Loud 原則**：非対応ブラウザ・`file://` 直開き・通信失敗・メモリ不足等の環境問題時は簡易モックへフォールバックせず、平易な日本語で原因と対処法を明示して停止します。
 
 ## 設計原則
 
@@ -21,14 +22,15 @@ PATH="$(dirname "$(rustup which rustc)"):$PATH" \
   wasm-pack build crates/refuge-wasm --target web --release --no-pack --out-dir ../../refuge/pkg
 ```
 
-静的データ（`refuge/data.js`）を再生成：
+静的データ（`refuge/data.js`）を再生成・整合検証：
 
 ```bash
 python3 tools/build-refuge-data.py
+python3 tools/build-refuge-data.py --check
 ```
 
 ## 構成
 
 - `crates/refuge-wasm/`：`nc2000-engine` (`Ruleset::castle_free()`) + `nc2000-bot` (`BlindAgent`) + 城日本語ログフォーマッタ
-- `refuge/worker.js` / `refuge/wasm-backend.js`：Web Worker 経由で WASM を非同期実行（`file://` 直開き時は `mock-engine.js` に自動フォールバック）
+- `refuge/worker.js` / `refuge/wasm-backend.js`：Web Worker 経由で WASM を非同期実行（環境不備・異常時は Fail Loud で原因と対処を明示）
 - `refuge/app.js` / `refuge/pd0.js` / `refuge/index.html`：城忠実 UI および 26 フィールド `PD0` コーデック

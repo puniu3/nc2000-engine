@@ -5,11 +5,64 @@
 <title>PokemonBattleシミュレーター（避難所）</title>
 </head>
 <body bgcolor="snow">
+<noscript>
+<font color="Goldenrod" size="+3">PokemonBattleシミュレーター（避難所）</font><br><br>
+<p><font color="red"><b>ERROR! JavaScriptが無効になっているため動作しません。</b></font></p>
+<p>ブラウザの設定で JavaScript を有効にしてから、このページを再読み込みしてください。</p>
+</noscript>
 <div id="castle-root">読み込み中...</div>
-<script src="./data.js"></script>
-<script src="./pd0.js"></script>
-<script src="./mock-engine.js"></script>
-<script src="./wasm-backend.js"></script>
-<script src="./app.js"></script>
+<script type="text/javascript">
+(function () {
+  var PUBLIC_URL = "https://puniu3.github.io/nc2000-engine/";
+  window.__REFUGE_APP_LOADED__ = false;
+  window.__REFUGE_BOOTED__ = false;
+  window.__REFUGE_BOOT_FAILED__ = false;
+  window.__REFUGE_FAIL_BOOT__ = function (code) {
+    if (window.__REFUGE_BOOTED__ || window.__REFUGE_BOOT_FAILED__) return;
+    window.__REFUGE_BOOT_FAILED__ = true;
+    var root = document.getElementById("castle-root");
+    if (!root) return;
+    var html = '<font color="Goldenrod" size="+3">PokemonBattleシミュレーター（避難所）</font><br><br>';
+    if (code === "FILE_PROTOCOL") {
+      html +=
+        '<p><font color="red"><b>ERROR! 保存したHTMLファイルを直接開いているため動作しません。</b></font></p>' +
+        '<p>以下の公開ページからアクセスしてください。<br>' +
+        '<a href="' + PUBLIC_URL + '">' + PUBLIC_URL + '</a></p>';
+    } else if (code === "LOAD") {
+      html +=
+        '<p><font color="red"><b>ERROR! 必要なプログラムファイルの読み込みに失敗しました。</b></font></p>' +
+        '<p>通信環境やコンテンツブロッカーの設定を確認のうえ、ページを再読み込みしてください。<br>' +
+        'LINE・X（Twitter）等のアプリ内ブラウザをお使いの場合は、Chrome または Safari で開き直してください。</p>' +
+        '<p><input type="button" value="再読み込み" onclick="location.reload()"></p>';
+    } else {
+      html +=
+        '<p><font color="red"><b>ERROR! お使いのブラウザ環境では起動できませんでした。</b></font></p>' +
+        '<p>ブラウザのバージョンが古いか、必要な機能が無効になっています。<br>' +
+        'Chrome・Safari・Edge・Firefox の最新版で開き直してください。</p>' +
+        '<p><input type="button" value="再読み込み" onclick="location.reload()"></p>';
+    }
+    root.innerHTML = html;
+  };
+  window.onerror = function () {
+    if (!window.__REFUGE_BOOTED__) {
+      window.__REFUGE_FAIL_BOOT__("PARSE");
+    }
+  };
+  if (window.location && window.location.protocol === "file:") {
+    window.__REFUGE_FAIL_BOOT__("FILE_PROTOCOL");
+  }
+})();
+</script>
+<script src="./data.js" onerror="window.__REFUGE_FAIL_BOOT__('LOAD')"></script>
+<script src="./pd0.js" onerror="window.__REFUGE_FAIL_BOOT__('LOAD')"></script>
+<script src="./wasm-backend.js" onerror="window.__REFUGE_FAIL_BOOT__('LOAD')"></script>
+<script src="./app.js" onerror="window.__REFUGE_FAIL_BOOT__('LOAD')"></script>
+<script type="text/javascript">
+(function () {
+  if (!window.__REFUGE_APP_LOADED__) {
+    window.__REFUGE_FAIL_BOOT__("PARSE");
+  }
+})();
+</script>
 </body>
 </html>

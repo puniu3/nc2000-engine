@@ -1,6 +1,15 @@
-// Faithful Gym Leader's Castle (PS.cgi / PDINPUT.cgi / PDINPUT2.cgi) static mock UI ("避難所").
+// Faithful Gym Leader's Castle (PS.cgi / PDINPUT.cgi / PDINPUT2.cgi) static UI ("避難所").
 // Preserves exact 1990s Castle layout, labels, colors (snow / Goldenrod), and screen flow.
+// Fail-loud architecture: never falls back silently to a mock engine or swallows save failures.
 (function () {
+  if (!window.REFUGE_DATA || !window.RefugePd0 || !window.RefugeBackend) {
+    if (typeof window.__REFUGE_FAIL_BOOT__ === "function") {
+      window.__REFUGE_FAIL_BOOT__("LOAD");
+    }
+    return;
+  }
+  window.__REFUGE_APP_LOADED__ = true;
+
   const DATA = window.REFUGE_DATA;
   const PD0 = window.RefugePd0;
   const BACKEND = window.RefugeBackend;
@@ -10,28 +19,97 @@
   const STORAGE_PARTIES_KEY = "nc2000_refuge_parties_v1";
   const STORAGE_NAME_KEY = "nc2000_refuge_trainer_name_v1";
   const BOT_NAME = "AlphaRed";
+  const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024; // 2 MB
+
+  function probeStorage() {
+    try {
+      const key = "__nc2000_refuge_probe__";
+      localStorage.setItem(key, "1");
+      localStorage.removeItem(key);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function loadSavedName() {
+    try {
+      return localStorage.getItem(STORAGE_NAME_KEY) || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function saveName(name) {
+    try {
+      localStorage.setItem(STORAGE_NAME_KEY, name);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function loadSavedParties() {
+    const result = { parties: [], unreadableRaw: [], malformedStorage: false };
+    try {
+      const raw = localStorage.getItem(STORAGE_PARTIES_KEY);
+      if (!raw) return result;
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) {
+        result.malformedStorage = true;
+        return result;
+      }
+      for (let i = 0; i < arr.length; i++) {
+        const s = arr[i];
+        try {
+          result.parties.push(PD0.decodePd0(s, VOCAB));
+        } catch (_) {
+          result.unreadableRaw.push(s);
+        }
+      }
+      return result;
+    } catch (_) {
+      result.malformedStorage = true;
+      return result;
+    }
+  }
+
+  const initialStorageOk = probeStorage();
+  const initialLoaded = loadSavedParties();
 
   const app = {
     screen: "TITLE",
     playerName: loadSavedName(),
-    parties: loadSavedParties(),
+    parties: initialLoaded.parties,
+    unreadableRaw: initialLoaded.unreadableRaw,
+    malformedStorage: initialLoaded.malformedStorage,
+    storageOk: initialStorageOk,
     errorMsg: "",
     infoMsg: "",
+    fatalErrorMsg: "",
+    fatalRemedyUrl: "",
     // PDINPUT state
-    currentCban: 0, // 0-based index into app.parties
-    editSlot: 0, // 0-based mon index
+    currentCban: 0,
+    editSlot: 0,
     newDraftMons: [],
     newForm: defaultMonForm(),
-    newAppendToCban: null, // null = creating new party, number = appending to existing party
+    newAppendToCban: null,
     bulkRows: [],
     rentalIndex: 0,
+    importBusy: false,
+    importToken: 0,
     // PS battle state
     playerParty: null,
     botParty: null,
-    pendingPickOrder: null, // [leadIdx, bench1Idx, bench2Idx]
+    pendingPickOrder: null,
+    checkDraft: null,
     match: null,
+    matchSeq: 0,
     waitingBot: false,
     prevBattleScreen: "PS_BATTLE",
+    returnToPartyScreen: "PD_LIST",
+    llogEntries: null,
+    llogError: "",
   };
 
   function defaultMonForm() {
@@ -46,49 +124,35 @@
     };
   }
 
-  function loadSavedName() {
-    try {
-      return localStorage.getItem(STORAGE_NAME_KEY) || "";
-    } catch (_) {
-      return "";
-    }
-  }
-
-  function saveName(name) {
-    try {
-      localStorage.setItem(STORAGE_NAME_KEY, name);
-    } catch (_) {}
-  }
-
-  function loadSavedParties() {
-    try {
-      const raw = localStorage.getItem(STORAGE_PARTIES_KEY);
-      if (!raw) return [];
-      const arr = JSON.parse(raw);
-      if (!Array.isArray(arr)) return [];
-      const out = [];
-      for (const s of arr) {
-        try {
-          out.push(PD0.decodePd0(s, VOCAB));
-        } catch (_) {}
-      }
-      return out;
-    } catch (_) {
-      return [];
-    }
-  }
-
   function persistParties() {
+    if (app.malformedStorage) {
+      return {
+        ok: false,
+        error:
+          "破損した保存データが残っているため上書き保存できません。先にパーティ一覧の『ゴミデータのクリア』を実行するか、『保存用ＨＴＭＬ表示』からファイルに保存してください。",
+      };
+    }
     try {
       const encoded = app.parties.map((mons) => PD0.encodePd0(mons, VOCAB));
-      localStorage.setItem(STORAGE_PARTIES_KEY, JSON.stringify(encoded));
-    } catch (_) {}
+      // Preserve unreadable entries until the user explicitly clicks "ゴミデータのクリア".
+      const combined = encoded.concat(app.unreadableRaw);
+      localStorage.setItem(STORAGE_PARTIES_KEY, JSON.stringify(combined));
+      app.storageOk = true;
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          "ブラウザの制限または容量不足のため保存できませんでした（タブを閉じると消えます）。『保存用ＨＴＭＬ表示』からファイルに保存してください。",
+        detail: err && err.message ? err.message : String(err),
+      };
+    }
   }
 
   function formatPartySummaryLines(mons) {
     const cells = mons.map((m) => {
       const sp = VOCAB.speciesById.get(m.speciesId);
-      const name = PD0.padCastle(sp.jp, 10);
+      const name = PD0.padCastle(sp ? sp.jp : m.speciesId, 10);
       const lv = String(m.level).padStart(2, " ");
       return `${name} LV ${lv}　`;
     });
@@ -101,12 +165,12 @@
     return PD0.normalizeMon(
       {
         species: f.syu,
-        level: parseInt(PD0.foldFullwidth(f.lv), 10),
+        level: f.lv,
         item: f.item,
         moves: f.waza,
-        ppups: f.ppup.map((x) => parseInt(x, 10)),
+        ppups: f.ppup,
         ko: f.ko,
-        dos: f.dos.map((x) => parseInt(PD0.foldFullwidth(x), 10)),
+        dos: f.dos,
       },
       VOCAB
     );
@@ -114,12 +178,16 @@
 
   function formFromMon(m) {
     const sp = VOCAB.speciesById.get(m.speciesId);
-    const it = m.itemId ? VOCAB.itemById.get(m.itemId).jp : "";
-    const waza = [0, 1, 2, 3].map((i) => (m.moves[i] ? VOCAB.moveById.get(m.moves[i]).jp : ""));
-    const ppup = [0, 1, 2, 3].map((i) => String(m.ppups && m.ppups[i] !== undefined ? m.ppups[i] : 3));
+    const it = m.itemId && VOCAB.itemById.get(m.itemId) ? VOCAB.itemById.get(m.itemId).jp : "";
+    const waza = [0, 1, 2, 3].map((i) =>
+      m.moves[i] && VOCAB.moveById.get(m.moves[i]) ? VOCAB.moveById.get(m.moves[i]).jp : ""
+    );
+    const ppup = [0, 1, 2, 3].map((i) =>
+      String(m.ppups && m.ppups[i] !== undefined && m.ppups[i] !== null ? m.ppups[i] : 3)
+    );
     return {
       lv: String(m.level),
-      syu: sp.jp,
+      syu: sp ? sp.jp : m.speciesId,
       waza,
       ppup,
       item: it,
@@ -129,7 +197,7 @@
   }
 
   function ppupOptionsHtml(selectedVal) {
-    const sel = String(selectedVal ?? "3");
+    const sel = String(selectedVal !== undefined && selectedVal !== null ? selectedVal : "3");
     return ["0", "1", "2", "3"]
       .map((v) => `<OPTION VALUE="${v}"${v === sel ? " SELECTED" : ""}>${v}`)
       .join("");
@@ -139,16 +207,16 @@
     return (
       `<TT>` +
       `ＬＶ <INPUT TYPE="text" NAME="LV" SIZE="3" MAXLENGTH="3" VALUE="${esc(f.lv)}">` +
-      `　種族 <INPUT TYPE="text" NAME="SYU" SIZE="10" MAXLENGTH="10" VALUE="${esc(f.syu)}">` +
+      `　種族 <INPUT TYPE="text" NAME="SYU" SIZE="10" MAXLENGTH="14" VALUE="${esc(f.syu)}">` +
       `　　　　　　ポイントアップ<BR>` +
       [0, 1, 2, 3]
         .map(
           (i) =>
-            `　　 技${i + 1} <INPUT TYPE="text" NAME="WAZA${i + 1}" SIZE="14" MAXLENGTH="14" VALUE="${esc(f.waza[i])}">` +
+            `　　 技${i + 1} <INPUT TYPE="text" NAME="WAZA${i + 1}" SIZE="14" MAXLENGTH="16" VALUE="${esc(f.waza[i])}">` +
             `　　　　　　　　<SELECT NAME="PPUP${i + 1}">${ppupOptionsHtml(f.ppup[i])}</SELECT><BR>`
         )
         .join("") +
-      `アイテム <INPUT TYPE="text" NAME="ITEM" SIZE="14" MAXLENGTH="14" VALUE="${esc(f.item)}">` +
+      `アイテム <INPUT TYPE="text" NAME="ITEM" SIZE="14" MAXLENGTH="16" VALUE="${esc(f.item)}">` +
       `　努力値 ` +
       [0, 1, 2, 3, 4]
         .map((i) => `<INPUT TYPE="text" NAME="DO${i + 1}" SIZE="2" MAXLENGTH="2" VALUE="${esc(f.dos[i])}">`)
@@ -186,25 +254,33 @@
     };
   }
 
+  function padNbsp(str) {
+    return esc(str).replace(/ /g, "&nbsp;");
+  }
+
   function renderPreviewRosterRows(mons, rightSide) {
     return mons
       .map((m) => {
         const sp = VOCAB.speciesById.get(m.speciesId);
-        const [atkDv] = PD0.parseKo(m.ko || "FFFF");
-        const gender = PD0.calcGender(sp, atkDv) || "　";
+        const jpName = sp ? sp.jp : m.speciesId;
+        const gender =
+          m.gender !== undefined
+            ? (m.gender || "　")
+            : (PD0.calcGender(sp, (PD0.parseKo(m.ko || "FFFF") || [15, 15, 15, 15])[0]) || "　");
         const namePad = rightSide
-          ? (sp.jp.length <= 4 ? "　" + PD0.padCastle(sp.jp, 8) : PD0.padCastle(sp.jp, 10))
-          : PD0.padCastle(sp.jp, 10);
+          ? (jpName.length <= 4 ? "　" + PD0.padCastle(jpName, 8) : PD0.padCastle(jpName, 10))
+          : PD0.padCastle(jpName, 10);
         const lvStr = String(m.level).padStart(2, " ");
-        const itemMark = m.itemId ? "◯" : "　";
-        return `<tt>${esc(namePad)}${esc(gender)}<b> LV ${lvStr}</b>${itemMark}</tt><br>`;
+        const hasItem = m.hasItem !== undefined ? Boolean(m.hasItem) : Boolean(m.itemId);
+        const itemMark = hasItem ? "◯" : "　";
+        return `<tt>${padNbsp(namePad)}${esc(gender)}<b> LV ${padNbsp(lvStr)}</b>${itemMark}</tt><br>`;
       })
       .join("\n");
   }
 
   function renderSelectedMonRow(m) {
     const sp = VOCAB.speciesById.get(m.speciesId);
-    const [atkDv, defDv, speDv, spcDv] = PD0.parseKo(m.ko || "FFFF");
+    const [atkDv, defDv, speDv, spcDv] = PD0.parseKo(m.ko || "FFFF") || [15, 15, 15, 15];
     const hpDv = PD0.calcHpDv(atkDv, defDv, speDv, spcDv);
     const dos = m.dos || [63, 63, 63, 63, 63];
     const maxHp = PD0.calcMaxHp(sp.bs[0], hpDv, dos[0], m.level);
@@ -213,12 +289,14 @@
         const mid = m.moves[i];
         if (!mid) return `<TD ALIGN="center">　</TD>`;
         const mv = VOCAB.moveById.get(mid);
-        const ppup = mv.noPp ? 0 : (m.ppups && m.ppups[i] !== undefined ? m.ppups[i] : 3);
+        const ppup = mv.noPp
+          ? 0
+          : (m.ppups && m.ppups[i] !== undefined && m.ppups[i] !== null ? m.ppups[i] : 3);
         const pp = mv.pp + Math.floor(mv.pp / 5) * ppup;
         return `<TD ALIGN="center">${esc(mv.jp)}(${pp})</TD>`;
       })
       .join("");
-    const itemJp = m.itemId ? VOCAB.itemById.get(m.itemId).jp : "なし";
+    const itemJp = m.itemId && VOCAB.itemById.get(m.itemId) ? VOCAB.itemById.get(m.itemId).jp : "なし";
     return (
       `<TR><TD ALIGN="right">${m.level}</TD>` +
       `<TD ALIGN="center">${esc(sp.jp)}</TD>` +
@@ -229,37 +307,99 @@
     );
   }
 
-  async function startMatchWithParty(mons) {
-    if (!mons || mons.length < 3) {
-      app.errorMsg = "対戦には3匹以上のポケモンが必要です。";
+  function renderOutcomeBannerHtml(snap) {
+    if (snap.winner === "PLAYER") {
+      return `<font size="+2" color="GoldenRod">${esc(snap.playerName)}　ＷＩＮ！</font>`;
+    }
+    if (snap.winner === "BOT") {
+      return `<font size="+2" color="GoldenRod">${esc(snap.botName)}　ＷＩＮ！</font>`;
+    }
+    return `<font size="+2" color="Black">ＤＲＡＷ！</font>`;
+  }
+
+  function closeActiveMatch() {
+    if (app.match && typeof app.match.close === "function") {
+      app.match.close().catch(() => {});
+    }
+    app.match = null;
+    app.llogEntries = null;
+    app.llogError = "";
+  }
+
+  function enterFatalScreen(err) {
+    closeActiveMatch();
+    app.waitingBot = false;
+    app.fatalErrorMsg =
+      err && err.message
+        ? err.message
+        : "お使いのブラウザ環境でエラーが発生したため対戦を継続できませんでした。ページを再読み込みしてください。";
+    app.fatalRemedyUrl = err && err.remedyUrl ? err.remedyUrl : "";
+    app.screen = "PS_FATAL";
+    render();
+  }
+
+  function checkPartyPlayable(mons) {
+    if (!Array.isArray(mons) || mons.length < 3) {
+      return "対戦には3匹以上のポケモンが必要です。";
+    }
+    if (mons.length > 6) {
+      return "パーティは最大6匹までです。";
+    }
+    const sortedLv = mons.map((m) => m.level).sort((a, b) => a - b);
+    const minTriple = sortedLv[0] + sortedLv[1] + sortedLv[2];
+    if (minTriple > 155) {
+      return `このパーティはどの3匹を選んでもレベル合計が155を超えてしまうため対戦できません（低い3匹の合計：${minTriple}）。レベルを調整してください。`;
+    }
+    return "";
+  }
+
+  async function startMatchWithParty(mons, returnScreen) {
+    app.returnToPartyScreen = returnScreen || "PD_LIST";
+    let normalized;
+    try {
+      if (!Array.isArray(mons) || mons.length < 3) {
+        throw new Error("対戦には3匹以上のポケモンが必要です。");
+      }
+      normalized = mons.map((m) => PD0.normalizeMon(m, VOCAB));
+      const ruleErr = checkPartyPlayable(normalized);
+      if (ruleErr) throw new Error(ruleErr);
+    } catch (err) {
+      app.errorMsg = err && err.message ? err.message : String(err);
       render();
       return;
     }
+
+    closeActiveMatch();
     app.errorMsg = "";
     app.infoMsg = "";
-    app.playerParty = mons.map((m) => PD0.normalizeMon(m, VOCAB));
+    app.playerParty = normalized;
+    app.checkDraft = null;
+    app.pendingPickOrder = null;
     app.waitingBot = true;
     app.screen = "PS_PREPARING";
+    const seq = ++app.matchSeq;
     render();
+
     try {
       const match = await BACKEND.createMatch(
         BOT_NAME,
         app.playerName || "プレイヤー",
-        app.playerParty,
-        VOCAB,
-        PD0,
-        DATA
+        app.playerParty
       );
+      if (seq !== app.matchSeq) {
+        match.close().catch(() => {});
+        return;
+      }
       app.match = match;
       app.botParty = match.getSnapshot().botRoster;
-      app.pendingPickOrder = null;
       app.waitingBot = false;
       app.screen = "PS_CHECK";
       render();
     } catch (err) {
+      if (seq !== app.matchSeq) return;
       app.waitingBot = false;
       app.errorMsg = err && err.message ? err.message : String(err);
-      app.screen = "PD_LIST";
+      app.screen = app.returnToPartyScreen;
       render();
     }
   }
@@ -275,8 +415,71 @@
     return html;
   }
 
+  function renderOptionsHtml(options) {
+    let firstEnabledIdx = -1;
+    for (let i = 0; i < options.length; i++) {
+      if (!options[i].disabled) {
+        firstEnabledIdx = i;
+        break;
+      }
+    }
+    return options
+      .map((o, idx) => {
+        const dis = o.disabled ? " disabled" : "";
+        const sel = idx === firstEnabledIdx ? " selected" : "";
+        return `<option value="${esc(o.value)}"${dis}${sel}>${esc(o.label)}</option>`;
+      })
+      .join("");
+  }
+
   function setTitle(t) {
     document.title = t;
+  }
+
+  function updateTitleEnvUi() {
+    if (app.screen !== "TITLE") return;
+    const errEl = document.getElementById("refuge-env-error");
+    const stEl = document.getElementById("refuge-env-status");
+    const submitBtn = document.getElementById("btn-entry-submit");
+    const st = BACKEND.getStatus();
+
+    if (errEl) {
+      if (st.mode === "error") {
+        let remedy = "";
+        if (st.remedyUrl) {
+          remedy = `<br><a href="${esc(st.remedyUrl)}">${esc(st.remedyUrl)}</a>`;
+        } else {
+          remedy = `<br><input type="button" id="btn-env-retry" value="再試行">　<input type="button" id="btn-env-reload" value="再読み込み">`;
+        }
+        errEl.innerHTML =
+          `<p><font color="red"><b>ERROR! ${esc(st.message)}</b></font>${remedy}</p>`;
+        const retryBtn = document.getElementById("btn-env-retry");
+        if (retryBtn) {
+          retryBtn.addEventListener("click", () => {
+            retryBtn.disabled = true;
+            BACKEND.retryWarmup().then(() => updateTitleEnvUi());
+          });
+        }
+        const reloadBtn = document.getElementById("btn-env-reload");
+        if (reloadBtn) {
+          reloadBtn.addEventListener("click", () => location.reload());
+        }
+      } else {
+        errEl.innerHTML = "";
+      }
+    }
+
+    if (submitBtn) {
+      submitBtn.disabled = st.mode === "error";
+    }
+
+    if (stEl) {
+      if (st.mode === "wasm") {
+        stEl.innerHTML = `<br><br><p align="right"><font size="-1" color="gray">WASM (${esc(st.detail)})</font></p>`;
+      } else {
+        stEl.innerHTML = "";
+      }
+    }
   }
 
   function render() {
@@ -285,14 +488,10 @@
 
     if (app.screen === "TITLE") {
       setTitle("PokemonBattleシミュレーター（避難所）");
-      const st = BACKEND ? BACKEND.getStatus() : { mode: "mock", detail: "" };
-      const engineNote =
-        st.mode === "wasm"
-          ? `<br><br><p align="right"><font size="-1" color="gray">WASM (${esc(st.detail)})</font></p>`
-          : "";
       root.innerHTML =
         `<font color="Goldenrod" size="+3">PokemonBattleシミュレーター（避難所）</font>` +
         `<br><br>` +
+        `<div id="refuge-env-error"></div>` +
         renderNoticeBanner() +
         `<center>` +
         `<font size="+1">${esc(BOT_NAME)}さんがエントリーしています。</font><br>` +
@@ -301,12 +500,19 @@
         `<form id="form-entry">` +
         `名前 <input name="NAME" type="text" size="14" maxlength="24" value="${esc(app.playerName)}"><br>` +
         `パス <input name="PASS" type="text" size="8" maxlength="8" value="">　　　　　　　　` +
-        `<input type="submit" value="参加">` +
+        `<input type="submit" id="btn-entry-submit" value="参加">` +
         `</form>` +
-        engineNote;
+        `<div id="refuge-env-status"></div>`;
+
+      updateTitleEnvUi();
 
       document.getElementById("form-entry").addEventListener("submit", (e) => {
         e.preventDefault();
+        const st = BACKEND.getStatus();
+        if (st.mode === "error") {
+          updateTitleEnvUi();
+          return;
+        }
         const name = e.target.elements.NAME.value.trim();
         if (!name) {
           app.errorMsg = "名前を入力してください。";
@@ -337,14 +543,26 @@
         })
         .join("");
 
+      let storageWarnHtml = "";
+      if (app.malformedStorage) {
+        storageWarnHtml += `<p><font color="red"><b>ERROR! 保存されていたパーティデータが破損していたため読み込めませんでした（「ゴミデータのクリア」で整理できます）。</b></font></p>`;
+      } else if (app.unreadableRaw.length > 0) {
+        storageWarnHtml += `<p><font color="red"><b>ERROR! 読み込めない破損データが ${app.unreadableRaw.length} 件あります（「ゴミデータのクリア」で削除できます）。</b></font></p>`;
+      }
+
+      const storageNote = app.storageOk
+        ? `一度登録したパーティはこのブラウザに保存され、次回からそのまま使用できます。`
+        : `<font color="red"><b>※現在このブラウザでは自動保存が無効です（プライベート閲覧等）。パーティを残すには『保存用ＨＴＭＬ表示』からファイルに保存してください。</b></font>`;
+
       root.innerHTML =
         `<h1 style="color:Goldenrod">ポケモンパーティ入力</h1>` +
+        storageWarnHtml +
         renderNoticeBanner() +
         listHtml +
         `<b>※注意</b><br>` +
         `避難所は本館（psense.lib.net）とは別サーバーなため、本館のパーティは自動では引き継がれません。<br>` +
         `初回のみ「新規パーティ作成」「保存用ＨＴＭＬから再現」「レンタルパーティの使用」のいずれかをご利用ください。<br>` +
-        `一度登録したパーティはこのブラウザに保存され、次回からそのまま使用できます。<br><br>` +
+        `${storageNote}<br><br>` +
         `<a href="#" id="lnk-new">新規パーティ作成</a>／` +
         `<a href="#" id="lnk-rental">レンタルパーティの使用</a>／` +
         `<a href="#" id="lnk-import">保存用ＨＴＭＬから再現</a>／` +
@@ -367,9 +585,14 @@
           const idx = parseInt(el.dataset.idx, 10);
           if (!confirm(`No.${idx + 1} のパーティを削除しますか？`)) return;
           app.parties.splice(idx, 1);
-          persistParties();
-          app.errorMsg = "";
-          app.infoMsg = `No.${idx + 1} を削除しました。`;
+          const saved = persistParties();
+          if (saved.ok) {
+            app.errorMsg = "";
+            app.infoMsg = `No.${idx + 1} を削除しました。`;
+          } else {
+            app.infoMsg = "";
+            app.errorMsg = saved.error;
+          }
           render();
         });
       });
@@ -400,9 +623,16 @@
       document.getElementById("lnk-clear").addEventListener("click", (e) => {
         e.preventDefault();
         app.parties = app.parties.filter((m) => Array.isArray(m) && m.length > 0);
-        persistParties();
-        app.errorMsg = "";
-        app.infoMsg = "不要なデータを整理しました。";
+        app.unreadableRaw = [];
+        app.malformedStorage = false;
+        const saved = persistParties();
+        if (saved.ok) {
+          app.errorMsg = "";
+          app.infoMsg = "不要なデータを整理しました。";
+        } else {
+          app.infoMsg = "";
+          app.errorMsg = saved.error;
+        }
         render();
       });
       document.getElementById("lnk-back-title").addEventListener("click", (e) => {
@@ -417,7 +647,12 @@
 
     if (app.screen === "PD_VIEW") {
       setTitle("ポケモンパーティ入力");
-      const mons = app.parties[app.currentCban] || [];
+      const mons = app.parties[app.currentCban];
+      if (!Array.isArray(mons)) {
+        app.screen = "PD_LIST";
+        render();
+        return;
+      }
       const rowsHtml = mons
         .map((m, idx) => {
           const sp = VOCAB.speciesById.get(m.speciesId);
@@ -459,7 +694,7 @@
         });
       });
       document.getElementById("btn-decide").addEventListener("click", () => {
-        startMatchWithParty(mons);
+        startMatchWithParty(mons, "PD_VIEW");
       });
       const addBtn = document.getElementById("btn-add");
       if (addBtn) {
@@ -521,8 +756,18 @@
         }
       });
       document.getElementById("btn-cancel-new").addEventListener("click", () => {
+        const hasNewDraft =
+          app.newAppendToCban === null
+            ? app.newDraftMons.length > 0
+            : app.newDraftMons.length > (app.parties[app.newAppendToCban] || []).length;
+        if (hasNewDraft && !confirm("入力途中のポケモンを破棄して戻りますか？")) {
+          return;
+        }
         app.errorMsg = "";
-        app.screen = app.newAppendToCban !== null ? "PD_VIEW" : "PD_LIST";
+        app.newDraftMons = [];
+        const backScreen = app.newAppendToCban !== null ? "PD_VIEW" : "PD_LIST";
+        app.newAppendToCban = null;
+        app.screen = backScreen;
         render();
       });
       return;
@@ -530,7 +775,15 @@
 
     if (app.screen === "PD_NEW_CHECK") {
       setTitle("ポケモンパーティ入力");
-      const parsed = monFromForm(app.newForm);
+      let parsed;
+      try {
+        parsed = monFromForm(app.newForm);
+      } catch (err) {
+        app.errorMsg = err && err.message ? err.message : String(err);
+        app.screen = "PD_NEW";
+        render();
+        return;
+      }
       const sp = VOCAB.speciesById.get(parsed.speciesId);
       const itemJp = parsed.itemId ? VOCAB.itemById.get(parsed.itemId).jp : "なし";
       const mvLines = [0, 1, 2, 3]
@@ -559,10 +812,25 @@
         `</form>`;
 
       const commitCurrent = (finish) => {
-        const nextList = app.newDraftMons.concat([parsed]);
+        const recheckForm = document.getElementById("form-recheck");
+        let latestMon = parsed;
+        if (recheckForm) {
+          const edited = readMonInputFields(recheckForm);
+          app.newForm = edited;
+          try {
+            latestMon = monFromForm(edited);
+          } catch (err) {
+            app.errorMsg = err && err.message ? err.message : String(err);
+            app.screen = "PD_NEW";
+            render();
+            return;
+          }
+        }
+        const nextList = app.newDraftMons.concat([latestMon]);
         if (!finish && nextList.length < 6) {
           app.newDraftMons = nextList;
           app.newForm = defaultMonForm();
+          app.errorMsg = "";
           app.screen = "PD_NEW";
           render();
           return;
@@ -574,11 +842,16 @@
           app.parties.push(nextList);
           app.currentCban = app.parties.length - 1;
         }
-        persistParties();
+        const saved = persistParties();
         app.newDraftMons = [];
         app.newAppendToCban = null;
-        app.errorMsg = "";
-        app.infoMsg = `登録パーティナンバー.${app.currentCban + 1} を保存しました。`;
+        if (saved.ok) {
+          app.errorMsg = "";
+          app.infoMsg = `登録パーティナンバー.${app.currentCban + 1} を保存しました。`;
+        } else {
+          app.infoMsg = "";
+          app.errorMsg = saved.error;
+        }
         app.screen = "PD_VIEW";
         render();
       };
@@ -594,7 +867,8 @@
           app.errorMsg = "";
           render();
         } catch (err) {
-          app.errorMsg = err.message;
+          app.errorMsg = err && err.message ? err.message : String(err);
+          app.screen = "PD_NEW";
           render();
         }
       });
@@ -604,6 +878,11 @@
     if (app.screen === "PD_EDIT_MON") {
       setTitle("ポケモンパーティ入力");
       const mons = app.parties[app.currentCban];
+      if (!Array.isArray(mons) || !mons[app.editSlot]) {
+        app.screen = "PD_LIST";
+        render();
+        return;
+      }
       const sp = VOCAB.speciesById.get(mons[app.editSlot].speciesId);
       root.innerHTML =
         `<h1 style="color:Goldenrod">登録パーティナンバー,${app.currentCban + 1}　${esc(sp.jp)}の変更</h1>` +
@@ -620,8 +899,14 @@
         try {
           const updated = monFromForm(app.newForm);
           mons[app.editSlot] = updated;
-          persistParties();
-          app.errorMsg = "";
+          const saved = persistParties();
+          if (saved.ok) {
+            app.errorMsg = "";
+            app.infoMsg = "";
+          } else {
+            app.infoMsg = "";
+            app.errorMsg = saved.error;
+          }
           app.screen = "PD_VIEW";
           render();
         } catch (err) {
@@ -644,11 +929,11 @@
           (r, i) =>
             `<tr align="left" bgcolor="Lightslategray">` +
             `<td align="right"><input type="text" name="LV${i}" size="3" maxlength="3" value="${esc(r.lv)}"></td>` +
-            `<td bgcolor="Gray"><input type="text" name="SYU${i}" size="10" maxlength="10" value="${esc(r.syu)}"></td>` +
+            `<td bgcolor="Gray"><input type="text" name="SYU${i}" size="10" maxlength="14" value="${esc(r.syu)}"></td>` +
             [0, 1, 2, 3]
               .map(
                 (m) =>
-                  `<td align="center"><input type="text" name="WAZA${i}_${m}" size="14" maxlength="14" value="${esc(r.waza[m])}"></td>`
+                  `<td align="center"><input type="text" name="WAZA${i}_${m}" size="14" maxlength="16" value="${esc(r.waza[m])}"></td>`
               )
               .join("") +
             `<td align="center"><input type="text" name="ITEM${i}" size="14" maxlength="16" value="${esc(r.item)}"></td>` +
@@ -683,28 +968,39 @@
         }));
       };
 
+      const parseAllRows = () => {
+        const parsed = [];
+        for (let i = 0; i < app.bulkRows.length; i++) {
+          const r = app.bulkRows[i];
+          if (!r.syu && r.waza.every((w) => !w)) continue;
+          parsed.push(monFromForm(r));
+        }
+        if (parsed.length === 0) throw new Error("ポケモンを1匹以上入力してください");
+        return parsed;
+      };
+
       const saveBulk = (asNew) => {
         syncRows();
         try {
-          const parsed = [];
-          for (let i = 0; i < app.bulkRows.length; i++) {
-            const r = app.bulkRows[i];
-            if (!r.syu && r.waza.every((w) => !w)) continue;
-            parsed.push(monFromForm(r));
-          }
-          if (parsed.length === 0) throw new Error("ポケモンを1匹以上入力してください");
+          const parsed = parseAllRows();
           if (asNew) {
             app.parties.push(parsed);
             app.currentCban = app.parties.length - 1;
           } else {
             app.parties[app.currentCban] = parsed;
           }
-          persistParties();
-          app.errorMsg = "";
-          app.infoMsg = `登録パーティナンバー.${app.currentCban + 1} を保存しました。`;
+          const saved = persistParties();
+          if (saved.ok) {
+            app.errorMsg = "";
+            app.infoMsg = `登録パーティナンバー.${app.currentCban + 1} を保存しました。`;
+          } else {
+            app.infoMsg = "";
+            app.errorMsg = saved.error;
+          }
           app.screen = "PD_VIEW";
           render();
         } catch (err) {
+          app.infoMsg = "";
           app.errorMsg = err.message;
           render();
         }
@@ -718,11 +1014,25 @@
           render();
         });
       }
-      document.getElementById("btn-bulk-apply").addEventListener("click", () => saveBulk(false));
+      document.getElementById("btn-bulk-apply").addEventListener("click", () => {
+        syncRows();
+        try {
+          const parsed = parseAllRows();
+          app.bulkRows = parsed.map((m) => formFromMon(m));
+          app.errorMsg = "";
+          app.infoMsg = "入力内容を確認しました（まだ保存されていません。「上書保存」または「新規保存」を押してください）。";
+          render();
+        } catch (err) {
+          app.infoMsg = "";
+          app.errorMsg = err.message;
+          render();
+        }
+      });
       document.getElementById("btn-bulk-overwrite").addEventListener("click", () => saveBulk(false));
       document.getElementById("btn-bulk-saveas").addEventListener("click", () => saveBulk(true));
       document.getElementById("btn-bulk-back").addEventListener("click", () => {
         app.errorMsg = "";
+        app.infoMsg = "";
         app.screen = "PD_VIEW";
         render();
       });
@@ -732,7 +1042,23 @@
     if (app.screen === "PD_SAVED_HTML") {
       setTitle("ポケモンパーティ構築");
       const mons = app.parties[app.currentCban];
-      const savedHtml = PD0.buildSavedHtml(mons, VOCAB);
+      if (!Array.isArray(mons) || mons.length === 0) {
+        app.screen = "PD_LIST";
+        render();
+        return;
+      }
+      let savedHtml;
+      let pd0Code;
+      try {
+        pd0Code = PD0.encodePd0(mons, VOCAB);
+        savedHtml = PD0.buildSavedHtml(mons, VOCAB);
+      } catch (err) {
+        app.errorMsg = err && err.message ? err.message : String(err);
+        app.screen = "PD_VIEW";
+        render();
+        return;
+      }
+
       const rowsHtml = mons
         .map((m, idx) => {
           const sp = VOCAB.speciesById.get(m.speciesId);
@@ -753,6 +1079,10 @@
         `<input type="button" id="btn-download-html" value="このＨＴＭＬを保存">　` +
         `<input type="button" id="btn-saved-back" value="戻る">` +
         `</p>` +
+        `<form action="http://psense.lib.net/_/PDINPUT.cgi" method="post" style="display:none">` +
+        `<input type="hidden" name="ACTION" value="RECEPT">` +
+        `<input type="hidden" name="C" value="${esc(pd0Code)}">` +
+        `</form>` +
         `<p><font size="-1">※保存したＨＴＭＬファイルは、本館の「再現」ボタンでも避難所の「保存用ＨＴＭＬから再現」でも使用できます。</font></p>`;
 
       document.getElementById("btn-download-html").addEventListener("click", () => {
@@ -779,35 +1109,66 @@
         `本館の「保存用ＨＴＭＬ表示」または「パーティ転送（wait2.cgi）」で保存したＨＴＭＬファイルを選んで「再現」を押してください。<br><br>` +
         `<form id="form-import-html">` +
         `<input type="file" id="file-saved-html" accept=".html,.htm" multiple><br><br>` +
-        `<input type="submit" value="再現">　` +
+        `<input type="submit" id="btn-import-submit" value="再現"${app.importBusy ? " disabled" : ""}>　` +
         `<input type="button" id="btn-import-back" value="戻る">` +
         `</form>`;
 
       document.getElementById("form-import-html").addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (app.importBusy) return;
         const files = document.getElementById("file-saved-html").files;
         if (!files || files.length === 0) {
           app.errorMsg = "ＨＴＭＬファイルを選択してください。";
           render();
           return;
         }
+        const token = ++app.importToken;
+        app.importBusy = true;
+        const btn = document.getElementById("btn-import-submit");
+        if (btn) btn.disabled = true;
+
         try {
-          let added = 0;
-          for (const file of files) {
+          const imported = [];
+          for (let i = 0; i < files.length; i++) {
+            const file = files[i];
+            if (file.size > MAX_IMPORT_FILE_BYTES) {
+              throw new Error(
+                `${file.name}: ファイルが大きすぎます（2MB以下にしてください）。保存用ＨＴＭＬファイルを選択してください。`
+              );
+            }
             const buf = new Uint8Array(await file.arrayBuffer());
-            const parties = PD0.extractSavedHtmlParties(buf, VOCAB);
-            for (const p of parties) {
-              app.parties.push(p);
-              added += 1;
+            if (token !== app.importToken || app.screen !== "PD_IMPORT_HTML") return;
+            let parties;
+            try {
+              parties = PD0.extractSavedHtmlParties(buf, VOCAB);
+            } catch (parseErr) {
+              throw new Error(`${file.name}: ${parseErr.message}`);
+            }
+            if (parties.length === 0) {
+              throw new Error(
+                `${file.name}: パーティデータが見つかりませんでした（保存用ＨＴＭＬまたは wait2.cgi のファイルを選択してください）。`
+              );
+            }
+            for (let k = 0; k < parties.length; k++) {
+              imported.push(parties[k]);
             }
           }
-          if (added === 0) {
-            throw new Error("パーティデータが見つかりませんでした（保存用ＨＴＭＬまたは wait2.cgi のファイルを選択してください）。");
+          if (token !== app.importToken || app.screen !== "PD_IMPORT_HTML") return;
+
+          // Atomic commit: only mutate app.parties after every selected file parsed cleanly.
+          for (let i = 0; i < imported.length; i++) {
+            app.parties.push(imported[i]);
           }
-          persistParties();
-          app.errorMsg = "";
-          app.infoMsg = `${added} 件のパーティを再現しました。`;
-          if (added === 1) {
+          const saved = persistParties();
+          app.importBusy = false;
+          if (saved.ok) {
+            app.errorMsg = "";
+            app.infoMsg = `${imported.length} 件のパーティを再現しました。`;
+          } else {
+            app.infoMsg = `${imported.length} 件のパーティを読み込みました。`;
+            app.errorMsg = saved.error;
+          }
+          if (imported.length === 1) {
             app.currentCban = app.parties.length - 1;
             app.screen = "PD_VIEW";
           } else {
@@ -815,11 +1176,15 @@
           }
           render();
         } catch (err) {
-          app.errorMsg = err.message;
+          if (token !== app.importToken || app.screen !== "PD_IMPORT_HTML") return;
+          app.importBusy = false;
+          app.errorMsg = err && err.message ? err.message : String(err);
           render();
         }
       });
       document.getElementById("btn-import-back").addEventListener("click", () => {
+        app.importToken++;
+        app.importBusy = false;
         app.errorMsg = "";
         app.screen = "PD_LIST";
         render();
@@ -864,6 +1229,11 @@
     if (app.screen === "PD_RENTAL_VIEW") {
       setTitle("ポケモンパーティ入力");
       const r = DATA.rentals[app.rentalIndex];
+      if (!r) {
+        app.screen = "PD_RENTAL_LIST";
+        render();
+        return;
+      }
       const rowsHtml = r.mons
         .map((m, idx) => {
           const sp = VOCAB.speciesById.get(m.speciesId);
@@ -877,6 +1247,7 @@
 
       root.innerHTML =
         `<h1 style="color:Goldenrod">レンタルパーティ名：${esc(r.title)}</h1>` +
+        renderNoticeBanner() +
         `<table border>` +
         `<tr align="center"><td> </td><td>ＬＶ</td><td>　種族　　</td><td>　　技１　　　</td><td>　　技２　　　</td><td>　　技３　　　</td><td>　　技４　　　</td><td>　　アイテム　　</td></tr>` +
         rowsHtml +
@@ -888,18 +1259,25 @@
         `</p>`;
 
       document.getElementById("btn-rental-decide").addEventListener("click", () => {
-        startMatchWithParty(r.mons);
+        startMatchWithParty(r.mons, "PD_RENTAL_VIEW");
       });
       document.getElementById("btn-rental-save").addEventListener("click", () => {
         const copy = r.mons.map((m) => PD0.normalizeMon(m, VOCAB));
         app.parties.push(copy);
-        persistParties();
+        const saved = persistParties();
         app.currentCban = app.parties.length - 1;
-        app.infoMsg = `登録パーティナンバー.${app.currentCban + 1} として保存しました。`;
+        if (saved.ok) {
+          app.errorMsg = "";
+          app.infoMsg = `登録パーティナンバー.${app.currentCban + 1} として保存しました。`;
+        } else {
+          app.infoMsg = "";
+          app.errorMsg = saved.error;
+        }
         app.screen = "PD_VIEW";
         render();
       });
       document.getElementById("btn-rental-view-back").addEventListener("click", () => {
+        app.errorMsg = "";
         app.screen = "PD_RENTAL_LIST";
         render();
       });
@@ -914,12 +1292,21 @@
 
     if (app.screen === "PS_CHECK") {
       setTitle("PokemonBattleシミュレータ");
+      if (!app.match || !app.playerParty || !app.botParty) {
+        app.screen = "PD_LIST";
+        render();
+        return;
+      }
+      const draft = app.checkDraft || { sente: "", checks: {} };
       const formRows = app.playerParty
         .map((m, idx) => {
           const sp = VOCAB.speciesById.get(m.speciesId);
+          const slotStr = String(idx + 1);
+          const radioChecked = draft.sente === slotStr ? " checked" : "";
+          const boxChecked = draft.checks[idx] ? " checked" : "";
           return (
-            `<input type="radio" name="SENTE" value="${idx + 1}">` +
-            `<input type="checkbox" name="P${idx + 1}" value="1">${esc(sp.jp)}<br>`
+            `<input type="radio" name="SENTE" value="${slotStr}"${radioChecked}>` +
+            `<input type="checkbox" name="P${slotStr}" value="1"${boxChecked}>${esc(sp.jp)}<br>`
           );
         })
         .join("\n");
@@ -934,13 +1321,20 @@
         `</table></center>` +
         `<form id="form-check">` +
         formRows +
-        `<br>　　　　<input type="submit" value="送信">` +
+        `<br>　　　　<input type="submit" value="送信">　<input type="button" id="btn-check-back" value="戻る">` +
         `</form>`;
 
       document.getElementById("form-check").addEventListener("submit", (e) => {
         e.preventDefault();
         const form = e.target;
         const senteVal = form.elements.SENTE.value;
+        const checks = {};
+        for (let i = 0; i < app.playerParty.length; i++) {
+          const cb = form.elements[`P${i + 1}`];
+          if (cb && cb.checked) checks[i] = true;
+        }
+        app.checkDraft = { sente: senteVal, checks };
+
         if (!senteVal) {
           app.errorMsg = "先発ポケモン（左の丸ボタン）を選んでください。";
           render();
@@ -950,8 +1344,7 @@
         const bench = [];
         for (let i = 0; i < app.playerParty.length; i++) {
           if (i === leadIdx) continue;
-          const cb = form.elements[`P${i + 1}`];
-          if (cb && cb.checked) bench.push(i);
+          if (checks[i]) bench.push(i);
         }
         const picked = [leadIdx, ...bench];
         if (picked.length !== 3) {
@@ -970,11 +1363,24 @@
         app.screen = "PS_SELECT";
         render();
       });
+
+      document.getElementById("btn-check-back").addEventListener("click", () => {
+        closeActiveMatch();
+        app.errorMsg = "";
+        app.checkDraft = null;
+        app.screen = app.returnToPartyScreen;
+        render();
+      });
       return;
     }
 
     if (app.screen === "PS_SELECT") {
       setTitle("PokemonBattleシミュレータ");
+      if (!app.match || !app.pendingPickOrder) {
+        app.screen = "PD_LIST";
+        render();
+        return;
+      }
       const rowsHtml = app.pendingPickOrder
         .map((idx) => renderSelectedMonRow(app.playerParty[idx]))
         .join("\n");
@@ -990,17 +1396,26 @@
         `</p>`;
 
       document.getElementById("btn-select-ok").addEventListener("click", async () => {
+        if (app.waitingBot || !app.match) return;
+        const seq = app.matchSeq;
         app.waitingBot = true;
         app.screen = "PS_BATTLE";
         render();
         try {
           await app.match.selectTeams(app.pendingPickOrder);
+          if (seq !== app.matchSeq) return;
           app.errorMsg = "";
+          app.waitingBot = false;
+          render();
         } catch (err) {
+          if (seq !== app.matchSeq) return;
+          if (err && err.fatal) {
+            enterFatalScreen(err);
+            return;
+          }
+          app.waitingBot = false;
           app.errorMsg = err && err.message ? err.message : String(err);
           app.screen = "PS_CHECK";
-        } finally {
-          app.waitingBot = false;
           render();
         }
       });
@@ -1014,8 +1429,12 @@
     if (app.screen === "PS_BATTLE") {
       if (app.waitingBot) {
         setTitle("PokemonBattleシミュレーター　入力待ち");
-        root.innerHTML =
-          `<br><br><center>相手の入力を待っています...</center>`;
+        root.innerHTML = `<br><br><center>相手の入力を待っています...</center>`;
+        return;
+      }
+
+      if (!app.match) {
+        enterFatalScreen(new Error("対戦セッションが見つかりませんでした。"));
         return;
       }
 
@@ -1028,10 +1447,15 @@
         return;
       }
 
+      if (snap.phase === "ERROR") {
+        enterFatalScreen(
+          new Error("対戦状態が不整合となったため継続できませんでした。ページを再読み込みしてください。")
+        );
+        return;
+      }
+
       if (snap.phase === "CHANGE") {
-        const optsHtml = snap.options
-          .map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`)
-          .join("");
+        const optsHtml = renderOptionsHtml(snap.options || []);
         root.innerHTML =
           `<br>` +
           renderNoticeBanner() +
@@ -1042,16 +1466,25 @@
 
         document.getElementById("form-change").addEventListener("submit", async (e) => {
           e.preventDefault();
+          if (app.waitingBot || !app.match) return;
           const val = e.target.elements.MOVE.value;
+          const seq = app.matchSeq;
           app.waitingBot = true;
           render();
           try {
             await app.match.submitPlayerOption(val);
+            if (seq !== app.matchSeq) return;
             app.errorMsg = "";
-          } catch (err) {
-            app.errorMsg = err && err.message ? err.message : String(err);
-          } finally {
             app.waitingBot = false;
+            render();
+          } catch (err) {
+            if (seq !== app.matchSeq) return;
+            if (err && err.fatal) {
+              enterFatalScreen(err);
+              return;
+            }
+            app.waitingBot = false;
+            app.errorMsg = err && err.message ? err.message : String(err);
             render();
           }
         });
@@ -1060,12 +1493,13 @@
 
       const b = snap.botActive;
       const p = snap.playerActive;
-      const optsHtml = snap.options
-        .map(
-          (o) =>
-            `<option value="${esc(o.value)}"${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`
-        )
-        .join("");
+      if (!b || !p) {
+        enterFatalScreen(
+          new Error("場のポケモン情報を取得できなかったため継続できませんでした。ページを再読み込みしてください。")
+        );
+        return;
+      }
+      const optsHtml = renderOptionsHtml(snap.options || []);
 
       root.innerHTML =
         renderNoticeBanner() +
@@ -1096,16 +1530,25 @@
 
       document.getElementById("form-move").addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (app.waitingBot || !app.match) return;
         const val = e.target.elements.MOVE.value;
+        const seq = app.matchSeq;
         app.waitingBot = true;
         render();
         try {
           await app.match.submitPlayerOption(val);
+          if (seq !== app.matchSeq) return;
           app.errorMsg = "";
-        } catch (err) {
-          app.errorMsg = err && err.message ? err.message : String(err);
-        } finally {
           app.waitingBot = false;
+          render();
+        } catch (err) {
+          if (seq !== app.matchSeq) return;
+          if (err && err.fatal) {
+            enterFatalScreen(err);
+            return;
+          }
+          app.waitingBot = false;
+          app.errorMsg = err && err.message ? err.message : String(err);
           render();
         }
       });
@@ -1118,13 +1561,17 @@
       document.getElementById("lnk-llog").addEventListener("click", (e) => {
         e.preventDefault();
         app.prevBattleScreen = "PS_BATTLE";
-        app.screen = "PS_LLOG";
-        render();
+        openLlogScreen();
       });
       return;
     }
 
     if (app.screen === "PS_PDAT") {
+      if (!app.match) {
+        app.screen = "PD_LIST";
+        render();
+        return;
+      }
       const snap = app.match.getSnapshot();
       setTitle(`PokemonBattleシミュレーター TURN-${snap.turn}`);
       const rowsHtml = snap.playerTeam
@@ -1167,11 +1614,27 @@
     }
 
     if (app.screen === "PS_LLOG") {
+      if (!app.match) {
+        app.screen = "PD_LIST";
+        render();
+        return;
+      }
       const snap = app.match.getSnapshot();
       setTitle(`PokemonBattleシミュレーター TURN-${snap.turn}`);
-      const bodyLogs = snap.turnLogs
-        .map((t) => `<br><center><hr width="83%"></center><br><br>\n${t}`)
-        .join("\n");
+
+      let bodyLogs;
+      if (app.llogError) {
+        bodyLogs = `<br><p><font color="red"><b>ERROR! ${esc(app.llogError)}</b></font></p>`;
+      } else if (app.llogEntries === null) {
+        bodyLogs = `<br><center>ログを読み込んでいます...</center>`;
+      } else {
+        bodyLogs = app.llogEntries
+          .map((t) => `<br><center><hr width="83%"></center><br><br>\n${t}`)
+          .join("\n");
+        if (snap.phase === "FINISHED") {
+          bodyLogs += `<br><center>${renderOutcomeBannerHtml(snap)}</center><br>`;
+        }
+      }
 
       root.innerHTML =
         `<br><br><center><table border>` +
@@ -1201,16 +1664,14 @@
     }
 
     if (app.screen === "PS_END") {
+      if (!app.match) {
+        app.screen = "TITLE";
+        render();
+        return;
+      }
       const snap = app.match.getSnapshot();
       setTitle("PokemonBattleシミュレーター");
-      let bannerHtml;
-      if (snap.winner === "PLAYER") {
-        bannerHtml = `<font size="+2" color="GoldenRod">${esc(snap.playerName)}　ＷＩＮ！</font>`;
-      } else if (snap.winner === "BOT") {
-        bannerHtml = `<font size="+2" color="GoldenRod">${esc(snap.botName)}　ＷＩＮ！</font>`;
-      } else {
-        bannerHtml = `<font size="+2" color="Black">ＤＲＡＷ！</font>`;
-      }
+      const bannerHtml = renderOutcomeBannerHtml(snap);
 
       root.innerHTML =
         `<br><br>` +
@@ -1221,25 +1682,71 @@
       document.getElementById("lnk-end-llog").addEventListener("click", (e) => {
         e.preventDefault();
         app.prevBattleScreen = "PS_END";
-        app.screen = "PS_LLOG";
-        render();
+        openLlogScreen();
       });
       document.getElementById("lnk-end-title").addEventListener("click", (e) => {
         e.preventDefault();
-        app.match = null;
+        closeActiveMatch();
         app.screen = "TITLE";
+        render();
+      });
+      return;
+    }
+
+    if (app.screen === "PS_FATAL") {
+      setTitle("PokemonBattleシミュレーター（避難所）");
+      const linkHtml = app.fatalRemedyUrl
+        ? `<p><a href="${esc(app.fatalRemedyUrl)}">${esc(app.fatalRemedyUrl)}</a></p>`
+        : "";
+      root.innerHTML =
+        `<font color="Goldenrod" size="+2">PokemonBattleシミュレーター（避難所）</font><br><br>` +
+        `<p><font color="red"><b>ERROR! ${esc(app.fatalErrorMsg)}</b></font></p>` +
+        linkHtml +
+        `<p>` +
+        `<input type="button" id="btn-fatal-reload" value="ページを再読み込み">　` +
+        `<input type="button" id="btn-fatal-list" value="パーティ一覧に戻る">` +
+        `</p>`;
+
+      document.getElementById("btn-fatal-reload").addEventListener("click", () => {
+        location.reload();
+      });
+      document.getElementById("btn-fatal-list").addEventListener("click", () => {
+        app.fatalErrorMsg = "";
+        app.fatalRemedyUrl = "";
+        app.errorMsg = "";
+        app.screen = "PD_LIST";
         render();
       });
     }
   }
 
-  function boot() {
+  function openLlogScreen() {
+    app.llogEntries = null;
+    app.llogError = "";
+    app.screen = "PS_LLOG";
+    const seq = app.matchSeq;
     render();
-    if (BACKEND && BACKEND.warmup) {
-      BACKEND.warmup().then(() => {
-        if (app.screen === "TITLE") render();
+    if (!app.match) return;
+    app.match
+      .getTurnLogs()
+      .then((logs) => {
+        if (seq !== app.matchSeq || app.screen !== "PS_LLOG") return;
+        app.llogEntries = logs;
+        render();
+      })
+      .catch((err) => {
+        if (seq !== app.matchSeq || app.screen !== "PS_LLOG") return;
+        app.llogError = err && err.message ? err.message : String(err);
+        render();
       });
-    }
+  }
+
+  function boot() {
+    window.__REFUGE_BOOTED__ = true;
+    render();
+    BACKEND.warmup().then(() => {
+      updateTitleEnvUi();
+    });
   }
 
   if (document.readyState === "loading") {

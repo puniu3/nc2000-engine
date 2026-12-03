@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Generate refuge/data.js from authoritative engine/bot data and castle-wire item codes."""
 
+import argparse
 import json
+import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEX_PATH = ROOT / "data" / "gen2stadium2.json"
 I18N_PATH = ROOT / "data" / "i18n-ja.json"
 POOL_PATH = ROOT / "data" / "team-pool-v5" / "team-pool.json"
+VOCAB_RS_PATH = ROOT / "crates" / "castle-wire" / "src" / "vocab.rs"
 OUT_PATH = ROOT / "refuge" / "data.js"
 
 # Authoritative PDINPUT.cgi numeric item codes (mirrors crates/castle-wire/src/vocab.rs).
@@ -93,7 +97,7 @@ EXTRA_ITEM_JP = {
     "litebluemail": "みずいろメール",
     "portraitmail": "にがおえメール",
     "lovelymail": "ラブリーメール",
-    "eonmail": "ブイメール",
+    "eonmail": "ブイブイメール",
     "morphmail": "へんしんメール",
     "blueskymail": "あおぞらメール",
     "musicmail": "おんぷメール",
@@ -190,6 +194,33 @@ ITEM_ALIASES = {
     "あおぞらメール": "blueskymail",
     "おんぷメール": "musicmail",
     "まぼろしメール": "miragemail",
+    "flowermail": "mail",
+    "parkball": "sportball",
+}
+
+# Mirrors crates/engine/src/battle/mod.rs::castle_canonical_hp_dvs.
+CASTLE_CANONICAL_HP_DVS = {
+    "fighting": (12, 12),
+    "flying": (12, 13),
+    "poison": (12, 14),
+    "ground": (12, 15),
+    "rock": (13, 12),
+    "bug": (13, 13),
+    "ghost": (13, 14),
+    "steel": (13, 15),
+    "fire": (14, 12),
+    "water": (14, 13),
+    "grass": (14, 14),
+    "electric": (14, 15),
+    "psychic": (15, 12),
+    "ice": (15, 13),
+    "dragon": (15, 14),
+    "dark": (15, 15),
+}
+
+CANONICAL_ITEM_ALIASES = {
+    "flowermail": "mail",
+    "parkball": "sportball",
 }
 
 
@@ -224,13 +255,30 @@ def extract_gender_mode(entry: dict) -> str:
 
 
 def convert_set(s: dict) -> dict:
-    ivs = s.get("ivs") or {}
+    raw_ivs = s.get("ivs")
+    ivs = raw_ivs or {}
     evs = s.get("evs") or {}
     atk_dv = min(15, int(ivs.get("atk", 31)) // 2)
     def_dv = min(15, int(ivs.get("def", 31)) // 2)
     spe_dv = min(15, int(ivs.get("spe", 31)) // 2)
     spc_iv = ivs.get("spa", ivs.get("spd", 31))
     spc_dv = min(15, int(spc_iv) // 2)
+
+    all_max_ivs = not raw_ivs or all(int(v) in (30, 31) for v in ivs.values())
+    moves = []
+    typed_hp = None
+    for mv in (s.get("moves") or [])[:4]:
+        mid = toid(mv)
+        if mid.startswith("hiddenpower"):
+            suffix = mid[len("hiddenpower"):]
+            if suffix in CASTLE_CANONICAL_HP_DVS and typed_hp is None:
+                typed_hp = CASTLE_CANONICAL_HP_DVS[suffix]
+            mid = "hiddenpower"
+        moves.append(mid)
+    if all_max_ivs and typed_hp is not None:
+        atk_dv, def_dv = typed_hp
+        spe_dv, spc_dv = 15, 15
+
     ko = f"{atk_dv:X}{def_dv:X}{spe_dv:X}{spc_dv:X}"
     dos = [
         min(63, int(evs.get("hp", 255)) // 4),
@@ -239,23 +287,19 @@ def convert_set(s: dict) -> dict:
         min(63, int(evs.get("spe", 255)) // 4),
         min(63, int(evs.get("spa", evs.get("spd", 255))) // 4),
     ]
-    moves = []
-    for mv in (s.get("moves") or [])[:4]:
-        mid = toid(mv)
-        if mid.startswith("hiddenpower"):
-            mid = "hiddenpower"
-        moves.append(mid)
+    raw_item_id = toid(s.get("item") or "")
+    item_id = CANONICAL_ITEM_ALIASES.get(raw_item_id, raw_item_id)
     return {
         "speciesId": toid(s.get("species") or s.get("name") or ""),
         "level": int(s.get("level", 50)),
-        "itemId": toid(s.get("item") or ""),
+        "itemId": item_id,
         "moves": moves,
         "ko": ko,
         "dos": dos,
     }
 
 
-def main() -> None:
+def build_js() -> tuple[str, list, list, list, list]:
     dex = json.loads(DEX_PATH.read_text(encoding="utf-8"))
     i18n = json.loads(I18N_PATH.read_text(encoding="utf-8"))
     pool = json.loads(POOL_PATH.read_text(encoding="utf-8"))
@@ -314,14 +358,26 @@ def main() -> None:
         )
     moves_list.sort(key=lambda x: x["num"])
 
+    # Authentic Gym Leader's Castle names that override generic labels in i18n-ja.json.
+    CASTLE_ITEM_JP_OVERRIDES = {
+        "mail": "はながらメール",
+        "sportball": "パークボール",
+        "eonmail": "ブイブイメール",
+    }
+
     items_list = []
     for iid, code in sorted(PDINPUT_ITEM_CODES.items(), key=lambda kv: kv[1]):
         if iid == "":
             continue
-        jp = i18n["items"].get(iid) or EXTRA_ITEM_JP.get(iid) or iid
+        jp = (
+            CASTLE_ITEM_JP_OVERRIDES.get(iid)
+            or i18n["items"].get(iid)
+            or EXTRA_ITEM_JP.get(iid)
+            or iid
+        )
         items_list.append({"id": iid, "code": code, "jp": jp})
 
-    # Curate 10 unique shells from team-pool-v5 for Rental parties & Bot pool.
+    # Curate unique shells from team-pool-v5 for Rental parties.
     seen_clusters = set()
     rentals = []
     for t in pool["teams"]:
@@ -334,7 +390,7 @@ def main() -> None:
             {
                 "id": t["id"],
                 "title": f"【NC2000レンタル】{t['id']}",
-                "comment": "一撃無し２０００ルール（避難所モック用レンタル構築）",
+                "comment": "一撃無し２０００ルール（避難所レンタル構築）",
                 "mons": mons,
             }
         )
@@ -348,7 +404,6 @@ def main() -> None:
         "rentals": rentals,
     }
 
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     js = (
         "// Auto-generated by tools/build-refuge-data.py — do not hand-edit.\n"
         "(function (root) {\n"
@@ -359,11 +414,67 @@ def main() -> None:
         "  else root.REFUGE_DATA = DATA;\n"
         "})(typeof globalThis !== 'undefined' ? globalThis : this);\n"
     )
+    return js, species_list, moves_list, items_list, rentals
+
+
+def verify_vocab_item_codes() -> None:
+    src = VOCAB_RS_PATH.read_text(encoding="utf-8")
+    m = re.search(r"pub fn pdinput_item_code\(item_id: &str\) -> Option<u16> \{(.*?)\n\}", src, re.S)
+    if not m:
+        raise RuntimeError(f"pdinput_item_code not found in {VOCAB_RS_PATH}")
+    rs_codes: dict[str, int] = {}
+    for arm in re.finditer(r'((?:"[^"]*"\s*\|\s*)*"[^"]*")\s*=>\s*(\d+)', m.group(1)):
+        code = int(arm.group(2))
+        keys = re.findall(r'"([^"]*)"', arm.group(1))
+        # First key in each arm is the canonical item id.
+        rs_codes[keys[0]] = code
+    if rs_codes != PDINPUT_ITEM_CODES:
+        only_rs = sorted(set(rs_codes.items()) - set(PDINPUT_ITEM_CODES.items()))
+        only_py = sorted(set(PDINPUT_ITEM_CODES.items()) - set(rs_codes.items()))
+        raise RuntimeError(
+            f"PDINPUT_ITEM_CODES drift vs {VOCAB_RS_PATH.relative_to(ROOT)}: "
+            f"only_rs={only_rs}, only_py={only_py}"
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify refuge/data.js and PDINPUT_ITEM_CODES are up to date without writing.",
+    )
+    args = parser.parse_args()
+
+    verify_vocab_item_codes()
+    js, species_list, moves_list, items_list, rentals = build_js()
+
+    if args.check:
+        if not OUT_PATH.exists():
+            print(f"ERROR: {OUT_PATH.relative_to(ROOT)} does not exist", file=sys.stderr)
+            sys.exit(1)
+        current = OUT_PATH.read_text(encoding="utf-8")
+        if current != js:
+            print(
+                f"ERROR: {OUT_PATH.relative_to(ROOT)} is out of date. Run: python3 tools/build-refuge-data.py",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        byte_len = len(js.encode("utf-8"))
+        print(
+            f"ok {OUT_PATH.relative_to(ROOT)}: "
+            f"{len(species_list)} species, {len(moves_list)} moves, "
+            f"{len(items_list)} items, {len(rentals)} rentals ({byte_len} bytes)"
+        )
+        return
+
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(js, encoding="utf-8")
+    byte_len = len(js.encode("utf-8"))
     print(
         f"wrote {OUT_PATH.relative_to(ROOT)}: "
         f"{len(species_list)} species, {len(moves_list)} moves, "
-        f"{len(items_list)} items, {len(rentals)} rentals ({len(js)} bytes)"
+        f"{len(items_list)} items, {len(rentals)} rentals ({byte_len} bytes)"
     )
 
 

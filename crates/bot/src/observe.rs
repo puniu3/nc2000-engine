@@ -1484,6 +1484,15 @@ impl Observer {
     pub fn merge_prior_match(&self, dex: &Dex, prev: &Observer) -> Option<Observer> {
         let mapping = self.align_shell_slots(prev)?;
         let mut merged = self.clone();
+        // Count single-match item multiplicities so free-room teams that already
+        // revealed duplicate copies of an item within a single match are not
+        // self-refuted by NC2000's Item Clause check during rematch merging.
+        let single_match_item_count = |obs: &Observer, target: ItemId| -> usize {
+            obs.mons
+                .iter()
+                .filter(|m| m.item.original == Some(Some(target)))
+                .count()
+        };
         let mut seen_items: Vec<ItemId> = Vec::with_capacity(merged.mons.len());
 
         for (i, &prev_idx) in mapping.iter().enumerate() {
@@ -1538,7 +1547,13 @@ impl Observer {
                     return None;
                 }
                 if seen_items.contains(&item_id) {
-                    return None;
+                    let allowed = single_match_item_count(self, item_id)
+                        .max(single_match_item_count(prev, item_id))
+                        .max(1);
+                    let already = seen_items.iter().filter(|&&id| id == item_id).count();
+                    if already >= allowed {
+                        return None;
+                    }
                 }
                 seen_items.push(item_id);
             }
