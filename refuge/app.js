@@ -106,6 +106,8 @@
     match: null,
     matchSeq: 0,
     waitingBot: false,
+    showWaitScreen: false,
+    waitScreenTimer: null,
     prevBattleScreen: "PS_BATTLE",
     returnToPartyScreen: "PD_LIST",
     llogEntries: null,
@@ -317,7 +319,29 @@
     return `<font size="+2" color="Black">ＤＲＡＷ！</font>`;
   }
 
+  const WAIT_SCREEN_DELAY_MS = 200;
+
+  function clearWaitScreenTimer() {
+    if (app.waitScreenTimer !== null) {
+      clearTimeout(app.waitScreenTimer);
+      app.waitScreenTimer = null;
+    }
+    app.showWaitScreen = false;
+  }
+
+  function scheduleWaitScreen(seq, targetScreen) {
+    clearWaitScreenTimer();
+    app.waitScreenTimer = setTimeout(() => {
+      app.waitScreenTimer = null;
+      if (seq !== app.matchSeq || !app.waitingBot) return;
+      app.showWaitScreen = true;
+      if (targetScreen) app.screen = targetScreen;
+      render();
+    }, WAIT_SCREEN_DELAY_MS);
+  }
+
   function closeActiveMatch() {
+    clearWaitScreenTimer();
     if (app.match && typeof app.match.close === "function") {
       app.match.close().catch(() => {});
     }
@@ -378,10 +402,7 @@
     app.pendingPickOrder = null;
     app.waitingBot = true;
     const seq = ++app.matchSeq;
-    if (BACKEND.getStatus().mode !== "wasm") {
-      app.screen = "PS_PREPARING";
-      render();
-    }
+    scheduleWaitScreen(seq, "PS_PREPARING");
 
     try {
       const match = await BACKEND.createMatch(
@@ -393,6 +414,7 @@
         match.close().catch(() => {});
         return;
       }
+      clearWaitScreenTimer();
       app.match = match;
       app.botParty = match.getSnapshot().botRoster;
       app.waitingBot = false;
@@ -400,6 +422,7 @@
       render();
     } catch (err) {
       if (seq !== app.matchSeq) return;
+      clearWaitScreenTimer();
       app.waitingBot = false;
       app.errorMsg = err && err.message ? err.message : String(err);
       app.screen = app.returnToPartyScreen;
@@ -1406,15 +1429,18 @@
         app.waitingBot = true;
         okBtn.disabled = true;
         cancelBtn.disabled = true;
+        scheduleWaitScreen(seq, "PS_BATTLE");
         try {
           await app.match.selectTeams(app.pendingPickOrder);
           if (seq !== app.matchSeq) return;
+          clearWaitScreenTimer();
           app.errorMsg = "";
           app.waitingBot = false;
           app.screen = "PS_BATTLE";
           render();
         } catch (err) {
           if (seq !== app.matchSeq) return;
+          clearWaitScreenTimer();
           if (err && err.fatal) {
             enterFatalScreen(err);
             return;
@@ -1434,6 +1460,12 @@
     }
 
     if (app.screen === "PS_BATTLE") {
+      if (app.waitingBot && app.showWaitScreen) {
+        setTitle("PokemonBattleシミュレーター　入力待ち");
+        root.innerHTML = `<br><br><center>相手の入力を待っています...</center>`;
+        return;
+      }
+
       if (!app.match) {
         enterFatalScreen(new Error("対戦セッションが見つかりませんでした。"));
         return;
@@ -1475,14 +1507,17 @@
           const submitEl = formEl.querySelector('input[type="submit"]');
           if (submitEl) submitEl.disabled = true;
           if (formEl.elements.MOVE) formEl.elements.MOVE.disabled = true;
+          scheduleWaitScreen(seq, null);
           try {
             await app.match.submitPlayerOption(val);
             if (seq !== app.matchSeq) return;
+            clearWaitScreenTimer();
             app.errorMsg = "";
             app.waitingBot = false;
             render();
           } catch (err) {
             if (seq !== app.matchSeq) return;
+            clearWaitScreenTimer();
             if (err && err.fatal) {
               enterFatalScreen(err);
               return;
@@ -1542,14 +1577,17 @@
         const submitEl = formEl.querySelector('input[type="submit"]');
         if (submitEl) submitEl.disabled = true;
         if (formEl.elements.MOVE) formEl.elements.MOVE.disabled = true;
+        scheduleWaitScreen(seq, null);
         try {
           await app.match.submitPlayerOption(val);
           if (seq !== app.matchSeq) return;
+          clearWaitScreenTimer();
           app.errorMsg = "";
           app.waitingBot = false;
           render();
         } catch (err) {
           if (seq !== app.matchSeq) return;
+          clearWaitScreenTimer();
           if (err && err.fatal) {
             enterFatalScreen(err);
             return;
