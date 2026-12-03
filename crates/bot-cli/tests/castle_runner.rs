@@ -506,3 +506,523 @@ fn resuming_at_select_keeps_the_confirmed_party_when_no_bench_is_visible() {
         "submitted SELECT slots 3, 1 and 5 but searched {party:?}"
     );
 }
+
+fn write_smoke2_team(dir: &TempDir) -> std::path::PathBuf {
+    let team_path = dir.path().join("team.txt");
+    fs::write(
+        &team_path,
+        "Snorlax @ Leftovers\nLevel: 55\n- Double-Edge\n- Curse\n- Rest\n- Sleep Talk\n\n\
+        Cloyster\nLevel: 50\n- Rest\n\n\
+        Zapdos @ Mint Berry\nLevel: 50\n- Thunderbolt\n- Hidden Power Ice\n- Whirlwind\n- Rest\n\n\
+        Starmie\nLevel: 50\n- Rest\n\n\
+        Steelix @ Polkadot Bow\nLevel: 50\n- Earthquake\n- Toxic\n- Roar\n- Explosion\n\n\
+        Gengar\nLevel: 50\n- Rest\n",
+    )
+    .unwrap();
+    team_path
+}
+
+fn read_decision_files(log_dir: &TempDir) -> Vec<(String, Vec<Value>)> {
+    let mut entries: Vec<_> = fs::read_dir(log_dir.path().join("castle/decisions"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    entries
+        .into_iter()
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let rows = fs::read_to_string(&p)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect();
+            (name, rows)
+        })
+        .collect()
+}
+
+fn one_game_steps_as_p2(preview_check: &str) -> Vec<Exchange> {
+    vec![
+        exchange("GET", ROOM, html(preview_check)),
+        Exchange {
+            required_fields: &[("ACTION", "CHECK")],
+            ..exchange(
+                "POST",
+                ROOM,
+                html(include_str!("fixtures/castle_live_v1/06_preview_select.html")),
+            )
+        },
+        Exchange {
+            required_fields: &[("ACTION", "SELECT")],
+            ..exchange("POST", ROOM, html(TURN_ZERO))
+        },
+        exchange("GET", PDAT, html(PARTY)),
+        exchange("GET", LLOG, html(OPENING)),
+        Exchange {
+            required_fields: &[("ACTION", "INPUT"), ("NOW", "")],
+            ..exchange(
+                "POST",
+                ROOM,
+                html(include_str!("fixtures/castle_live_v1/15_game_over_win.html")),
+            )
+        },
+        exchange("GET", LLOG, html(FINAL_LOG)),
+    ]
+}
+
+#[test]
+fn rematch_two_game_e2e_loads_last_llog_and_activates_at_preview_and_battle() {
+    let log_dir = TempDir::new();
+    let team_path = write_smoke2_team(&log_dir);
+    let preview_check = include_str!("fixtures/castle_live_v1/05_preview_check.html");
+
+    let mut steps = one_game_steps_as_p2(preview_check);
+    steps.extend(one_game_steps_as_p2(preview_check));
+
+    play_using(steps, |mut args| {
+        args.team = team_path.display().to_string();
+        args.name = "nc2smoke2".into();
+        args.games = 2;
+        args.iters = Some(16);
+        args.preview_iters = Some(16);
+        args.log_dir = Some(log_dir.path().display().to_string());
+        run_with_transport(args, &mut ScriptedClient, || false, |_, _, _| {})
+    })
+    .unwrap();
+
+    let matches_raw = fs::read_to_string(log_dir.path().join("castle/matches.jsonl")).unwrap();
+    let matches: Vec<Value> = matches_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(matches.len(), 2, "expected 2 match summary rows");
+    assert_eq!(matches[0]["foe"], "nc2smoke1");
+    assert_eq!(matches[0]["side"], 1);
+    let llog1 = matches[0]["llog_file"].as_str().expect("saved llog_file for game 1");
+    assert!(log_dir.path().join("castle").join(llog1).exists());
+
+    let files = read_decision_files(&log_dir);
+    assert_eq!(files.len(), 2, "expected 2 per-match decision files");
+    let (_, g1) = &files[0];
+    let (_, g2) = &files[1];
+    assert_eq!(g1.len(), 2, "game 1: preview + turn 0");
+    assert_eq!(g2.len(), 2, "game 2: preview + turn 0");
+
+    // Game 1 has no prior match -> rematch must stay inactive.
+    assert!(g1[0]["belief_info"].get("rematch_active").is_none());
+    assert!(g1[1]["belief_info"].get("rematch_active").is_none());
+    assert_eq!(g1[0]["fallback"], Value::Null);
+    assert_eq!(g1[1]["fallback"], Value::Null);
+
+    // Game 2 against the same opponent & same shell (even across ◯ vs ○ circle glyphs)
+    // must activate the rematch belief at BOTH Team Preview and Battle Turn 0.
+    assert_eq!(g2[0]["phase"], "preview");
+    assert_eq!(g2[0]["belief_info"]["rematch_active"], Value::Bool(true));
+    assert_eq!(g2[0]["fallback"], Value::Null);
+    assert_eq!(g2[1]["phase"], "input");
+    assert_eq!(g2[1]["belief_info"]["rematch_active"], Value::Bool(true));
+    assert_eq!(g2[1]["fallback"], Value::Null);
+}
+
+#[test]
+fn rematch_e2e_refutes_mid_battle_when_opponent_contradicts_last_match() {
+    let log_dir = TempDir::new();
+    let team_path = write_smoke2_team(&log_dir);
+
+    // Seed game 1 log where nc2smoke1's Snorlax revealed Leftovers (`FINAL_LOG`).
+    let castle_root = log_dir.path().join("castle");
+    fs::create_dir_all(castle_root.join("llog")).unwrap();
+    fs::write(castle_root.join("llog/g1.html"), FINAL_LOG).unwrap();
+    fs::write(
+        castle_root.join("matches.jsonl"),
+        serde_json::json!({
+            "type": "match",
+            "match_id": "g1",
+            "side": 1,
+            "foe": "nc2smoke1",
+            "ruleset": "castle-free",
+            "llog_file": "llog/g1.html"
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    // Construct a Turn 1 LLOG where nc2smoke1's Snorlax takes damage and ends Turn 1
+    // WITHOUT Leftovers recovery (deductively excluding Leftovers -> contradicts g1).
+    let opening_head = OPENING.split_once("<p Align=\"right\"><a Href=").unwrap().0;
+    let turn1_contradicting_llog = format!(
+        "{opening_head}\
+        <BR><CENTER><HR WIDTH=\"83%\"><CENTER><BR><BR>\
+        <P ALIGN=\"right\"><IMG ALT=\"nc2smoke2の\"><B>サンダ−</B>の<B>１０まんボルト</B>！<BR></P>\
+        <P ALIGN=\"right\"><IMG ALT=\"nc2smoke1の\"><B>カビゴン</B>の HP 292→ 210</P>\
+        <P ALIGN=\"left\"><IMG ALT=\"nc2smoke1の\"><B>カビゴン</B>の<B>のろい</B>！<BR></P>\
+        <P ALIGN=\"left\"><IMG ALT=\"nc2smoke1の\"><B>カビゴン</B>の<B>こうげき</B>があがった！</P>"
+    );
+    let turn1_p2_form = "<input name=ACTION value=INPUT><input name=NOW value=1>\
+        <select name=MOVE><option value=W1>１０まんボルト [23]<option value=W2>めざめるパワー [24]\
+        <option value=W3>ふきとばし [32]<option value=W4>ねむる [16]\
+        <option value=C2>カビゴン[292/292]<option value=C3>ハガネール[181/181]</select>";
+
+    let preview_check = include_str!("fixtures/castle_live_v1/05_preview_check.html");
+    let steps = vec![
+        exchange("GET", ROOM, html(preview_check)),
+        Exchange {
+            required_fields: &[("ACTION", "CHECK")],
+            ..exchange(
+                "POST",
+                ROOM,
+                html(include_str!("fixtures/castle_live_v1/06_preview_select.html")),
+            )
+        },
+        Exchange {
+            required_fields: &[("ACTION", "SELECT")],
+            ..exchange("POST", ROOM, html(TURN_ZERO))
+        },
+        exchange("GET", PDAT, html(PARTY)),
+        exchange("GET", LLOG, html(OPENING)),
+        Exchange {
+            required_fields: &[("ACTION", "INPUT"), ("NOW", "")],
+            ..exchange("POST", ROOM, html(turn1_p2_form))
+        },
+        exchange("GET", PDAT, html(PARTY)),
+        exchange("GET", LLOG, html(&turn1_contradicting_llog)),
+        Exchange {
+            required_fields: &[("ACTION", "INPUT"), ("NOW", "1")],
+            ..exchange(
+                "POST",
+                ROOM,
+                html(include_str!("fixtures/castle_live_v1/15_game_over_win.html")),
+            )
+        },
+        exchange("GET", LLOG, html(&turn1_contradicting_llog)),
+    ];
+
+    play_using(steps, |mut args| {
+        args.team = team_path.display().to_string();
+        args.name = "nc2smoke2".into();
+        args.iters = Some(16);
+        args.preview_iters = Some(16);
+        args.log_dir = Some(log_dir.path().display().to_string());
+        run_with_transport(args, &mut ScriptedClient, || false, |_, _, _| {})
+    })
+    .unwrap();
+
+    let files = read_decision_files(&log_dir);
+    assert_eq!(files.len(), 1);
+    let rows = &files[0].1;
+    assert_eq!(rows.len(), 3, "preview + turn 0 + turn 1");
+    assert_eq!(rows[0]["belief_info"]["rematch_active"], Value::Bool(true));
+    assert_eq!(rows[1]["belief_info"]["rematch_active"], Value::Bool(true));
+    // After Snorlax skips Leftovers upkeep on Turn 1, hypothesis S must be refuted cleanly.
+    assert!(
+        rows[2]["belief_info"].get("rematch_active").is_none(),
+        "expected rematch hypothesis to be refuted at turn 1, got {:?}",
+        rows[2]["belief_info"]
+    );
+    assert_eq!(rows[2]["fallback"], Value::Null);
+}
+
+#[test]
+fn rematch_e2e_midgame_reconnect_without_preview_activates_from_last_log() {
+    let log_dir = TempDir::new();
+    let team_path = write_smoke2_team(&log_dir);
+
+    let castle_root = log_dir.path().join("castle");
+    fs::create_dir_all(castle_root.join("llog")).unwrap();
+    fs::write(castle_root.join("llog/g1.html"), FINAL_LOG).unwrap();
+    fs::write(
+        castle_root.join("matches.jsonl"),
+        serde_json::json!({
+            "type": "match",
+            "match_id": "g1",
+            "side": 1,
+            "foe": "nc2smoke1",
+            "ruleset": "castle-free",
+            "llog_file": "llog/g1.html"
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    // Reconnect directly at PreviewSelect -> Turn 0 (skipping PreviewCheck entirely).
+    let steps = vec![
+        exchange(
+            "GET",
+            ROOM,
+            html(include_str!("fixtures/castle_live_v1/06_preview_select.html")),
+        ),
+        Exchange {
+            required_fields: &[("ACTION", "SELECT")],
+            ..exchange("POST", ROOM, html(TURN_ZERO))
+        },
+        exchange("GET", PDAT, html(PARTY)),
+        exchange("GET", LLOG, html(OPENING)),
+        Exchange {
+            required_fields: &[("ACTION", "INPUT"), ("NOW", "")],
+            ..exchange("POST", ROOM, redirect("ps.html"))
+        },
+        exchange("GET", LLOG, html(FINAL_LOG)),
+    ];
+
+    play_using(steps, |mut args| {
+        args.team = team_path.display().to_string();
+        args.name = "nc2smoke2".into();
+        args.iters = Some(16);
+        args.log_dir = Some(log_dir.path().display().to_string());
+        run_with_transport(args, &mut ScriptedClient, || false, |_, _, _| {})
+    })
+    .unwrap();
+
+    let files = read_decision_files(&log_dir);
+    assert_eq!(files.len(), 1);
+    let rows = &files[0].1;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["belief_info"]["rematch_active"], Value::Bool(true));
+    assert_eq!(rows[0]["fallback"], Value::Null);
+}
+
+#[test]
+fn rematch_e2e_side_swap_and_corrupt_last_log_are_safe() {
+    let preview_check = include_str!("fixtures/castle_live_v1/05_preview_check.html");
+
+    // Case A: Prior match had nc2smoke2 on side 0 vs nc2smoke1 on side 1 (swapped sides
+    // compared to game 2 where nc2smoke2 is side 1). Must still activate cleanly.
+    {
+        let log_dir = TempDir::new();
+        let team_path = write_smoke2_team(&log_dir);
+        let castle_root = log_dir.path().join("castle");
+        fs::create_dir_all(castle_root.join("llog")).unwrap();
+        let swapped_llog = FINAL_LOG
+            .replace("nc2smoke1", "__TMP_P1__")
+            .replace("nc2smoke2", "nc2smoke1")
+            .replace("__TMP_P1__", "nc2smoke2");
+        fs::write(castle_root.join("llog/g1.html"), swapped_llog).unwrap();
+        fs::write(
+            castle_root.join("matches.jsonl"),
+            serde_json::json!({
+                "type": "match",
+                "match_id": "g1",
+                "side": 0,
+                "foe": "nc2smoke1",
+                "ruleset": "castle-free",
+                "llog_file": "llog/g1.html"
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let steps = one_game_steps_as_p2(preview_check);
+        play_using(steps, |mut args| {
+            args.team = team_path.display().to_string();
+            args.name = "nc2smoke2".into();
+            args.iters = Some(16);
+            args.preview_iters = Some(16);
+            args.log_dir = Some(log_dir.path().display().to_string());
+            run_with_transport(args, &mut ScriptedClient, || false, |_, _, _| {})
+        })
+        .unwrap();
+        let files = read_decision_files(&log_dir);
+        let rows = &files[0].1;
+        assert_eq!(rows[0]["belief_info"]["rematch_active"], Value::Bool(true));
+        assert_eq!(rows[0]["fallback"], Value::Null);
+    }
+
+    // Case B: Mismatched `side` in matches.jsonl (claims side 0 when foe is actually p1
+    // in LLOG) must be rejected safely without confusing own team for opponent's team.
+    {
+        let log_dir = TempDir::new();
+        let team_path = write_smoke2_team(&log_dir);
+        let castle_root = log_dir.path().join("castle");
+        fs::create_dir_all(castle_root.join("llog")).unwrap();
+        fs::write(castle_root.join("llog/g1.html"), FINAL_LOG).unwrap();
+        fs::write(
+            castle_root.join("matches.jsonl"),
+            serde_json::json!({
+                "type": "match",
+                "match_id": "g1",
+                "side": 0, // WRONG: in FINAL_LOG nc2smoke1 is p1 (so own side was 1)
+                "foe": "nc2smoke1",
+                "ruleset": "castle-free",
+                "llog_file": "llog/g1.html"
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let steps = one_game_steps_as_p2(preview_check);
+        play_using(steps, |mut args| {
+            args.team = team_path.display().to_string();
+            args.name = "nc2smoke2".into();
+            args.iters = Some(16);
+            args.preview_iters = Some(16);
+            args.log_dir = Some(log_dir.path().display().to_string());
+            run_with_transport(args, &mut ScriptedClient, || false, |_, _, _| {})
+        })
+        .unwrap();
+        let files = read_decision_files(&log_dir);
+        let rows = &files[0].1;
+        assert!(rows[0]["belief_info"].get("rematch_active").is_none());
+        assert_eq!(rows[0]["fallback"], Value::Null);
+    }
+
+    // Case C: An older valid match followed by a last match with `llog_file: null`
+    // (e.g. aborted before LLOG) must NOT scan back past the last match.
+    {
+        let log_dir = TempDir::new();
+        let team_path = write_smoke2_team(&log_dir);
+        let castle_root = log_dir.path().join("castle");
+        fs::create_dir_all(castle_root.join("llog")).unwrap();
+        fs::write(castle_root.join("llog/g1.html"), FINAL_LOG).unwrap();
+        let matches_jsonl = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "match",
+                "match_id": "g1",
+                "side": 1,
+                "foe": "nc2smoke1",
+                "ruleset": "castle-free",
+                "llog_file": "llog/g1.html"
+            }),
+            serde_json::json!({
+                "type": "match",
+                "match_id": "g2",
+                "side": 1,
+                "foe": "nc2smoke1",
+                "ruleset": "castle-free",
+                "llog_file": Value::Null
+            })
+        );
+        fs::write(castle_root.join("matches.jsonl"), matches_jsonl).unwrap();
+
+        let steps = one_game_steps_as_p2(preview_check);
+        play_using(steps, |mut args| {
+            args.team = team_path.display().to_string();
+            args.name = "nc2smoke2".into();
+            args.iters = Some(16);
+            args.preview_iters = Some(16);
+            args.log_dir = Some(log_dir.path().display().to_string());
+            run_with_transport(args, &mut ScriptedClient, || false, |_, _, _| {})
+        })
+        .unwrap();
+        let files = read_decision_files(&log_dir);
+        let rows = &files[0].1;
+        assert!(
+            rows[0]["belief_info"].get("rematch_active").is_none(),
+            "must only inspect the last match for the foe, never scanning back to g1"
+        );
+        assert_eq!(rows[0]["fallback"], Value::Null);
+    }
+}
+
+#[test]
+fn rematch_e2e_survives_midgame_protocol_rebuild() {
+    let log_dir = TempDir::new();
+    let team_path = write_smoke2_team(&log_dir);
+    let castle_root = log_dir.path().join("castle");
+    fs::create_dir_all(castle_root.join("llog")).unwrap();
+    fs::write(castle_root.join("llog/g1.html"), FINAL_LOG).unwrap();
+    fs::write(
+        castle_root.join("matches.jsonl"),
+        serde_json::json!({
+            "type": "match",
+            "match_id": "g1",
+            "side": 1,
+            "foe": "nc2smoke1",
+            "ruleset": "castle-free",
+            "llog_file": "llog/g1.html"
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    // Turn 1 LLOG consistent with g1 (Snorlax uses Double-Edge + Leftovers heal) where
+    // the opening turn differs slightly from Turn 0's cursor or advances cleanly so we
+    // also exercise full cursor sync + rebuild resilience.
+    let opening_head = OPENING.split_once("<p Align=\"right\"><a Href=").unwrap().0;
+    let turn1_consistent_llog = format!(
+        "{opening_head}\
+        <BR><CENTER><HR WIDTH=\"83%\"><CENTER><BR><BR>\
+        <P ALIGN=\"right\"><IMG ALT=\"nc2smoke2の\"><B>サンダ−</B>の<B>１０まんボルト</B>！<BR></P>\
+        <P ALIGN=\"right\"><IMG ALT=\"nc2smoke1の\"><B>カビゴン</B>の HP 292→ 238</P>\
+        <P ALIGN=\"left\"><IMG ALT=\"nc2smoke1の\"><B>カビゴン</B>の<B>すてみタックル</B>！<BR></P>\
+        <P ALIGN=\"left\"><IMG ALT=\"nc2smoke2の\"><B>サンダ−</B>の HP 196→ 84</P>\
+        <P ALIGN=\"left\"><IMG ALT=\"nc2smoke1の\"><B>カビゴン</B>は攻撃の反動をうけた！<BR>\
+        <B>カビゴン</B>の HP 238→ 210</P>\
+        <P ALIGN=\"left\"><IMG ALT=\"nc2smoke1の\"><B>カビゴン</B>はたべのこしでＨＰを回復<BR>\
+        <B>カビゴン</B>の HP 210→228</P>"
+    );
+    // Force a protocol rebuild at Turn 1 by feeding a Turn 0 LLOG with a different opening
+    // than Turn 1's rewritten LLOG (simulating server log rewrite / cursor mismatch).
+    let rewritten_turn1_llog = turn1_consistent_llog.replace(
+        "<P ALIGN=\"left\"><B>nc2smoke1</B>は<B>カビゴン</B>を繰り出した！</P><BR><BR>\n<P ALIGN=\"right\"><B>nc2smoke2</B>は<B>サンダ−</B>を繰り出した！</P>",
+        "<P ALIGN=\"right\"><B>nc2smoke2</B>は<B>サンダ−</B>を繰り出した！</P><BR><BR>\n<P ALIGN=\"left\"><B>nc2smoke1</B>は<B>カビゴン</B>を繰り出した！</P>",
+    );
+    let turn1_p2_form = "<input name=ACTION value=INPUT><input name=NOW value=1>\
+        <select name=MOVE><option value=W1>１０まんボルト [23]<option value=W2>めざめるパワー [24]\
+        <option value=W3>ふきとばし [32]<option value=W4>ねむる [16]\
+        <option value=C2>カビゴン[292/292]<option value=C3>ハガネール[181/181]</select>";
+
+    let preview_check = include_str!("fixtures/castle_live_v1/05_preview_check.html");
+    let steps = vec![
+        exchange("GET", ROOM, html(preview_check)),
+        Exchange {
+            required_fields: &[("ACTION", "CHECK")],
+            ..exchange(
+                "POST",
+                ROOM,
+                html(include_str!("fixtures/castle_live_v1/06_preview_select.html")),
+            )
+        },
+        Exchange {
+            required_fields: &[("ACTION", "SELECT")],
+            ..exchange("POST", ROOM, html(TURN_ZERO))
+        },
+        exchange("GET", PDAT, html(PARTY)),
+        exchange("GET", LLOG, html(OPENING)),
+        Exchange {
+            required_fields: &[("ACTION", "INPUT"), ("NOW", "")],
+            ..exchange("POST", ROOM, html(turn1_p2_form))
+        },
+        exchange("GET", PDAT, html(PARTY)),
+        exchange("GET", LLOG, html(&rewritten_turn1_llog)),
+        Exchange {
+            required_fields: &[("ACTION", "INPUT"), ("NOW", "1")],
+            ..exchange(
+                "POST",
+                ROOM,
+                html(include_str!("fixtures/castle_live_v1/15_game_over_win.html")),
+            )
+        },
+        exchange("GET", LLOG, html(&rewritten_turn1_llog)),
+    ];
+
+    play_using(steps, |mut args| {
+        args.team = team_path.display().to_string();
+        args.name = "nc2smoke2".into();
+        args.iters = Some(16);
+        args.preview_iters = Some(16);
+        args.log_dir = Some(log_dir.path().display().to_string());
+        run_with_transport(args, &mut ScriptedClient, || false, |_, _, _| {})
+    })
+    .unwrap();
+
+    let files = read_decision_files(&log_dir);
+    let rows = &files[0].1;
+    assert_eq!(rows.len(), 3, "preview + turn 0 + turn 1");
+    assert_eq!(rows[0]["belief_info"]["rematch_active"], Value::Bool(true));
+    assert_eq!(rows[1]["belief_info"]["rematch_active"], Value::Bool(true));
+    assert_eq!(
+        rows[2]["belief_info"]["rematch_active"],
+        Value::Bool(true),
+        "rematch belief must survive midgame cursor sync/rebuild"
+    );
+    assert_eq!(rows[2]["fallback"], Value::Null);
+}

@@ -1657,6 +1657,14 @@ pub fn load_last_match_observer(
     };
     let html = fs::read_to_string(castle_log_root.join(llog_rel)).ok()?;
     let preview = decode_preview(&html, Vocab::shared()).ok()?;
+    let opp_in_llog = if side == 0 {
+        &preview.p2_name
+    } else {
+        &preview.p1_name
+    };
+    if norm_trainer_compare(opp_in_llog) != target_foe {
+        return None;
+    }
     let llog = decode_llog(&html, Some(&preview), &LlogOptions::default(), Vocab::shared()).ok()?;
     let obs = ProtocolTracker::observe_protocol_lines(dex, side, ruleset, &llog.lines)?;
     obs.has_set_evidence().then(|| Arc::new(obs))
