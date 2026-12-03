@@ -156,3 +156,18 @@ fn two_accounts_starting_in_the_same_millisecond_have_distinct_match_logs() {
         "both accounts' decision files resolve to the same path"
     );
 }
+
+#[test]
+fn chat_text_cannot_end_a_battle_and_rejoin_does_not_duplicate_it() {
+    let dir = TempDir::new();
+    let mut bot = Account::start("Red", dir.path());
+    bot.start_battle("battle-boundary");
+    bot.send(">battle-boundary\n|c| Blue|the server said |tie|\n|init|battle");
+    bot.send(">battle-boundary\n|tie|");
+    assert_eq!(bot.receive(), "battle-boundary|/leave");
+    bot.control.request_shutdown();
+    bot.worker.take().unwrap().join().unwrap().unwrap();
+    assert_eq!(bot.control.active_matches(), 0);
+    let summaries = fs::read_to_string(dir.path().join("ps/matches.jsonl")).unwrap();
+    assert_eq!(summaries.lines().count(), 1);
+}
