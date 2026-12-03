@@ -22,6 +22,25 @@ const DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
 const I18N_JA_JSON: &str = include_str!("../../../data/i18n-ja.json");
 const BELIEF_POOL_JSON: &str = include_str!("../../../data/belief-pool-v3/belief-pool.json");
 const TEAM_POOL_JSON: &str = include_str!("../../../data/team-pool-v5/team-pool.json");
+const LIVE_SEARCH_JSON: &str = include_str!("../../../data/live-search.json");
+const SEARCH_PROFILES_JSON: &str = include_str!("../../../data/search-profiles.json");
+
+#[derive(Deserialize)]
+struct LiveSearchCfg {
+    battle: HashMap<String, u32>,
+    #[serde(rename = "unknownPreview")]
+    unknown_preview: u32,
+}
+
+#[derive(Deserialize)]
+struct SearchProfileEntry {
+    c: f64,
+}
+
+#[derive(Deserialize)]
+struct SearchProfilesCfg {
+    blind: SearchProfileEntry,
+}
 
 #[derive(Deserialize)]
 struct RawI18nJa {
@@ -52,6 +71,9 @@ struct SharedAssets {
     i18n: RawI18nJa,
     meta_pool: Arc<MetaPool>,
     team_pool: Vec<RawPoolTeam>,
+    prod_search_c: f64,
+    prod_battle_adaptive_cap: u32,
+    prod_preview_iters: u32,
 }
 
 fn assets() -> &'static SharedAssets {
@@ -63,11 +85,19 @@ fn assets() -> &'static SharedAssets {
             serde_json::from_str(BELIEF_POOL_JSON).expect("embedded belief-pool-v3.json");
         let raw_pool: RawTeamPool =
             serde_json::from_str(TEAM_POOL_JSON).expect("embedded team-pool-v5.json");
+        let live_search: LiveSearchCfg =
+            serde_json::from_str(LIVE_SEARCH_JSON).expect("embedded live-search.json");
+        let profiles: SearchProfilesCfg =
+            serde_json::from_str(SEARCH_PROFILES_JSON).expect("embedded search-profiles.json");
+        let prod_battle_adaptive_cap = live_search.battle.get("adaptive").copied().unwrap_or(243_000);
         SharedAssets {
             dex,
             i18n,
             meta_pool: Arc::new(meta_pool),
             team_pool: raw_pool.teams,
+            prod_search_c: profiles.blind.c,
+            prod_battle_adaptive_cap,
+            prod_preview_iters: live_search.unknown_preview,
         }
     })
 }
@@ -880,13 +910,27 @@ impl RefugeCore {
         )
         .map_err(|e| format!("battle init failed: {e:?}"))?;
 
+        let use_adaptive = battle_iters == 0;
+        let effective_battle_iters = if battle_iters == 0 {
+            a.prod_battle_adaptive_cap
+        } else {
+            battle_iters.max(200)
+        };
+        let effective_preview_iters = if preview_iters == 0 {
+            a.prod_preview_iters
+        } else {
+            preview_iters.max(200)
+        };
         let rm_cfg = RmConfig {
-            c: 0.4,
-            iterations: battle_iters.max(200),
+            c: a.prod_search_c,
+            iterations: effective_battle_iters,
             ..RmConfig::default()
         };
-        let bot_agent = BlindAgent::new(rm_cfg, Arc::clone(&a.meta_pool), rng.next())
-            .with_preview_iterations(preview_iters.max(200));
+        let mut bot_agent = BlindAgent::new(rm_cfg, Arc::clone(&a.meta_pool), rng.next())
+            .with_preview_iterations(effective_preview_iters);
+        if use_adaptive {
+            bot_agent = bot_agent.with_adaptive_battle_budget();
+        }
 
         let renderer = CastleLogRenderer::new(bot_name.clone(), player_name.clone());
 
@@ -1246,6 +1290,9 @@ pub fn warmup_assets() -> String {
         "policyEpoch": nc2000_bot::compiled_preview::POLICY_EPOCH,
         "castlePolicyEpoch": nc2000_bot::compiled_preview::CASTLE_POLICY_EPOCH,
         "teamPoolCount": a.team_pool.len(),
+        "battleAdaptiveCap": a.prod_battle_adaptive_cap,
+        "previewIters": a.prod_preview_iters,
+        "searchC": a.prod_search_c,
     })
     .to_string()
 }

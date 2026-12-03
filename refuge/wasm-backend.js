@@ -1,8 +1,10 @@
 // Unified async battle backend: runs real nc2000-engine + nc2000-bot WASM in a Web Worker,
 // falling back to mock-engine.js only when opened directly over file:// without HTTP.
 (function (root) {
-  const DEFAULT_BATTLE_ITERS = 6000;
-  const DEFAULT_PREVIEW_ITERS = 4000;
+  // 0 = use embedded production live-search.json / search-profiles.json full-power config
+  // (adaptive battle cap 243,000 + unknownPreview 720,000 + blind c = 0.4).
+  const DEFAULT_BATTLE_ITERS = 0;
+  const DEFAULT_PREVIEW_ITERS = 0;
 
   let worker = null;
   let nextId = 1;
