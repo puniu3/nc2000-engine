@@ -463,15 +463,16 @@ pub fn commit_action(
                 });
             };
             let want = option_value.trim().to_ascii_uppercase();
-            let Some(opt) = form.options.iter().find(|o| o.value == want) else {
+            let matching: Vec<_> = form.options.iter().filter(|o| o.value == want).collect();
+            let Some(&opt) = matching.first() else {
                 return Err(CommitError::IllegalBattleOption(format!(
                     "`{option_value}` not found in form options"
                 )));
             };
-            if !opt.is_playable() {
+            if let Some(bad) = matching.iter().find(|o| !o.is_playable()) {
                 return Err(CommitError::IllegalBattleOption(format!(
                     "`{want}` (`{}`) is not playable",
-                    opt.label
+                    bad.label
                 )));
             }
             Ok(post_form_op(

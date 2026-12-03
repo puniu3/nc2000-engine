@@ -33,6 +33,12 @@ cargo t
 # Standalone Castle wire codec & real-log E2E suite
 cargo test -p castle-wire
 
+# Offline corpus-mutating & property fuzzer for `castle-wire` (seeded from 737 logs + captures + probes)
+cargo run --release -p castle-wire --example fuzz_wire -- --iters 50000 --threads 4
+
+# Scenario-driven Castle fuzzer with recording transport & 4-way oracle (`--dry-run` offline default; pass `--live --room N` to run live)
+cargo run --release -p nc2000-bot-cli --example live_castle_fuzz -- --dry-run
+
 # Offline native binary smoke & throughput check
 cargo run --release -p nc2000-bot-cli -- --internal-selftest 256
 
