@@ -78,6 +78,18 @@ pub(crate) use crate::endgame_root::cmp_visits_then_mean;
 pub use crate::mask::dominated_actions;
 pub(crate) use crate::mask::{dominated_reason, public_noop_reason};
 
+#[inline(always)]
+fn fmadd_f64(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
 /// Selection rule for the root decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelRule {
@@ -247,28 +259,372 @@ impl Node {
     }
 }
 
-/// Zero-allocation tree node for the 256-byte `CompactBattle` search core.
-/// Action codes use `CompactBattle` encoding (`0..4` = move slot, `4..7` = party slot switch);
-/// waiting sides (`request == 0`) have `len[s] == 0`.
+// =========================================================================
+// Flat 64-byte Cache-Line 5-Way Linear Transposition Table (`CompactTt`)
+// =========================================================================
+
+const TT_EMPTY: u32 = u32::MAX;
+const TT_UNMATERIALIZED: u32 = u32::MAX - 1;
+const TT_WAYS: usize = 5;
+
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub(crate) struct CompactNode {
-    pub(crate) acts: [[u8; 6]; 2],
-    pub(crate) len: [u8; 2],
-    pub(crate) n: [[u32; 6]; 2],
-    pub(crate) w: [[f64; 6]; 2],
-    pub(crate) priors_ready: bool,
-    pub(crate) noop_mask: [u8; 2],
-    pub(crate) priors_q: [[u16; 6]; 2],
+struct TtBucket {
+    keys: [u64; TT_WAYS],
+    idxs: [u32; TT_WAYS],
+    _pad: u32,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<TtBucket>() == 64);
+    assert!(std::mem::align_of::<TtBucket>() == 64);
+};
+
+impl TtBucket {
+    const EMPTY: Self = Self {
+        keys: [0; TT_WAYS],
+        idxs: [TT_EMPTY; TT_WAYS],
+        _pad: 0,
+    };
+}
+
+/// Linear-memory open-addressed transposition table packing 5 `(u64, u32)` entries
+/// into each 64-byte cache line. Supports all `2^64` keys (including `0`) and
+/// single-probe lazy Visit-2 node materialization (zero Visit-1 arena allocation).
+#[derive(Clone)]
+pub(crate) struct CompactTt {
+    buckets: Vec<TtBucket>,
+    mask: usize,
+    len: usize,
+}
+
+impl Default for CompactTt {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompactTt {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            mask: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_capacity(entries: usize) -> Self {
+        if entries == 0 {
+            return Self::new();
+        }
+        // Target <= 75% load: slots >= entries * 4 / 3, buckets = ceil(slots / 5) rounded to pow2.
+        let need_buckets = ((entries.saturating_mul(4) / 3).saturating_add(TT_WAYS - 1) / TT_WAYS)
+            .max(16)
+            .next_power_of_two();
+        Self {
+            buckets: vec![TtBucket::EMPTY; need_buckets],
+            mask: need_buckets - 1,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn bucket_idx(key: u64, mask: usize) -> usize {
+        let h = (key ^ (key >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        ((h >> 32) as usize) & mask
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        for b in &mut self.buckets {
+            b.idxs = [TT_EMPTY; TT_WAYS];
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_init(&mut self) {
+        if self.buckets.is_empty() {
+            let n = 64usize;
+            self.buckets = vec![TtBucket::EMPTY; n];
+            self.mask = n - 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_n = (self.buckets.len() * 2).max(64);
+        let new_mask = new_n - 1;
+        let mut new_buckets = vec![TtBucket::EMPTY; new_n];
+        for b in &self.buckets {
+            for j in 0..TT_WAYS {
+                let idx = b.idxs[j];
+                if idx != TT_EMPTY {
+                    let k = b.keys[j];
+                    let mut bi = Self::bucket_idx(k, new_mask);
+                    'place: loop {
+                        let nb = unsafe { new_buckets.get_unchecked_mut(bi) };
+                        for s in 0..TT_WAYS {
+                            if nb.idxs[s] == TT_EMPTY {
+                                nb.keys[s] = k;
+                                nb.idxs[s] = idx;
+                                break 'place;
+                            }
+                        }
+                        bi = (bi + 1) & new_mask;
+                    }
+                }
+            }
+        }
+        self.buckets = new_buckets;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn insert_fresh_no_dup(&mut self, key: u64, val: u32) {
+        let mut bi = Self::bucket_idx(key, self.mask);
+        loop {
+            let b = unsafe { self.buckets.get_unchecked_mut(bi) };
+            for j in 0..TT_WAYS {
+                if b.idxs[j] == TT_EMPTY {
+                    b.keys[j] = key;
+                    b.idxs[j] = val;
+                    self.len += 1;
+                    return;
+                }
+            }
+            bi = (bi + 1) & self.mask;
+        }
+    }
+
+    /// Insert a root or pre-materialized entry (overwriting if key already present).
+    #[inline]
+    pub(crate) fn insert_materialized(&mut self, key: u64, idx: usize) {
+        debug_assert!(idx < TT_UNMATERIALIZED as usize);
+        if self.buckets.is_empty() {
+            self.ensure_init();
+        }
+        let cap_thresh = self.buckets.len() * TT_WAYS * 3;
+        let mut bi = Self::bucket_idx(key, self.mask);
+        loop {
+            let b = unsafe { self.buckets.get_unchecked_mut(bi) };
+            for j in 0..TT_WAYS {
+                let cur = b.idxs[j];
+                if cur == TT_EMPTY {
+                    if (self.len + 1) * 4 > cap_thresh {
+                        self.grow();
+                        self.insert_fresh_no_dup(key, idx as u32);
+                    } else {
+                        b.keys[j] = key;
+                        b.idxs[j] = idx as u32;
+                        self.len += 1;
+                    }
+                    return;
+                }
+                if b.keys[j] == key {
+                    b.idxs[j] = idx as u32;
+                    return;
+                }
+            }
+            bi = (bi + 1) & self.mask;
+        }
+    }
+
+    /// Look up `key`; if absent or `TT_UNMATERIALIZED`, materialize via `make_node` into `nodes`
+    /// and return its arena index. Used for root / eager ply-1 entries.
+    #[inline]
+    pub(crate) fn get_or_materialize<T>(
+        &mut self,
+        key: u64,
+        nodes: &mut Vec<T>,
+        make_node: impl FnOnce() -> T,
+    ) -> usize {
+        if self.buckets.is_empty() {
+            self.ensure_init();
+        }
+        let cap_thresh = self.buckets.len() * TT_WAYS * 3;
+        let mut bi = Self::bucket_idx(key, self.mask);
+        loop {
+            let b = unsafe { self.buckets.get_unchecked_mut(bi) };
+            for j in 0..TT_WAYS {
+                let cur = b.idxs[j];
+                if cur == TT_EMPTY {
+                    let idx = nodes.len();
+                    debug_assert!(idx < TT_UNMATERIALIZED as usize);
+                    nodes.push(make_node());
+                    if (self.len + 1) * 4 > cap_thresh {
+                        self.grow();
+                        self.insert_fresh_no_dup(key, idx as u32);
+                    } else {
+                        b.keys[j] = key;
+                        b.idxs[j] = idx as u32;
+                        self.len += 1;
+                    }
+                    return idx;
+                }
+                if b.keys[j] == key {
+                    if cur == TT_UNMATERIALIZED {
+                        let idx = nodes.len();
+                        debug_assert!(idx < TT_UNMATERIALIZED as usize);
+                        nodes.push(make_node());
+                        b.idxs[j] = idx as u32;
+                        return idx;
+                    }
+                    return cur as usize;
+                }
+            }
+            bi = (bi + 1) & self.mask;
+        }
+    }
+
+    /// Single-probe Visit-1 lazy leaf expansion:
+    /// - Visit 1 (absent): marks `(key, TT_UNMATERIALIZED)` in-place and returns `None`
+    ///   (zero arena allocation, zero `make_node` call!).
+    /// - Visit 2 (marked): calls `make_node()`, pushes to `nodes`, updates slot, returns `Some(idx)`.
+    /// - Visit 3+ (materialized): returns `Some(idx)` directly in one cache-line load.
+    #[inline]
+    pub(crate) fn probe_or_mark<T>(
+        &mut self,
+        key: u64,
+        nodes: &mut Vec<T>,
+        make_node: impl FnOnce() -> T,
+    ) -> Option<usize> {
+        if self.buckets.is_empty() {
+            self.ensure_init();
+        }
+        let cap_thresh = self.buckets.len() * TT_WAYS * 3;
+        let mut bi = Self::bucket_idx(key, self.mask);
+        loop {
+            let b = unsafe { self.buckets.get_unchecked_mut(bi) };
+            for j in 0..TT_WAYS {
+                let cur = b.idxs[j];
+                if cur == TT_EMPTY {
+                    if (self.len + 1) * 4 > cap_thresh {
+                        self.grow();
+                        self.insert_fresh_no_dup(key, TT_UNMATERIALIZED);
+                    } else {
+                        b.keys[j] = key;
+                        b.idxs[j] = TT_UNMATERIALIZED;
+                        self.len += 1;
+                    }
+                    return None;
+                }
+                if b.keys[j] == key {
+                    if cur == TT_UNMATERIALIZED {
+                        let idx = nodes.len();
+                        debug_assert!(idx < TT_UNMATERIALIZED as usize);
+                        nodes.push(make_node());
+                        b.idxs[j] = idx as u32;
+                        return Some(idx);
+                    }
+                    return Some(cur as usize);
+                }
+            }
+            bi = (bi + 1) & self.mask;
+        }
+    }
+}
+
+/// Precomputed reciprocal lookup table `1.0 / (k as f32)` for `k in 1..256`.
+pub(crate) const INV_U32_F32: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        t[i] = 1.0 / (i as f32);
+        i += 1;
+    }
+    t
+};
+
+/// Precomputed reciprocal lookup table `1.0 / (k as f64)` for `k in 1..256` (eliminates `fdiv`
+/// in `select_puct` and `select_ucb_counts` on >99% of interior node arms with full `f64` accuracy).
+pub(crate) const INV_U32_F64: [f64; 256] = {
+    let mut t = [0.0f64; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        t[i] = 1.0 / (i as f64);
+        i += 1;
+    }
+    t
+};
+
+/// Single-side search node statistics (88 bytes: full `f64` reward sums + bitpacked metadata).
+/// `meta` bit layout:
+/// - bits `0..18`: 6 × 3-bit action codes (`0..=7`)
+/// - bits `18..21`: `len` (`0..=6`)
+/// - bits `21..27`: `noop_mask` (6 bits)
+/// - bit  `31`: `priors_ready` (stored on `sides[0].meta`)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CompactSideNode {
+    pub(crate) w: [f64; 6],
+    pub(crate) n: [u32; 6],
+    pub(crate) priors_q: [u16; 6],
+    pub(crate) meta: u32,
+}
+
+/// Zero-allocation 176-byte tree node for the 256-byte `CompactBattle` search core.
+/// Action codes use `CompactBattle` encoding (`0..4` = move slot, `4..7` = party slot switch);
+/// waiting sides (`request == 0`) have `len(s) == 0`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CompactNode {
+    pub(crate) sides: [CompactSideNode; 2],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<CompactSideNode>() == 88);
+    assert!(std::mem::size_of::<CompactNode>() == 176);
+};
+
+const PRIORS_READY_BIT: u32 = 1u32 << 31;
+
 impl CompactNode {
+    #[inline(always)]
+    pub(crate) fn len(&self, side: usize) -> usize {
+        ((self.sides[side].meta >> 18) & 7) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn act(&self, side: usize, i: usize) -> u8 {
+        ((self.sides[side].meta >> (i * 3)) & 7) as u8
+    }
+
+    #[inline(always)]
+    pub(crate) fn acts_array(&self, side: usize) -> [u8; 6] {
+        let m = self.sides[side].meta;
+        [
+            (m & 7) as u8,
+            ((m >> 3) & 7) as u8,
+            ((m >> 6) & 7) as u8,
+            ((m >> 9) & 7) as u8,
+            ((m >> 12) & 7) as u8,
+            ((m >> 15) & 7) as u8,
+        ]
+    }
+
+    #[inline(always)]
+    pub(crate) fn priors_ready(&self) -> bool {
+        (self.sides[0].meta & PRIORS_READY_BIT) != 0
+    }
+
     #[inline]
     pub(crate) fn at(
         cb: &nc2000_engine::compact::CompactBattle,
         table: &nc2000_engine::compact::MatchTable,
     ) -> Self {
-        let mut acts = [[0u8; 6]; 2];
-        let mut len = [0u8; 2];
+        let mut metas = [0u32; 2];
         if cb.outcome == 0 {
             for s in 0..2usize {
                 if cb.sides[s].request == 0 {
@@ -276,22 +632,32 @@ impl CompactNode {
                 }
                 let mut buf = [0u8; 7];
                 let k = cb.legal_actions(table, s, &mut buf).min(6);
-                acts[s][..k].copy_from_slice(&buf[..k]);
-                len[s] = k as u8;
+                let mut m = (k as u32) << 18;
+                for i in 0..k {
+                    m |= u32::from(buf[i] & 7) << (i * 3);
+                }
+                metas[s] = m;
             }
         }
         Self {
-            acts,
-            len,
-            n: [[0; 6]; 2],
-            w: [[0.0; 6]; 2],
-            priors_ready: false,
-            noop_mask: [0; 2],
-            priors_q: [[0; 6]; 2],
+            sides: [
+                CompactSideNode {
+                    w: [0.0; 6],
+                    n: [0; 6],
+                    priors_q: [0; 6],
+                    meta: metas[0],
+                },
+                CompactSideNode {
+                    w: [0.0; 6],
+                    n: [0; 6],
+                    priors_q: [0; 6],
+                    meta: metas[1],
+                },
+            ],
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn ensure_puct_priors(
         &mut self,
         cb: &nc2000_engine::compact::CompactBattle,
@@ -299,58 +665,84 @@ impl CompactNode {
         tempo_cache: &crate::tempo::TempoMatchCache,
         eps_p: f32,
     ) {
-        if self.priors_ready {
+        if self.priors_ready() {
             return;
         }
+        self.init_puct_priors(cb, table, tempo_cache, eps_p);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_puct_priors(
+        &mut self,
+        cb: &nc2000_engine::compact::CompactBattle,
+        table: &nc2000_engine::compact::MatchTable,
+        tempo_cache: &crate::tempo::TempoMatchCache,
+        eps_p: f32,
+    ) {
+        let a0 = self.acts_array(0);
+        let a1 = self.acts_array(1);
         let ((p0, m0), (p1, m1)) = crate::compact_az::policy_priors_both(
             cb,
             table,
             Some(tempo_cache),
-            &self.acts[0],
-            self.len[0] as usize,
-            &self.acts[1],
-            self.len[1] as usize,
+            &a0,
+            self.len(0),
+            &a1,
+            self.len(1),
             eps_p,
         );
         for i in 0..6 {
-            self.priors_q[0][i] = (p0[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            self.priors_q[1][i] = (p1[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            self.sides[0].priors_q[i] = (p0[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            self.sides[1].priors_q[i] = (p1[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
         }
-        self.noop_mask = [m0, m1];
-        self.priors_ready = true;
+        self.sides[0].meta =
+            (self.sides[0].meta & !(0x3Fu32 << 21)) | (u32::from(m0 & 0x3F) << 21) | PRIORS_READY_BIT;
+        self.sides[1].meta =
+            (self.sides[1].meta & !(0x3Fu32 << 21)) | (u32::from(m1 & 0x3F) << 21);
     }
 
-    /// PUCT selection for `side` (Note: `self.w[side]` already accumulates `side`'s own reward).
-    #[inline]
+    /// PUCT selection for `side` (touches only one 64-byte cache line `self.sides[side]`).
+    #[inline(always)]
     pub(crate) fn select_puct(&mut self, side: usize, c_puct: f64, fpu_red: f64) -> usize {
-        let k = self.len[side] as usize;
+        let sn = &mut self.sides[side];
+        let meta = sn.meta;
+        let k = ((meta >> 18) & 7) as usize;
         if k <= 1 {
             if k == 1 {
-                self.n[side][0] += 1;
+                sn.n[0] += 1;
             }
             return 0;
         }
-        let mask = self.noop_mask[side];
+        let mask = ((meta >> 21) & 0x3F) as u8;
         let mut n_tot = 0u32;
         let mut w_tot = 0.0f64;
         for i in 0..k {
-            n_tot += self.n[side][i];
-            w_tot += self.w[side][i];
+            n_tot += sn.n[i];
+            w_tot += sn.w[i];
         }
         let pick = if n_tot == 0 {
             let mut best_i = 0usize;
             let mut best_p = 0u16;
             let mut found = false;
             for i in 0..k {
-                if ((mask >> i) & 1) == 0 && (!found || self.priors_q[side][i] > best_p) {
-                    found = true;
-                    best_p = self.priors_q[side][i];
-                    best_i = i;
+                if ((mask >> i) & 1) == 0 {
+                    let p = sn.priors_q[i];
+                    if !found || p > best_p {
+                        found = true;
+                        best_p = p;
+                        best_i = i;
+                    }
                 }
             }
             best_i
         } else {
-            let r_bar_s = w_tot / f64::from(n_tot);
+            let inv_ntot = if (n_tot as usize) < INV_U32_F64.len() {
+                INV_U32_F64[n_tot as usize]
+            } else {
+                1.0 / f64::from(n_tot)
+            };
+            let r_bar_s = w_tot * inv_ntot;
             let fpu = (r_bar_s - fpu_red).clamp(0.01, 0.99);
             let scale = c_puct * (1.0 / 65535.0) * f64::from(n_tot).sqrt();
             let mut best_i = 0usize;
@@ -359,13 +751,16 @@ impl CompactNode {
                 if ((mask >> i) & 1) != 0 {
                     continue;
                 }
-                let vi = self.n[side][i];
-                let q = if vi > 0 {
-                    self.w[side][i] / f64::from(vi)
+                let vi = sn.n[i];
+                let (q, inv_v1) = if vi == 0 {
+                    (fpu, 1.0f64)
+                } else if (vi as usize) < INV_U32_F64.len() - 1 {
+                    (sn.w[i] * INV_U32_F64[vi as usize], INV_U32_F64[vi as usize + 1])
                 } else {
-                    fpu
+                    let vf = f64::from(vi);
+                    (sn.w[i] / vf, 1.0 / (vf + 1.0))
                 };
-                let u = q + scale * f64::from(self.priors_q[side][i]) / f64::from(vi + 1);
+                let u = fmadd_f64(scale * f64::from(sn.priors_q[i]), inv_v1, q);
                 if u > best_u {
                     best_u = u;
                     best_i = i;
@@ -373,7 +768,7 @@ impl CompactNode {
             }
             best_i
         };
-        self.n[side][pick] += 1;
+        sn.n[pick] += 1;
         pick
     }
 
@@ -387,12 +782,12 @@ impl CompactNode {
         battle_party: [&[u8]; 2],
     ) -> bool {
         for s in 0..2usize {
-            let k = self.len[s] as usize;
+            let k = self.len(s);
             if k != battle_acts[s].len() {
                 return false;
             }
             for i in 0..k {
-                if cb.decode_action(table, dex, s, self.acts[s][i], battle_party[s])
+                if cb.decode_action(table, dex, s, self.act(s, i), battle_party[s])
                     != Some(battle_acts[s][i])
                 {
                     return false;
@@ -405,18 +800,20 @@ impl CompactNode {
     /// Identical empirical-Bayes minimax backup contraction to [`Node::backed_up_value`].
     #[inline]
     pub(crate) fn backed_up_value(&self, raw_val0: f64) -> f64 {
-        let k0 = self.len[0] as usize;
-        let k1 = self.len[1] as usize;
-        let n0: u32 = self.n[0][..k0].iter().sum();
-        let n1: u32 = self.n[1][..k1].iter().sum();
+        let k0 = self.len(0);
+        let k1 = self.len(1);
+        let n0: u32 = self.sides[0].n[..k0].iter().sum();
+        let n1: u32 = self.sides[1].n[..k1].iter().sum();
         let n = n0.max(n1);
         if n < 2 {
             return raw_val0;
         }
+        let w0_sum: f64 = self.sides[0].w[..k0].iter().map(|&x| f64::from(x)).sum();
+        let w1_sum: f64 = self.sides[1].w[..k1].iter().map(|&x| f64::from(x)).sum();
         let r_bar0 = if n0 > 0 {
-            self.w[0][..k0].iter().sum::<f64>() / f64::from(n0)
+            w0_sum / f64::from(n0)
         } else if n1 > 0 {
-            1.0 - (self.w[1][..k1].iter().sum::<f64>() / f64::from(n1))
+            1.0 - (w1_sum / f64::from(n1))
         } else {
             return raw_val0;
         };
@@ -424,9 +821,9 @@ impl CompactNode {
         let gain0 = if k0 > 1 && n0 >= 2 {
             let mut mu0 = r_bar0;
             for a in 0..k0 {
-                let na = self.n[0][a];
+                let na = self.sides[0].n[a];
                 if na > 0 {
-                    let q = (self.w[0][a] + TAU * r_bar0) / (f64::from(na) + TAU);
+                    let q = (f64::from(self.sides[0].w[a]) + TAU * r_bar0) / (f64::from(na) + TAU);
                     if q > mu0 {
                         mu0 = q;
                     }
@@ -437,12 +834,12 @@ impl CompactNode {
             0.0
         };
         let blunder1 = if k1 > 1 && n1 >= 2 {
-            let r_bar1 = self.w[1][..k1].iter().sum::<f64>() / f64::from(n1);
+            let r_bar1 = w1_sum / f64::from(n1);
             let mut mu1 = r_bar1;
             for b in 0..k1 {
-                let nb = self.n[1][b];
+                let nb = self.sides[1].n[b];
                 if nb > 0 {
-                    let q = (self.w[1][b] + TAU * r_bar1) / (f64::from(nb) + TAU);
+                    let q = (f64::from(self.sides[1].w[b]) + TAU * r_bar1) / (f64::from(nb) + TAU);
                     if q > mu1 {
                         mu1 = q;
                     }
@@ -661,8 +1058,13 @@ pub(crate) fn select_ucb_counts(
         let mut best = 0;
         let mut best_v = f64::NEG_INFINITY;
         for a in 0..k {
-            let (n, w) = (counts[a] as f64, rewards[a]);
-            let v = w / n + c * (ln_total / n).sqrt();
+            let na = counts[a];
+            let inv_n = if (na as usize) < INV_U32_F64.len() {
+                INV_U32_F64[na as usize]
+            } else {
+                1.0 / f64::from(na)
+            };
+            let v = fmadd_f64(c, (ln_total * inv_n).sqrt(), rewards[a] * inv_n);
             if v > best_v {
                 best_v = v;
                 best = a;
@@ -1090,10 +1492,10 @@ fn back_up_compact_path(
     for &(index, actions) in path.iter().rev() {
         let node = &mut nodes[index];
         if let Some(action) = actions[0] {
-            node.w[0][action] += value;
+            node.sides[0].w[action] += value;
         }
         if let Some(action) = actions[1] {
-            node.w[1][action] += 1.0 - value;
+            node.sides[1].w[action] += 1.0 - value;
         }
         if index == root {
             root_value = value;
@@ -1116,10 +1518,10 @@ fn back_up_compact_subtree(
     for &(index, actions) in path.iter().rev() {
         let node = &mut nodes[index];
         if let Some(action) = actions[0] {
-            node.w[0][action] += value;
+            node.sides[0].w[action] += value;
         }
         if let Some(action) = actions[1] {
-            node.w[1][action] += 1.0 - value;
+            node.sides[1].w[action] += 1.0 - value;
         }
         if value > 0.000_001 && value < 0.999_999 {
             value = node.backed_up_value(value);
@@ -1191,7 +1593,7 @@ pub(crate) fn run_compact_preview_iteration(
     rng: &mut SplitMix64,
     root_node: &mut Node,
     compact_nodes: &mut Vec<CompactNode>,
-    compact_table: &mut FxHashMap<u64, usize>,
+    compact_table: &mut CompactTt,
     roster: &nc2000_engine::compact::CompactPreviewRoster,
     turn1_seed: u64,
     turn_cap: u16,
@@ -1214,102 +1616,98 @@ pub(crate) fn run_compact_preview_iteration(
     } else {
         let omit_qc = !cb.quick_claw_observable(&match_table);
         let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
-        match compact_table.get(&key) {
-            None => {
-                let child = compact_nodes.len();
-                compact_nodes.push(CompactNode::at(&cb, &match_table));
-                compact_table.insert(key, child);
-                compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, true)
-            }
-            Some(&first_child) => {
-                *depth_out += 1;
-                let mut path = nc2000_engine::smallvec::SmallVec::<
-                    [(usize, [Option<usize>; 2]); 16],
-                >::new();
-                let mut node_idx = first_child;
-                let reward0 = loop {
-                    let mut joint = [7u8, 7u8];
-                    let mut selected = [None; 2];
-                    for s in 0..2usize {
-                        let k = compact_nodes[node_idx].len[s] as usize;
-                        if k == 0 {
-                            continue;
-                        }
-                        let ai = if k == 1 {
-                            0
-                        } else {
-                            let node = &mut compact_nodes[node_idx];
-                            let ai =
-                                select_ucb_counts(cfg.c, rng, &mut node.n[s][..k], &node.w[s][..k]);
-                            selected[s] = Some(ai);
-                            ai
-                        };
-                        joint[s] = compact_nodes[node_idx].acts[s][ai];
+        let prev_len = compact_table.len();
+        let first_child = compact_table.get_or_materialize(key, compact_nodes, || {
+            CompactNode::at(&cb, &match_table)
+        });
+        if compact_table.len() > prev_len {
+            compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, true)
+        } else {
+            *depth_out += 1;
+            let mut path = nc2000_engine::smallvec::SmallVec::<
+                [(usize, [Option<usize>; 2]); 16],
+            >::new();
+            let mut node_idx = first_child;
+            let reward0 = loop {
+                let mut joint = [7u8, 7u8];
+                let mut selected = [None; 2];
+                for s in 0..2usize {
+                    let k = compact_nodes[node_idx].len(s);
+                    if k == 0 {
+                        continue;
                     }
-                    if selected[0].is_some() || selected[1].is_some() {
-                        path.push((node_idx, selected));
+                    let ai = if k == 1 {
+                        0
+                    } else {
+                        let sn = &mut compact_nodes[node_idx].sides[s];
+                        let ai = select_ucb_counts(cfg.c, rng, &mut sn.n[..k], &sn.w[..k]);
+                        selected[s] = Some(ai);
+                        ai
+                    };
+                    joint[s] = compact_nodes[node_idx].act(s, ai);
+                }
+                if selected[0].is_some() || selected[1].is_some() {
+                    path.push((node_idx, selected));
+                }
+                if joint == [7, 7] {
+                    break compact_default_leaf(
+                        cfg,
+                        &mut cb,
+                        &match_table,
+                        turn_cap,
+                        rng,
+                        false,
+                    );
+                }
+                cb.apply_actions(&match_table, joint);
+                if cb.outcome != 0 {
+                    crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
+                    break match cb.outcome {
+                        1 => 1.0,
+                        2 => 0.0,
+                        _ => 0.5,
+                    };
+                }
+                if let Some(v) = crate::eval::compact_turn_limit_outcome(&cb, &match_table) {
+                    let mut info = crate::mcts::SimEndInfo::from_compact(&cb);
+                    if info.outcome == 0 {
+                        info.outcome = crate::mcts::value_to_outcome_code(v);
                     }
-                    if joint == [7, 7] {
+                    crate::mcts::set_last_sim_end(info);
+                    break v;
+                }
+                if cb.turn > turn_cap {
+                    break compact_default_leaf(
+                        cfg,
+                        &mut cb,
+                        &match_table,
+                        turn_cap,
+                        rng,
+                        false,
+                    );
+                }
+                let omit_qc = !cb.quick_claw_observable(&match_table);
+                let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
+                match compact_table.probe_or_mark(key, compact_nodes, || {
+                    CompactNode::at(&cb, &match_table)
+                }) {
+                    Some(child) => {
+                        *depth_out += 1;
+                        node_idx = child;
+                    }
+                    None => {
                         break compact_default_leaf(
                             cfg,
                             &mut cb,
                             &match_table,
                             turn_cap,
                             rng,
-                            false,
+                            true,
                         );
                     }
-                    cb.apply_actions(&match_table, joint);
-                    if cb.outcome != 0 {
-                        crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
-                        break match cb.outcome {
-                            1 => 1.0,
-                            2 => 0.0,
-                            _ => 0.5,
-                        };
-                    }
-                    if let Some(v) = crate::eval::compact_turn_limit_outcome(&cb, &match_table) {
-                        let mut info = crate::mcts::SimEndInfo::from_compact(&cb);
-                        if info.outcome == 0 {
-                            info.outcome = crate::mcts::value_to_outcome_code(v);
-                        }
-                        crate::mcts::set_last_sim_end(info);
-                        break v;
-                    }
-                    if cb.turn > turn_cap {
-                        break compact_default_leaf(
-                            cfg,
-                            &mut cb,
-                            &match_table,
-                            turn_cap,
-                            rng,
-                            false,
-                        );
-                    }
-                    let omit_qc = !cb.quick_claw_observable(&match_table);
-                    let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
-                    match compact_table.get(&key) {
-                        Some(&child) => {
-                            *depth_out += 1;
-                            node_idx = child;
-                        }
-                        None => {
-                            let child = compact_nodes.len();
-                            compact_nodes.push(CompactNode::at(&cb, &match_table));
-                            compact_table.insert(key, child);
-                            break compact_default_leaf(
-                                cfg,
-                                &mut cb,
-                                &match_table,
-                                turn_cap,
-                                rng,
-                                true,
-                            );
-                        }
-                    }
-                };
-                back_up_compact_subtree(compact_nodes, &path, reward0)
-            }
+                }
+            };
+            back_up_compact_subtree(compact_nodes, &path, reward0)
         }
     };
 
@@ -1323,7 +1721,7 @@ pub(crate) fn run_compact_preview_iteration_with_endgame(
     rng: &mut SplitMix64,
     root_node: &mut Node,
     compact_nodes: &mut Vec<CompactNode>,
-    compact_table: &mut FxHashMap<u64, usize>,
+    compact_table: &mut CompactTt,
     roster: &nc2000_engine::compact::CompactPreviewRoster,
     turn1_seed: u64,
     turn_cap: u16,
@@ -1361,112 +1759,108 @@ pub(crate) fn run_compact_preview_iteration_with_endgame(
     } else {
         let omit_qc = !cb.quick_claw_observable(&match_table);
         let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
-        match compact_table.get(&key) {
-            None => {
-                let child = compact_nodes.len();
-                compact_nodes.push(CompactNode::at(&cb, &match_table));
-                compact_table.insert(key, child);
-                if session.can_probe() && session.eligible_compact(&cb, &match_table) {
-                    crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
-                    materialize(&cb, &match_table, rng, true, session, clock)
-                } else {
-                    compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, true)
+        let prev_len = compact_table.len();
+        let first_child = compact_table.get_or_materialize(key, compact_nodes, || {
+            CompactNode::at(&cb, &match_table)
+        });
+        if compact_table.len() > prev_len {
+            if session.can_probe() && session.eligible_compact(&cb, &match_table) {
+                crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
+                materialize(&cb, &match_table, rng, true, session, clock)
+            } else {
+                compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, true)
+            }
+        } else {
+            *depth_out += 1;
+            let mut path = nc2000_engine::smallvec::SmallVec::<
+                [(usize, [Option<usize>; 2]); 16],
+            >::new();
+            let mut node_idx = first_child;
+            let reward0 = loop {
+                let mut joint = [7u8, 7u8];
+                let mut selected = [None; 2];
+                for s in 0..2usize {
+                    let k = compact_nodes[node_idx].len(s);
+                    if k == 0 {
+                        continue;
+                    }
+                    let ai = if k == 1 {
+                        0
+                    } else {
+                        let sn = &mut compact_nodes[node_idx].sides[s];
+                        let ai = select_ucb_counts(cfg.c, rng, &mut sn.n[..k], &sn.w[..k]);
+                        selected[s] = Some(ai);
+                        ai
+                    };
+                    joint[s] = compact_nodes[node_idx].act(s, ai);
                 }
-            }
-            Some(&first_child) => {
-                *depth_out += 1;
-                let mut path = nc2000_engine::smallvec::SmallVec::<
-                    [(usize, [Option<usize>; 2]); 16],
-                >::new();
-                let mut node_idx = first_child;
-                let reward0 = loop {
-                    let mut joint = [7u8, 7u8];
-                    let mut selected = [None; 2];
-                    for s in 0..2usize {
-                        let k = compact_nodes[node_idx].len[s] as usize;
-                        if k == 0 {
-                            continue;
-                        }
-                        let ai = if k == 1 {
-                            0
-                        } else {
-                            let node = &mut compact_nodes[node_idx];
-                            let ai =
-                                select_ucb_counts(cfg.c, rng, &mut node.n[s][..k], &node.w[s][..k]);
-                            selected[s] = Some(ai);
-                            ai
-                        };
-                        joint[s] = compact_nodes[node_idx].acts[s][ai];
-                    }
-                    if selected[0].is_some() || selected[1].is_some() {
-                        path.push((node_idx, selected));
-                    }
-                    if joint == [7, 7] {
-                        break if session.can_probe() && session.eligible_compact(&cb, &match_table) {
-                            crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
-                            materialize(&cb, &match_table, rng, false, session, clock)
-                        } else {
-                            compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, false)
-                        };
-                    }
-                    cb.apply_actions(&match_table, joint);
-                    if cb.outcome != 0 {
+                if selected[0].is_some() || selected[1].is_some() {
+                    path.push((node_idx, selected));
+                }
+                if joint == [7, 7] {
+                    break if session.can_probe() && session.eligible_compact(&cb, &match_table) {
                         crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
-                        break match cb.outcome {
-                            1 => 1.0,
-                            2 => 0.0,
-                            _ => 0.5,
-                        };
+                        materialize(&cb, &match_table, rng, false, session, clock)
+                    } else {
+                        compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, false)
+                    };
+                }
+                cb.apply_actions(&match_table, joint);
+                if cb.outcome != 0 {
+                    crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
+                    break match cb.outcome {
+                        1 => 1.0,
+                        2 => 0.0,
+                        _ => 0.5,
+                    };
+                }
+                if let Some(v) = crate::eval::compact_turn_limit_outcome(&cb, &match_table) {
+                    let mut info = crate::mcts::SimEndInfo::from_compact(&cb);
+                    if info.outcome == 0 {
+                        info.outcome = crate::mcts::value_to_outcome_code(v);
                     }
-                    if let Some(v) = crate::eval::compact_turn_limit_outcome(&cb, &match_table) {
-                        let mut info = crate::mcts::SimEndInfo::from_compact(&cb);
-                        if info.outcome == 0 {
-                            info.outcome = crate::mcts::value_to_outcome_code(v);
-                        }
-                        crate::mcts::set_last_sim_end(info);
-                        break v;
+                    crate::mcts::set_last_sim_end(info);
+                    break v;
+                }
+                if cb.turn > turn_cap {
+                    break if session.can_probe() && session.eligible_compact(&cb, &match_table) {
+                        crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
+                        materialize(&cb, &match_table, rng, false, session, clock)
+                    } else {
+                        compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, false)
+                    };
+                }
+                let omit_qc = !cb.quick_claw_observable(&match_table);
+                let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
+                match compact_table.probe_or_mark(key, compact_nodes, || {
+                    CompactNode::at(&cb, &match_table)
+                }) {
+                    Some(child) => {
+                        *depth_out += 1;
+                        node_idx = child;
                     }
-                    if cb.turn > turn_cap {
-                        break if session.can_probe() && session.eligible_compact(&cb, &match_table) {
-                            crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(&cb));
-                            materialize(&cb, &match_table, rng, false, session, clock)
+                    None => {
+                        break if session.can_probe()
+                            && session.eligible_compact(&cb, &match_table)
+                        {
+                            crate::mcts::set_last_sim_end(
+                                crate::mcts::SimEndInfo::from_compact(&cb),
+                            );
+                            materialize(&cb, &match_table, rng, true, session, clock)
                         } else {
-                            compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, false)
+                            compact_default_leaf(
+                                cfg,
+                                &mut cb,
+                                &match_table,
+                                turn_cap,
+                                rng,
+                                true,
+                            )
                         };
                     }
-                    let omit_qc = !cb.quick_claw_observable(&match_table);
-                    let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
-                    match compact_table.get(&key) {
-                        Some(&child) => {
-                            *depth_out += 1;
-                            node_idx = child;
-                        }
-                        None => {
-                            let child = compact_nodes.len();
-                            compact_nodes.push(CompactNode::at(&cb, &match_table));
-                            compact_table.insert(key, child);
-                            break if session.can_probe()
-                                && session.eligible_compact(&cb, &match_table)
-                            {
-                                crate::mcts::set_last_sim_end(
-                                    crate::mcts::SimEndInfo::from_compact(&cb),
-                                );
-                                materialize(&cb, &match_table, rng, true, session, clock)
-                            } else {
-                                compact_default_leaf(
-                                    cfg,
-                                    &mut cb,
-                                    &match_table,
-                                    turn_cap,
-                                    rng,
-                                    true,
-                                )
-                            };
-                        }
-                    }
-                };
-                back_up_compact_subtree(compact_nodes, &path, reward0)
-            }
+                }
+            };
+            back_up_compact_subtree(compact_nodes, &path, reward0)
         }
     };
 
@@ -1485,7 +1879,7 @@ pub(crate) fn run_compact_preview_iteration_with_hooks(
     root_node: &mut Node,
     root_node_idx: usize,
     compact_nodes: &mut Vec<CompactNode>,
-    compact_table: &mut FxHashMap<u64, usize>,
+    compact_table: &mut CompactTt,
     roster: &nc2000_engine::compact::CompactPreviewRoster,
     turn1_seed: u64,
     dex: &Dex,
@@ -1555,10 +1949,11 @@ pub(crate) fn run_compact_preview_iteration_with_hooks(
         }
         let omit_qc = !cb.quick_claw_observable(&match_table);
         let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
-        let Some(&first_child) = compact_table.get(&key) else {
-            let child = compact_nodes.len();
-            compact_nodes.push(CompactNode::at(&cb, &match_table));
-            compact_table.insert(key, child);
+        let prev_len = compact_table.len();
+        let first_child = compact_table.get_or_materialize(key, compact_nodes, || {
+            CompactNode::at(&cb, &match_table)
+        });
+        if compact_table.len() > prev_len {
             if let Some(tr) = trace.as_deref_mut() {
                 cb.sync_to_battle(&match_table, dex, battle_buf);
                 tr(SearchTrace::Leaf {
@@ -1574,7 +1969,7 @@ pub(crate) fn run_compact_preview_iteration_with_hooks(
             } else {
                 compact_default_leaf(cfg, &mut cb, &match_table, turn_cap, rng, true)
             };
-        };
+        }
 
         *depth_out += 1;
         let mut path = nc2000_engine::smallvec::SmallVec::<
@@ -1585,19 +1980,19 @@ pub(crate) fn run_compact_preview_iteration_with_hooks(
             let mut joint = [7u8, 7u8];
             let mut selected = [None; 2];
             for s in 0..2usize {
-                let k = compact_nodes[node_idx].len[s] as usize;
+                let k = compact_nodes[node_idx].len(s);
                 if k == 0 {
                     continue;
                 }
                 let ai = if k == 1 {
                     0
                 } else {
-                    let node = &mut compact_nodes[node_idx];
-                    let ai = select_ucb_counts(cfg.c, rng, &mut node.n[s][..k], &node.w[s][..k]);
+                    let sn = &mut compact_nodes[node_idx].sides[s];
+                    let ai = select_ucb_counts(cfg.c, rng, &mut sn.n[..k], &sn.w[..k]);
                     selected[s] = Some(ai);
                     ai
                 };
-                joint[s] = compact_nodes[node_idx].acts[s][ai];
+                joint[s] = compact_nodes[node_idx].act(s, ai);
             }
             if selected[0].is_some() || selected[1].is_some() {
                 path.push((node_idx, selected));
@@ -1669,15 +2064,14 @@ pub(crate) fn run_compact_preview_iteration_with_hooks(
             }
             let omit_qc = !cb.quick_claw_observable(&match_table);
             let key = cb.search_key(&match_table, cfg.hp_buckets, omit_qc);
-            match compact_table.get(&key) {
-                Some(&child) => {
+            match compact_table.probe_or_mark(key, compact_nodes, || {
+                CompactNode::at(&cb, &match_table)
+            }) {
+                Some(child) => {
                     *depth_out += 1;
                     node_idx = child;
                 }
                 None => {
-                    let child = compact_nodes.len();
-                    compact_nodes.push(CompactNode::at(&cb, &match_table));
-                    compact_table.insert(key, child);
                     if let Some(tr) = trace.as_deref_mut() {
                         cb.sync_to_battle(&match_table, dex, battle_buf);
                         tr(SearchTrace::Leaf {
@@ -1720,7 +2114,7 @@ pub(crate) fn run_compact_iteration(
     cfg: &RmConfig,
     rng: &mut SplitMix64,
     nodes: &mut Vec<CompactNode>,
-    table: &mut FxHashMap<u64, usize>,
+    table: &mut CompactTt,
     cb: &mut nc2000_engine::compact::CompactBattle,
     match_table: &nc2000_engine::compact::MatchTable,
     tempo_cache: Option<&crate::tempo::TempoMatchCache>,
@@ -1744,7 +2138,7 @@ pub(crate) fn run_compact_iteration(
         let mut joint = [7u8, 7u8];
         let mut selected = [None; 2];
         for s in 0..2usize {
-            let k = nodes[node_idx].len[s] as usize;
+            let k = nodes[node_idx].len(s);
             if k == 0 {
                 continue;
             }
@@ -1753,19 +2147,19 @@ pub(crate) fn run_compact_iteration(
             } else {
                 let ai = match force_root[s] {
                     Some(f) if at_root => {
-                        nodes[node_idx].n[s][f] += 1;
+                        nodes[node_idx].sides[s].n[f] += 1;
                         f
                     }
                     _ if !at_root && cf_tc.is_some() => nodes[node_idx].select_puct(s, 1.0, 0.09),
                     _ => {
-                        let node = &mut nodes[node_idx];
-                        select_ucb_counts(cfg.c, rng, &mut node.n[s][..k], &node.w[s][..k])
+                        let sn = &mut nodes[node_idx].sides[s];
+                        select_ucb_counts(cfg.c, rng, &mut sn.n[..k], &sn.w[..k])
                     }
                 };
                 selected[s] = Some(ai);
                 ai
             };
-            joint[s] = nodes[node_idx].acts[s][ai];
+            joint[s] = nodes[node_idx].act(s, ai);
             if at_root {
                 root_joint[s] = ai;
             }
@@ -1800,15 +2194,12 @@ pub(crate) fn run_compact_iteration(
         }
         let omit_qc = !cb.quick_claw_observable(match_table);
         let key = cb.search_key(match_table, cfg.hp_buckets, omit_qc);
-        match table.get(&key) {
-            Some(&child) => {
+        match table.probe_or_mark(key, nodes, || CompactNode::at(cb, match_table)) {
+            Some(child) => {
                 *depth_out += 1;
                 node_idx = child;
             }
             None => {
-                let child = nodes.len();
-                nodes.push(CompactNode::at(cb, match_table));
-                table.insert(key, child);
                 break compact_cf_or_default_leaf(cfg, cb, match_table, cf_tc, turn_cap, rng, true);
             }
         }
@@ -1826,7 +2217,7 @@ pub(crate) fn run_compact_iteration_with_endgame(
     cfg: &RmConfig,
     rng: &mut SplitMix64,
     nodes: &mut Vec<CompactNode>,
-    table: &mut FxHashMap<u64, usize>,
+    table: &mut CompactTt,
     cb: &mut nc2000_engine::compact::CompactBattle,
     match_table: &nc2000_engine::compact::MatchTable,
     tempo_cache: Option<&crate::tempo::TempoMatchCache>,
@@ -1860,7 +2251,7 @@ pub(crate) fn run_compact_iteration_with_endgame(
         let mut joint = [7u8, 7u8];
         let mut selected = [None; 2];
         for s in 0..2usize {
-            let k = nodes[node_idx].len[s] as usize;
+            let k = nodes[node_idx].len(s);
             if k == 0 {
                 continue;
             }
@@ -1869,19 +2260,19 @@ pub(crate) fn run_compact_iteration_with_endgame(
             } else {
                 let ai = match force_root[s] {
                     Some(f) if at_root => {
-                        nodes[node_idx].n[s][f] += 1;
+                        nodes[node_idx].sides[s].n[f] += 1;
                         f
                     }
                     _ if !at_root && cf_tc.is_some() => nodes[node_idx].select_puct(s, 1.0, 0.09),
                     _ => {
-                        let node = &mut nodes[node_idx];
-                        select_ucb_counts(cfg.c, rng, &mut node.n[s][..k], &node.w[s][..k])
+                        let sn = &mut nodes[node_idx].sides[s];
+                        select_ucb_counts(cfg.c, rng, &mut sn.n[..k], &sn.w[..k])
                     }
                 };
                 selected[s] = Some(ai);
                 ai
             };
-            joint[s] = nodes[node_idx].acts[s][ai];
+            joint[s] = nodes[node_idx].act(s, ai);
             if at_root {
                 root_joint[s] = ai;
             }
@@ -1926,15 +2317,12 @@ pub(crate) fn run_compact_iteration_with_endgame(
         }
         let omit_qc = !cb.quick_claw_observable(match_table);
         let key = cb.search_key(match_table, cfg.hp_buckets, omit_qc);
-        match table.get(&key) {
-            Some(&child) => {
+        match table.probe_or_mark(key, nodes, || CompactNode::at(cb, match_table)) {
+            Some(child) => {
                 *depth_out += 1;
                 node_idx = child;
             }
             None => {
-                let child = nodes.len();
-                nodes.push(CompactNode::at(cb, match_table));
-                table.insert(key, child);
                 break if session.can_probe() && session.eligible_compact(cb, match_table) {
                     crate::mcts::set_last_sim_end(crate::mcts::SimEndInfo::from_compact(cb));
                     materialize(cb, match_table, rng, true, session, clock)
@@ -1966,13 +2354,13 @@ fn emit_compact_choice_trace(
     let mut t_w = [Vec::new(), Vec::new()];
     let mut t_chosen = [None, None];
     for s in 0..2usize {
-        let k = node.len[s] as usize;
+        let k = node.len(s);
         t_acts[s].reserve(k);
-        t_n[s].extend_from_slice(&node.n[s][..k]);
-        t_w[s].extend_from_slice(&node.w[s][..k]);
+        t_n[s].extend_from_slice(&node.sides[s].n[..k]);
+        t_w[s].extend(node.sides[s].w[..k].iter().map(|&x| f64::from(x)));
         for i in 0..k {
             if let Some(sc) =
-                cb.decode_action(match_table, dex, s, node.acts[s][i], &battle_buf.sides[s].party)
+                cb.decode_action(match_table, dex, s, node.act(s, i), &battle_buf.sides[s].party)
             {
                 t_acts[s].push(sc);
             }
@@ -2002,7 +2390,7 @@ pub(crate) fn run_compact_iteration_with_hooks(
     cfg: &RmConfig,
     rng: &mut SplitMix64,
     nodes: &mut Vec<CompactNode>,
-    table: &mut FxHashMap<u64, usize>,
+    table: &mut CompactTt,
     cb: &mut nc2000_engine::compact::CompactBattle,
     match_table: &nc2000_engine::compact::MatchTable,
     tempo_cache: Option<&crate::tempo::TempoMatchCache>,
@@ -2031,7 +2419,7 @@ pub(crate) fn run_compact_iteration_with_hooks(
         let mut joint = [7u8, 7u8];
         let mut selected = [None; 2];
         for s in 0..2usize {
-            let k = nodes[node_idx].len[s] as usize;
+            let k = nodes[node_idx].len(s);
             if k == 0 {
                 continue;
             }
@@ -2040,19 +2428,19 @@ pub(crate) fn run_compact_iteration_with_hooks(
             } else {
                 let ai = match force_root[s] {
                     Some(f) if at_root => {
-                        nodes[node_idx].n[s][f] += 1;
+                        nodes[node_idx].sides[s].n[f] += 1;
                         f
                     }
                     _ if !at_root && cf_tc.is_some() => nodes[node_idx].select_puct(s, 1.0, 0.09),
                     _ => {
-                        let node = &mut nodes[node_idx];
-                        select_ucb_counts(cfg.c, rng, &mut node.n[s][..k], &node.w[s][..k])
+                        let sn = &mut nodes[node_idx].sides[s];
+                        select_ucb_counts(cfg.c, rng, &mut sn.n[..k], &sn.w[..k])
                     }
                 };
                 selected[s] = Some(ai);
                 ai
             };
-            joint[s] = nodes[node_idx].acts[s][ai];
+            joint[s] = nodes[node_idx].act(s, ai);
             if at_root {
                 root_joint[s] = ai;
             }
@@ -2137,15 +2525,12 @@ pub(crate) fn run_compact_iteration_with_hooks(
         }
         let omit_qc = !cb.quick_claw_observable(match_table);
         let key = cb.search_key(match_table, cfg.hp_buckets, omit_qc);
-        match table.get(&key) {
-            Some(&child) => {
+        match table.probe_or_mark(key, nodes, || CompactNode::at(cb, match_table)) {
+            Some(child) => {
                 *depth_out += 1;
                 node_idx = child;
             }
             None => {
-                let child = nodes.len();
-                nodes.push(CompactNode::at(cb, match_table));
-                table.insert(key, child);
                 if let Some(tr) = trace.as_deref_mut() {
                     cb.sync_to_battle(match_table, dex, battle_buf);
                     tr(SearchTrace::Leaf {
@@ -2256,13 +2641,13 @@ struct CompactSkuct {
     tempo_cache: Option<crate::tempo::TempoMatchCache>,
     root_cb: nc2000_engine::compact::CompactBattle,
     nodes: Vec<CompactNode>,
-    table: FxHashMap<u64, usize>,
+    table: CompactTt,
 }
 
 struct CompactPreviewSkuct {
     roster: nc2000_engine::compact::CompactPreviewRoster,
     nodes: Vec<CompactNode>,
-    table: FxHashMap<u64, usize>,
+    table: CompactTt,
 }
 
 enum SkuctCompact {
@@ -2333,9 +2718,9 @@ impl SkuctSearch {
                 &nodes[0].acts,
                 [&root.sides[0].party, &root.sides[1].party],
             ) {
-                let mut c_table = FxHashMap::default();
+                let mut c_table = CompactTt::new();
                 let omit_qc = !root_cb.quick_claw_observable(&match_table);
-                c_table.insert(
+                c_table.insert_materialized(
                     root_cb.search_key(&match_table, cfg.hp_buckets, omit_qc),
                     0usize,
                 );
@@ -2371,7 +2756,7 @@ impl SkuctSearch {
             Some(Box::new(SkuctCompact::Preview(CompactPreviewSkuct {
                 roster,
                 nodes: Vec::new(),
-                table: FxHashMap::default(),
+                table: CompactTt::new(),
             })))
         } else {
             None
@@ -2409,9 +2794,11 @@ impl SkuctSearch {
             if let SkuctCompact::Battle(c) = c {
                 let cn = &c.nodes[0];
                 for s in 0..2usize {
-                    let k = cn.len[s] as usize;
-                    self.nodes[0].n[s][..k].copy_from_slice(&cn.n[s][..k]);
-                    self.nodes[0].w[s][..k].copy_from_slice(&cn.w[s][..k]);
+                    let k = cn.len(s);
+                    self.nodes[0].n[s][..k].copy_from_slice(&cn.sides[s].n[..k]);
+                    for i in 0..k {
+                        self.nodes[0].w[s][i] = f64::from(cn.sides[s].w[i]);
+                    }
                 }
             }
         }

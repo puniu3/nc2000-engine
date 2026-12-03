@@ -183,6 +183,166 @@ pub struct BayesianRmSolution {
     pub world_values: Vec<f64>,
 }
 
+#[inline(always)]
+fn fmadd_f64(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+#[inline(always)]
+fn fmadd_f32(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+/// Zero-allocation stack-only single-world RM+ value solver for tiny `nr × nc` (`<= 6 × 6`)
+/// Turn-1 cell payoff matrices. Exact mathematical match to `solve_bayesian_rm_plus(nr, &[(1.0, nc, mat)], sweeps).value`
+/// with zero heap allocations.
+#[inline]
+fn solve_small_rm_plus_value(nr: usize, nc: usize, mat: &[f64], sweeps: u32) -> f64 {
+    debug_assert!(nr > 0 && nr <= 6 && nc > 0 && nc <= 6);
+    let mut r_own = [0.0f64; 6];
+    let mut avg_own = [0.0f64; 6];
+    let inv_nr = 1.0 / (nr as f64);
+    let inv_nc = 1.0 / (nc as f64);
+    let mut p_cur = [inv_nr; 6];
+    let mut r_opp = [0.0f64; 6];
+    let mut avg_opp = [0.0f64; 6];
+    let mut q_cur = [inv_nc; 6];
+    let mut row_ev = [0.0f64; 6];
+    let mut col_ev = [0.0f64; 6];
+    let mut weight_sum = 0.0f64;
+
+    let steps = sweeps.max(1);
+    for t in 1..=steps {
+        let tw = f64::from(t);
+        weight_sum += tw;
+
+        let mut r_sum = 0.0f64;
+        for i in 0..nr {
+            r_sum += r_own[i];
+        }
+        if r_sum > 1e-15 {
+            let inv = 1.0 / r_sum;
+            for i in 0..nr {
+                p_cur[i] = r_own[i] * inv;
+            }
+        } else {
+            for i in 0..nr {
+                p_cur[i] = inv_nr;
+            }
+        }
+        for i in 0..nr {
+            avg_own[i] = fmadd_f64(tw, p_cur[i], avg_own[i]);
+        }
+
+        for j in 0..nc {
+            col_ev[j] = 0.0;
+        }
+        for i in 0..nr {
+            let pi = p_cur[i];
+            if pi > 0.0 {
+                let row = &mat[i * nc..(i + 1) * nc];
+                for j in 0..nc {
+                    col_ev[j] = fmadd_f64(pi, row[j], col_ev[j]);
+                }
+            }
+        }
+        let mut val_w = 0.0;
+        for j in 0..nc {
+            val_w = fmadd_f64(q_cur[j], col_ev[j], val_w);
+        }
+        let mut ro_sum = 0.0;
+        for j in 0..nc {
+            let nr_j = (r_opp[j] + (val_w - col_ev[j])).max(0.0);
+            r_opp[j] = nr_j;
+            ro_sum += nr_j;
+        }
+        if ro_sum > 1e-15 {
+            let inv = 1.0 / ro_sum;
+            for j in 0..nc {
+                q_cur[j] = r_opp[j] * inv;
+            }
+        } else {
+            for j in 0..nc {
+                q_cur[j] = inv_nc;
+            }
+        }
+        for j in 0..nc {
+            avg_opp[j] = fmadd_f64(tw, q_cur[j], avg_opp[j]);
+        }
+
+        let mut val_cur = 0.0;
+        for i in 0..nr {
+            let row = &mat[i * nc..(i + 1) * nc];
+            let mut acc = 0.0;
+            for j in 0..nc {
+                acc = fmadd_f64(row[j], q_cur[j], acc);
+            }
+            row_ev[i] = acc;
+            val_cur = fmadd_f64(p_cur[i], acc, val_cur);
+        }
+        for i in 0..nr {
+            r_own[i] = (r_own[i] + (row_ev[i] - val_cur)).max(0.0);
+        }
+    }
+
+    let inv_w = 1.0 / weight_sum.max(1.0);
+    let mut own_p = [0.0f64; 6];
+    let mut p_sum = 0.0;
+    for i in 0..nr {
+        let v = avg_own[i] * inv_w;
+        own_p[i] = v;
+        p_sum += v;
+    }
+    if p_sum > 0.0 {
+        let inv_p = 1.0 / p_sum;
+        for i in 0..nr {
+            own_p[i] *= inv_p;
+        }
+    }
+    let mut opp_q = [0.0f64; 6];
+    let mut q_sum = 0.0;
+    for j in 0..nc {
+        let v = avg_opp[j] * inv_w;
+        opp_q[j] = v;
+        q_sum += v;
+    }
+    if q_sum > 0.0 {
+        let inv_q = 1.0 / q_sum;
+        for j in 0..nc {
+            opp_q[j] *= inv_q;
+        }
+    }
+    let mut cp = [0.0f64; 6];
+    for i in 0..nr {
+        let pi = own_p[i];
+        if pi > 0.0 {
+            let row = &mat[i * nc..(i + 1) * nc];
+            for j in 0..nc {
+                cp[j] = fmadd_f64(pi, row[j], cp[j]);
+            }
+        }
+    }
+    let mut vw = 0.0;
+    for j in 0..nc {
+        vw = fmadd_f64(cp[j], opp_q[j], vw);
+    }
+    vw
+}
+
 /// Linear-weighted alternating Multi-World Bayesian RM+ solver:
 /// `\max_{p \in \Delta(n_{own})} \sum_w \pi_w \min_{q_w \in \Delta(m_w)} p^T V_w q_w`.
 /// Supports heterogeneous opponent column counts (`60` vs `120` when `party_order_matters`
@@ -196,17 +356,34 @@ pub fn solve_bayesian_rm_plus(
     let n_w = worlds.len();
     let mut r_own = vec![0.0f64; n_own];
     let mut avg_own = vec![0.0f64; n_own];
-    let mut p_cur = vec![1.0 / (n_own as f64); n_own];
+    let inv_n_own = 1.0 / (n_own as f64);
+    let mut p_cur = vec![inv_n_own; n_own];
 
-    let mut r_opp: Vec<Vec<f64>> = worlds.iter().map(|&(_, m, _)| vec![0.0; m]).collect();
-    let mut avg_opp: Vec<Vec<f64>> = worlds.iter().map(|&(_, m, _)| vec![0.0; m]).collect();
-    let mut q_cur: Vec<Vec<f64>> = worlds
-        .iter()
-        .map(|&(_, m, _)| vec![1.0 / (m.max(1) as f64); m])
-        .collect();
+    // Pack all worlds' opponent arrays into contiguous linear buffers (eliminates 4*n_w Vec allocs & double indirection).
+    let mut offsets = Vec::with_capacity(n_w);
+    let mut total_m = 0usize;
+    let mut max_m = 0usize;
+    for &(_, m, _) in worlds {
+        offsets.push(total_m);
+        total_m += m;
+        if m > max_m {
+            max_m = m;
+        }
+    }
+    let mut r_opp = vec![0.0f64; total_m];
+    let mut avg_opp = vec![0.0f64; total_m];
+    let mut q_cur = vec![0.0f64; total_m];
+    for w in 0..n_w {
+        let m = worlds[w].1;
+        if m > 0 {
+            let off = offsets[w];
+            let u = 1.0 / (m as f64);
+            q_cur[off..off + m].fill(u);
+        }
+    }
 
     let mut row_ev = vec![0.0f64; n_own];
-    let mut col_ev: Vec<Vec<f64>> = worlds.iter().map(|&(_, m, _)| vec![0.0; m]).collect();
+    let mut col_ev = vec![0.0f64; max_m];
     let mut weight_sum = 0.0f64;
 
     let steps = sweeps.max(1);
@@ -215,20 +392,20 @@ pub fn solve_bayesian_rm_plus(
         weight_sum += tw;
 
         // 1. Regret-matching+ own strategy `p_cur` from `r_own`.
-        let r_sum: f64 = r_own.iter().sum();
+        let mut r_sum = 0.0f64;
+        for &rv in &r_own {
+            r_sum += rv;
+        }
         if r_sum > 1e-15 {
             let inv = 1.0 / r_sum;
             for i in 0..n_own {
                 p_cur[i] = r_own[i] * inv;
             }
         } else {
-            let u = 1.0 / (n_own as f64);
-            for p in &mut p_cur {
-                *p = u;
-            }
+            p_cur.fill(inv_n_own);
         }
         for i in 0..n_own {
-            avg_own[i] += tw * p_cur[i];
+            avg_own[i] = fmadd_f64(tw, p_cur[i], avg_own[i]);
         }
 
         // 2. Update each world's opponent regrets against `p_cur`, then derive `q_cur[w]` (alternating RM+).
@@ -237,26 +414,24 @@ pub fn solve_bayesian_rm_plus(
             if m == 0 {
                 continue;
             }
-            let cev = &mut col_ev[w];
-            for j in 0..m {
-                cev[j] = 0.0;
-            }
+            let off = offsets[w];
+            let cev = &mut col_ev[..m];
+            cev.fill(0.0);
             for i in 0..n_own {
                 let pi = p_cur[i];
                 if pi > 0.0 {
                     let row = &vals[i * m..(i + 1) * m];
                     for j in 0..m {
-                        cev[j] += pi * row[j];
+                        cev[j] = fmadd_f64(pi, row[j], cev[j]);
                     }
                 }
             }
-            let q = &mut q_cur[w];
+            let q = &mut q_cur[off..off + m];
             let mut val_w = 0.0;
             for j in 0..m {
-                val_w += q[j] * cev[j];
+                val_w = fmadd_f64(q[j], cev[j], val_w);
             }
-            // Opponent minimizes side-me payoff -> regret for col j is `val_w - cev[j]`.
-            let ro = &mut r_opp[w];
+            let ro = &mut r_opp[off..off + m];
             let mut ro_sum = 0.0;
             for j in 0..m {
                 let nr = (ro[j] + (val_w - cev[j])).max(0.0);
@@ -269,39 +444,35 @@ pub fn solve_bayesian_rm_plus(
                     q[j] = ro[j] * inv;
                 }
             } else {
-                let u = 1.0 / (m as f64);
-                for x in q.iter_mut() {
-                    *x = u;
-                }
+                q.fill(1.0 / (m as f64));
             }
-            let ao = &mut avg_opp[w];
+            let ao = &mut avg_opp[off..off + m];
             for j in 0..m {
-                ao[j] += tw * q[j];
+                ao[j] = fmadd_f64(tw, q[j], ao[j]);
             }
         }
 
         // 3. Update own regrets against updated `q_cur`.
-        for x in &mut row_ev {
-            *x = 0.0;
-        }
+        row_ev.fill(0.0);
         for w in 0..n_w {
             let (pi_w, m, vals) = worlds[w];
             if m == 0 || pi_w <= 0.0 {
                 continue;
             }
-            let q = &q_cur[w];
+            let off = offsets[w];
+            let q = &q_cur[off..off + m];
             for i in 0..n_own {
                 let row = &vals[i * m..(i + 1) * m];
                 let mut acc = 0.0;
                 for j in 0..m {
-                    acc += row[j] * q[j];
+                    acc = fmadd_f64(row[j], q[j], acc);
                 }
-                row_ev[i] += pi_w * acc;
+                row_ev[i] = fmadd_f64(pi_w, acc, row_ev[i]);
             }
         }
         let mut val_cur = 0.0;
         for i in 0..n_own {
-            val_cur += p_cur[i] * row_ev[i];
+            val_cur = fmadd_f64(p_cur[i], row_ev[i], val_cur);
         }
         for i in 0..n_own {
             r_own[i] = (r_own[i] + (row_ev[i] - val_cur)).max(0.0);
@@ -312,18 +483,21 @@ pub fn solve_bayesian_rm_plus(
     let mut own_policy: Vec<f64> = avg_own.iter().map(|&v| v * inv_w).collect();
     let p_sum: f64 = own_policy.iter().sum();
     if p_sum > 0.0 {
+        let inv_p = 1.0 / p_sum;
         for p in &mut own_policy {
-            *p /= p_sum;
+            *p *= inv_p;
         }
     }
-    let opp_policies: Vec<Vec<f64>> = avg_opp
-        .iter()
-        .map(|ao| {
-            let mut q: Vec<f64> = ao.iter().map(|&v| v * inv_w).collect();
+    let opp_policies: Vec<Vec<f64>> = (0..n_w)
+        .map(|w| {
+            let m = worlds[w].1;
+            let off = offsets[w];
+            let mut q: Vec<f64> = avg_opp[off..off + m].iter().map(|&v| v * inv_w).collect();
             let s: f64 = q.iter().sum();
             if s > 0.0 {
+                let inv_s = 1.0 / s;
                 for x in &mut q {
-                    *x /= s;
+                    *x *= inv_s;
                 }
             }
             q
@@ -339,6 +513,7 @@ pub fn solve_bayesian_rm_plus(
 
     for w in 0..n_w {
         let (pi_w, m, vals) = worlds[w];
+        let opp_q = &opp_policies[w];
         let mut cp = vec![0.0f64; m];
         for i in 0..n_own {
             let row = &vals[i * m..(i + 1) * m];
@@ -350,20 +525,20 @@ pub fn solve_bayesian_rm_plus(
                 if v < rmin {
                     rmin = v;
                 }
-                r_q += v * opp_policies[w][j];
+                r_q = fmadd_f64(v, opp_q[j], r_q);
                 if pi > 0.0 {
-                    cp[j] += pi * v;
+                    cp[j] = fmadd_f64(pi, v, cp[j]);
                 }
             }
-            row_guarantees[i] += pi_w * rmin;
-            row_vs_q[i] += pi_w * r_q;
+            row_guarantees[i] = fmadd_f64(pi_w, rmin, row_guarantees[i]);
+            row_vs_q[i] = fmadd_f64(pi_w, r_q, row_vs_q[i]);
         }
         let min_cp = cp.iter().copied().fold(f64::INFINITY, f64::min);
         let mut vw = 0.0;
         for j in 0..m {
-            vw += cp[j] * opp_policies[w][j];
+            vw = fmadd_f64(cp[j], opp_q[j], vw);
         }
-        lower_bound += pi_w * min_cp;
+        lower_bound = fmadd_f64(pi_w, min_cp, lower_bound);
         world_values.push(vw);
         col_vs_p.push(cp);
     }
@@ -484,25 +659,39 @@ pub fn solve_bayesian_rm_plus_with_priors(
     }
 
     // Hybrid case: some worlds fixed to `opp_priors[w]`, others adversarial RM+.
+    // Flattened contiguous buffers (zero per-world inner Vec allocations).
     let mut r_own = vec![0.0f64; n_own];
     let mut avg_own = vec![0.0f64; n_own];
-    let mut p_cur = vec![1.0 / (n_own as f64); n_own];
+    let inv_own = 1.0 / (n_own as f64);
+    let mut p_cur = vec![inv_own; n_own];
 
-    let mut r_opp: Vec<Vec<f64>> = worlds.iter().map(|&(_, m, _)| vec![0.0; m]).collect();
-    let mut avg_opp: Vec<Vec<f64>> = worlds.iter().map(|&(_, m, _)| vec![0.0; m]).collect();
-    let mut q_cur: Vec<Vec<f64>> = (0..n_w)
-        .map(|w| {
-            let m = worlds[w].1;
-            if let Some(qp) = opp_priors[w] {
-                norm_prior(m, qp)
-            } else {
-                vec![1.0 / (m.max(1) as f64); m]
-            }
-        })
-        .collect();
+    let mut offsets = Vec::with_capacity(n_w);
+    let mut total_m = 0usize;
+    let mut max_m = 0usize;
+    for &(_, m, _) in worlds {
+        offsets.push(total_m);
+        total_m += m;
+        if m > max_m {
+            max_m = m;
+        }
+    }
+    let mut r_opp_flat = vec![0.0f64; total_m];
+    let mut avg_opp_flat = vec![0.0f64; total_m];
+    let mut q_cur_flat = vec![0.0f64; total_m];
+    for w in 0..n_w {
+        let m = worlds[w].1;
+        let off = offsets[w];
+        if let Some(qp) = opp_priors[w] {
+            let np = norm_prior(m, qp);
+            q_cur_flat[off..off + m].copy_from_slice(&np);
+        } else if m > 0 {
+            let u = 1.0 / (m as f64);
+            q_cur_flat[off..off + m].fill(u);
+        }
+    }
 
     let mut row_ev = vec![0.0f64; n_own];
-    let mut col_ev: Vec<Vec<f64>> = worlds.iter().map(|&(_, m, _)| vec![0.0; m]).collect();
+    let mut col_ev = vec![0.0f64; max_m];
     let mut weight_sum = 0.0f64;
 
     let steps = sweeps.max(1);
@@ -517,13 +706,10 @@ pub fn solve_bayesian_rm_plus_with_priors(
                 p_cur[i] = r_own[i] * inv;
             }
         } else {
-            let u = 1.0 / (n_own as f64);
-            for p in &mut p_cur {
-                *p = u;
-            }
+            p_cur.fill(inv_own);
         }
         for i in 0..n_own {
-            avg_own[i] += tw * p_cur[i];
+            avg_own[i] = fmadd_f64(tw, p_cur[i], avg_own[i]);
         }
 
         for w in 0..n_w {
@@ -534,25 +720,24 @@ pub fn solve_bayesian_rm_plus_with_priors(
             if m == 0 {
                 continue;
             }
-            let cev = &mut col_ev[w];
-            for j in 0..m {
-                cev[j] = 0.0;
-            }
+            let off = offsets[w];
+            let cev = &mut col_ev[..m];
+            cev.fill(0.0);
             for i in 0..n_own {
                 let pi = p_cur[i];
                 if pi > 0.0 {
                     let row = &vals[i * m..(i + 1) * m];
                     for j in 0..m {
-                        cev[j] += pi * row[j];
+                        cev[j] = fmadd_f64(pi, row[j], cev[j]);
                     }
                 }
             }
-            let q = &mut q_cur[w];
+            let q = &mut q_cur_flat[off..off + m];
             let mut val_w = 0.0;
             for j in 0..m {
-                val_w += q[j] * cev[j];
+                val_w = fmadd_f64(q[j], cev[j], val_w);
             }
-            let ro = &mut r_opp[w];
+            let ro = &mut r_opp_flat[off..off + m];
             let mut ro_sum = 0.0;
             for j in 0..m {
                 let nr = (ro[j] + (val_w - cev[j])).max(0.0);
@@ -565,38 +750,34 @@ pub fn solve_bayesian_rm_plus_with_priors(
                     q[j] = ro[j] * inv;
                 }
             } else {
-                let u = 1.0 / (m as f64);
-                for x in q.iter_mut() {
-                    *x = u;
-                }
+                q.fill(1.0 / (m as f64));
             }
-            let ao = &mut avg_opp[w];
+            let ao = &mut avg_opp_flat[off..off + m];
             for j in 0..m {
-                ao[j] += tw * q[j];
+                ao[j] = fmadd_f64(tw, q[j], ao[j]);
             }
         }
 
-        for x in &mut row_ev {
-            *x = 0.0;
-        }
+        row_ev.fill(0.0);
         for w in 0..n_w {
             let (pi_w, m, vals) = worlds[w];
             if m == 0 || pi_w <= 0.0 {
                 continue;
             }
-            let q = &q_cur[w];
+            let off = offsets[w];
+            let q = &q_cur_flat[off..off + m];
             for i in 0..n_own {
                 let row = &vals[i * m..(i + 1) * m];
                 let mut acc = 0.0;
                 for j in 0..m {
-                    acc += row[j] * q[j];
+                    acc = fmadd_f64(row[j], q[j], acc);
                 }
-                row_ev[i] += pi_w * acc;
+                row_ev[i] = fmadd_f64(pi_w, acc, row_ev[i]);
             }
         }
         let mut val_cur = 0.0;
         for i in 0..n_own {
-            val_cur += p_cur[i] * row_ev[i];
+            val_cur = fmadd_f64(p_cur[i], row_ev[i], val_cur);
         }
         for i in 0..n_own {
             r_own[i] = (r_own[i] + (row_ev[i] - val_cur)).max(0.0);
@@ -607,20 +788,27 @@ pub fn solve_bayesian_rm_plus_with_priors(
     let mut own_policy: Vec<f64> = avg_own.iter().map(|&v| v * inv_w).collect();
     let p_sum: f64 = own_policy.iter().sum();
     if p_sum > 0.0 {
+        let inv_p = 1.0 / p_sum;
         for p in &mut own_policy {
-            *p /= p_sum;
+            *p *= inv_p;
         }
     }
     let opp_policies: Vec<Vec<f64>> = (0..n_w)
         .map(|w| {
+            let m = worlds[w].1;
+            let off = offsets[w];
             if opp_priors[w].is_some() {
-                q_cur[w].clone()
+                q_cur_flat[off..off + m].to_vec()
             } else {
-                let mut q: Vec<f64> = avg_opp[w].iter().map(|&v| v * inv_w).collect();
+                let mut q: Vec<f64> = avg_opp_flat[off..off + m]
+                    .iter()
+                    .map(|&v| v * inv_w)
+                    .collect();
                 let s: f64 = q.iter().sum();
                 if s > 0.0 {
+                    let inv_s = 1.0 / s;
                     for x in &mut q {
-                        *x /= s;
+                        *x *= inv_s;
                     }
                 }
                 q
@@ -928,41 +1116,97 @@ pub(crate) fn select_diverse_support(
 // 3. Persistent Turn-1 `cfv-0r@puct@lam0` Cell Tree
 // =========================================================================
 
+/// Exact 64-byte cache-line-aligned single-side Team Preview PUCT node stats.
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
-struct CfPrevNode {
-    n_acts: [u8; 2],
-    acts: [[u8; 6]; 2],
-    noop_mask: [u8; 2],
-    priors_ready: bool,
-    total: u32,
-    priors_q: [[u16; 6]; 2],
-    visits: [[u32; 6]; 2],
-    sums: [[f64; 6]; 2],
+struct CfPrevSide {
+    sums: [f32; 6],
+    visits: [u32; 6],
+    priors_q: [u16; 6],
+    meta: u32, // bits 0..18: acts[0..6] (3b each), 18..21: n_acts, 21..27: noop_mask, 31: priors_ready (side 0)
 }
 
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct CfPrevNode {
+    sides: [CfPrevSide; 2],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<CfPrevSide>() == 64);
+    assert!(std::mem::size_of::<CfPrevNode>() == 128);
+    assert!(std::mem::align_of::<CfPrevNode>() == 64);
+};
+
+const CF_PREV_PRIORS_READY: u32 = 1u32 << 31;
+
 impl CfPrevNode {
+    #[inline(always)]
+    fn n_acts(&self, side: usize) -> usize {
+        ((self.sides[side].meta >> 18) & 7) as usize
+    }
+
+    #[inline(always)]
+    fn act(&self, side: usize, i: usize) -> u8 {
+        ((self.sides[side].meta >> (i * 3)) & 7) as u8
+    }
+
+    #[inline(always)]
+    fn noop_mask(&self, side: usize) -> u8 {
+        ((self.sides[side].meta >> 21) & 0x3F) as u8
+    }
+
+    #[inline(always)]
+    fn acts_array(&self, side: usize) -> [u8; 6] {
+        let m = self.sides[side].meta;
+        [
+            (m & 7) as u8,
+            ((m >> 3) & 7) as u8,
+            ((m >> 6) & 7) as u8,
+            ((m >> 9) & 7) as u8,
+            ((m >> 12) & 7) as u8,
+            ((m >> 15) & 7) as u8,
+        ]
+    }
+
+    #[inline(always)]
+    fn priors_ready(&self) -> bool {
+        (self.sides[0].meta & CF_PREV_PRIORS_READY) != 0
+    }
+
     #[inline]
     fn new(cb: &CompactBattle, table: &MatchTable) -> Self {
         let mut t0 = [0u8; 7];
         let mut t1 = [0u8; 7];
-        let n0 = cb.legal_actions(table, 0, &mut t0).min(6) as u8;
-        let n1 = cb.legal_actions(table, 1, &mut t1).min(6) as u8;
-        let mut acts = [[0u8; 6]; 2];
-        acts[0].copy_from_slice(&t0[..6]);
-        acts[1].copy_from_slice(&t1[..6]);
+        let n0 = cb.legal_actions(table, 0, &mut t0).min(6);
+        let n1 = cb.legal_actions(table, 1, &mut t1).min(6);
+        let mut m0 = (n0 as u32) << 18;
+        for i in 0..n0 {
+            m0 |= u32::from(t0[i] & 7) << (i * 3);
+        }
+        let mut m1 = (n1 as u32) << 18;
+        for i in 0..n1 {
+            m1 |= u32::from(t1[i] & 7) << (i * 3);
+        }
         Self {
-            n_acts: [n0, n1],
-            acts,
-            noop_mask: [0; 2],
-            priors_ready: false,
-            total: 0,
-            priors_q: [[0; 6]; 2],
-            visits: [[0; 6]; 2],
-            sums: [[0.0; 6]; 2],
+            sides: [
+                CfPrevSide {
+                    sums: [0.0; 6],
+                    visits: [0; 6],
+                    priors_q: [0; 6],
+                    meta: m0,
+                },
+                CfPrevSide {
+                    sums: [0.0; 6],
+                    visits: [0; 6],
+                    priors_q: [0; 6],
+                    meta: m1,
+                },
+            ],
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn ensure_priors(
         &mut self,
         cb: &CompactBattle,
@@ -971,72 +1215,106 @@ impl CfPrevNode {
         eps_p: f32,
         use_cf_policy: bool,
     ) {
-        if self.priors_ready {
+        if self.priors_ready() {
             return;
         }
+        self.init_priors(cb, table, cache, eps_p, use_cf_policy);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_priors(
+        &mut self,
+        cb: &CompactBattle,
+        table: &MatchTable,
+        cache: &TempoMatchCache,
+        eps_p: f32,
+        use_cf_policy: bool,
+    ) {
         let _ = use_cf_policy;
+        let a0 = self.acts_array(0);
+        let a1 = self.acts_array(1);
         let ((p0, m0), (p1, m1)) = policy_priors_both(
             cb,
             table,
             Some(cache),
-            &self.acts[0],
-            self.n_acts[0] as usize,
-            &self.acts[1],
-            self.n_acts[1] as usize,
+            &a0,
+            self.n_acts(0),
+            &a1,
+            self.n_acts(1),
             eps_p,
         );
         for i in 0..6 {
-            self.priors_q[0][i] = (p0[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            self.priors_q[1][i] = (p1[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            self.sides[0].priors_q[i] = (p0[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            self.sides[1].priors_q[i] = (p1[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
         }
-        self.noop_mask = [m0, m1];
-        self.priors_ready = true;
+        self.sides[0].meta = (self.sides[0].meta & !(0x3Fu32 << 21))
+            | (u32::from(m0 & 0x3F) << 21)
+            | CF_PREV_PRIORS_READY;
+        self.sides[1].meta =
+            (self.sides[1].meta & !(0x3Fu32 << 21)) | (u32::from(m1 & 0x3F) << 21);
     }
 
-    #[inline]
+    #[inline(always)]
     fn select_puct(&self, side: usize, c_puct: f64, fpu_red: f64) -> usize {
-        let n = self.n_acts[side] as usize;
+        use crate::smmcts::INV_U32_F32;
+        let sn = &self.sides[side];
+        let meta = sn.meta;
+        let n = ((meta >> 18) & 7) as usize;
         if n <= 1 {
             return 0;
         }
-        let mask = self.noop_mask[side];
-        if self.total == 0 {
+        let mask = ((meta >> 21) & 0x3F) as u8;
+        let mut n_tot = 0u32;
+        let mut w_tot = 0.0f32;
+        for i in 0..n {
+            n_tot += sn.visits[i];
+            w_tot += sn.sums[i];
+        }
+        if n_tot == 0 {
             let mut best_i = 0usize;
             let mut best_p = 0u16;
             let mut found = false;
             for i in 0..n {
-                if ((mask >> i) & 1) == 0 && (!found || self.priors_q[side][i] > best_p) {
-                    found = true;
-                    best_p = self.priors_q[side][i];
-                    best_i = i;
+                if ((mask >> i) & 1) == 0 {
+                    let p = sn.priors_q[i];
+                    if !found || p > best_p {
+                        found = true;
+                        best_p = p;
+                        best_i = i;
+                    }
                 }
             }
             return best_i;
         }
-        let mut n_tot = 0u32;
-        let mut w_tot = 0.0f64;
-        for i in 0..n {
-            n_tot += self.visits[side][i];
-            w_tot += self.sums[side][i];
-        }
-        let r_bar0 = if n_tot > 0 { w_tot / f64::from(n_tot) } else { 0.5 };
+        let inv_ntot = if (n_tot as usize) < INV_U32_F32.len() {
+            INV_U32_F32[n_tot as usize]
+        } else {
+            1.0 / (n_tot as f32)
+        };
+        let r_bar0 = w_tot * inv_ntot;
         let r_bar_s = if side == 0 { r_bar0 } else { 1.0 - r_bar0 };
-        let fpu = (r_bar_s - fpu_red).clamp(0.01, 0.99);
-        let scale = c_puct * (1.0 / 65535.0) * f64::from(self.total.max(1)).sqrt();
+        let fpu = (r_bar_s - fpu_red as f32).clamp(0.01, 0.99);
+        let scale = (c_puct as f32 * (1.0 / 65535.0)) * (n_tot as f32).sqrt();
         let mut best_i = 0usize;
-        let mut best_u = f64::NEG_INFINITY;
+        let mut best_u = f32::NEG_INFINITY;
         for i in 0..n {
             if ((mask >> i) & 1) != 0 {
                 continue;
             }
-            let vi = self.visits[side][i];
-            let q = if vi > 0 {
-                let raw = self.sums[side][i] / f64::from(vi);
-                if side == 0 { raw } else { 1.0 - raw }
+            let vi = sn.visits[i];
+            let (q, inv_v1) = if vi == 0 {
+                (fpu, 1.0f32)
             } else {
-                fpu
+                let (raw, inv1) = if (vi as usize) < INV_U32_F32.len() - 1 {
+                    (sn.sums[i] * INV_U32_F32[vi as usize], INV_U32_F32[vi as usize + 1])
+                } else {
+                    let vf = vi as f32;
+                    (sn.sums[i] / vf, 1.0 / (vf + 1.0))
+                };
+                (if side == 0 { raw } else { 1.0 - raw }, inv1)
             };
-            let u = q + scale * f64::from(self.priors_q[side][i]) / f64::from(vi + 1);
+            let u = fmadd_f32(scale * f32::from(sn.priors_q[i]), inv_v1, q);
             if u > best_u {
                 best_u = u;
                 best_i = i;
@@ -1053,7 +1331,7 @@ struct CfPreviewCell {
     turn_cap: u16,
     berserk_confused: [bool; 2],
     nodes: Vec<CfPrevNode>,
-    tt: FxHashMap<u64, usize>,
+    tt: crate::smmcts::CompactTt,
     root_joint_n: [[f64; 6]; 6],
     root_joint_w0: [[f64; 6]; 6],
     total_n: u32,
@@ -1091,9 +1369,9 @@ impl CfPreviewCell {
             || !root_cb.quick_claw_observable(&table);
         let rk = root_cb.search_key(&table, 16, omit_qc);
         let mut nodes = Vec::with_capacity(64);
-        let mut tt: FxHashMap<u64, usize> = FxHashMap::default();
+        let mut tt = crate::smmcts::CompactTt::with_capacity(64);
         nodes.push(rn);
-        tt.insert(rk, 0);
+        tt.insert_materialized(rk, 0);
         Self {
             table,
             root_cb,
@@ -1156,16 +1434,16 @@ impl CfPreviewCell {
                 use_cf_policy,
             );
             let node = &self.nodes[cur_id];
-            let n0_cur = node.n_acts[0] as usize;
-            let n1_cur = node.n_acts[1] as usize;
+            let n0_cur = node.n_acts(0);
+            let n1_cur = node.n_acts(1);
             let i0 = node.select_puct(0, c_puct, fpu_red);
             let i1 = node.select_puct(1, c_puct, fpu_red);
             if depth == 0 {
                 root_i0 = i0;
                 root_i1 = i1;
             }
-            let a0 = if n0_cur > 0 { node.acts[0][i0] } else { 7 };
-            let a1 = if n1_cur > 0 { node.acts[1][i1] } else { 7 };
+            let a0 = if n0_cur > 0 { node.act(0, i0) } else { 7 };
+            let a1 = if n1_cur > 0 { node.act(1, i1) } else { 7 };
             if depth == 0 || n0_cur > 1 || n1_cur > 1 {
                 path.push((cur_id, i0, i1));
             }
@@ -1196,12 +1474,11 @@ impl CfPreviewCell {
             }
             let oq = !cb.quick_claw_observable(&self.table);
             let nk = cb.search_key(&self.table, 16, oq);
-            if let Some(&nid) = self.tt.get(&nk) {
+            if let Some(nid) = self.tt.probe_or_mark(nk, &mut self.nodes, || {
+                CfPrevNode::new(&cb, &self.table)
+            }) {
                 cur_id = nid;
             } else {
-                let nid = self.nodes.len();
-                self.nodes.push(CfPrevNode::new(&cb, &self.table));
-                self.tt.insert(nk, nid);
                 let alive_sum = cb.sides[0].alive_mask.count_ones()
                     + cb.sides[1].alive_mask.count_ones();
                 if alive_sum <= 3 {
@@ -1227,16 +1504,16 @@ impl CfPreviewCell {
         };
 
         // Pure MC backup (`lam = 0.0`), matching certified in-battle Champion.
+        let val0_f32 = val0 as f32;
         for &(nid, i0, i1) in path.iter().rev() {
             let n = &mut self.nodes[nid];
-            n.total += 1;
-            if n.n_acts[0] > 0 {
-                n.visits[0][i0] += 1;
-                n.sums[0][i0] += val0;
+            if n.n_acts(0) > 0 {
+                n.sides[0].visits[i0] += 1;
+                n.sides[0].sums[i0] += val0_f32;
             }
-            if n.n_acts[1] > 0 {
-                n.visits[1][i1] += 1;
-                n.sums[1][i1] += val0;
+            if n.n_acts(1) > 0 {
+                n.sides[1].visits[i1] += 1;
+                n.sides[1].sums[i1] += val0_f32;
             }
         }
         self.total_n += 1;
@@ -1297,13 +1574,15 @@ impl CfPreviewCell {
                     return late;
                 }
                 let rn = &self.nodes[0];
-                let k0 = rn.n_acts[0] as usize;
-                let k1 = rn.n_acts[1] as usize;
+                let k0 = rn.n_acts(0);
+                let k1 = rn.n_acts(1);
+                let m0 = rn.noop_mask(0);
+                let m1 = rn.noop_mask(1);
                 let min_v = (self.total_n / 32).max(4);
                 let mut rows = [0usize; 6];
                 let mut nr = 0usize;
                 for i in 0..k0 {
-                    if ((rn.noop_mask[0] >> i) & 1) == 0 && rn.visits[0][i] >= min_v {
+                    if ((m0 >> i) & 1) == 0 && rn.sides[0].visits[i] >= min_v {
                         rows[nr] = i;
                         nr += 1;
                     }
@@ -1311,7 +1590,7 @@ impl CfPreviewCell {
                 let mut cols = [0usize; 6];
                 let mut nc = 0usize;
                 for j in 0..k1 {
-                    if ((rn.noop_mask[1] >> j) & 1) == 0 && rn.visits[1][j] >= min_v {
+                    if ((m1 >> j) & 1) == 0 && rn.sides[1].visits[j] >= min_v {
                         cols[nc] = j;
                         nc += 1;
                     }
@@ -1332,15 +1611,15 @@ impl CfPreviewCell {
                 let mut m_idx = 0usize;
                 for r_i in 0..nr {
                     let ri = rows[r_i];
-                    let row_m = if rn.visits[0][ri] > 0 {
-                        rn.sums[0][ri] / f64::from(rn.visits[0][ri])
+                    let row_m = if rn.sides[0].visits[ri] > 0 {
+                        f64::from(rn.sides[0].sums[ri]) / f64::from(rn.sides[0].visits[ri])
                     } else {
                         late
                     };
                     for c_i in 0..nc {
                         let cj = cols[c_i];
-                        let col_m = if rn.visits[1][cj] > 0 {
-                            rn.sums[1][cj] / f64::from(rn.visits[1][cj])
+                        let col_m = if rn.sides[1].visits[cj] > 0 {
+                            f64::from(rn.sides[1].sums[cj]) / f64::from(rn.sides[1].visits[cj])
                         } else {
                             late
                         };
@@ -1351,10 +1630,10 @@ impl CfPreviewCell {
                         m_idx += 1;
                     }
                 }
-                let sol = solve_bayesian_rm_plus(nr, &[(1.0, nc, &mat[..nr * nc])], 100);
+                let sol_val = solve_small_rm_plus_value(nr, nc, &mat[..nr * nc], 100);
                 // Blend lightly toward `late` when visits are small to prevent minimax over-optimism.
                 let alpha = (f64::from(self.total_n) / (f64::from(self.total_n) + 128.0)).clamp(0.0, 0.85);
-                (alpha * sol.value + (1.0 - alpha) * late).clamp(0.000_1, 0.999_9)
+                (alpha * sol_val + (1.0 - alpha) * late).clamp(0.000_1, 0.999_9)
             }
         }
     }
@@ -1488,7 +1767,7 @@ struct TrajCalibState {
     explore_iters: u32,
     traj_cfg: TrajPreviewConfig,
     scratch: TrajTurnScratch,
-    active_slots: Vec<Option<ActiveTrajGame>>,
+    active_slots: Vec<Option<Box<ActiveTrajGame>>>,
     cur_slot: usize,
     task_queue: std::collections::VecDeque<TrajTask>,
     s2_metas: Vec<WorldInteractMeta>,
@@ -2678,7 +2957,7 @@ impl SteppedCfPreview {
                 } else {
                     [opp_t, own_t]
                 };
-                cal.active_slots[cal.cur_slot] = Some(ActiveTrajGame::new(
+                cal.active_slots[cal.cur_slot] = Some(Box::new(ActiveTrajGame::new(
                     task.wi,
                     task.own_i,
                     task.opp_j,
@@ -2690,7 +2969,7 @@ impl SteppedCfPreview {
                     task.cell_visit_k,
                     cal.traj_cfg.crn_mode,
                     0,
-                ));
+                )));
             }
 
             let mut slot_game = {
@@ -4474,7 +4753,7 @@ pub fn has_tactical_endgame_hazard(cb: &CompactBattle, table: &MatchTable) -> bo
 /// Reusable zero-allocation per-turn PUCT scratchpad (`cfv-0r@puct@lam0` + `n0+n1 <= 3` 8r guard).
 pub struct TrajTurnScratch {
     nodes: Vec<CfPrevNode>,
-    tt: FxHashMap<u64, usize>,
+    tt: crate::smmcts::CompactTt,
     path: Vec<(usize, usize, usize)>,
     eg_weights: EvalWeights,
     eg_playout: Playout,
@@ -4498,7 +4777,7 @@ impl TrajTurnScratch {
         let rollout_rules = RmConfig::default().rollout_rules();
         Self {
             nodes: Vec::with_capacity(64),
-            tt: FxHashMap::default(),
+            tt: crate::smmcts::CompactTt::with_capacity(64),
             path: Vec::with_capacity(64),
             eg_weights,
             eg_playout,
@@ -4531,7 +4810,7 @@ impl TrajTurnScratch {
         self.nodes.clear();
         self.tt.clear();
         self.nodes.push(rn0);
-        self.tt.insert(root_key, 0);
+        self.tt.insert_materialized(root_key, 0);
         (root_cb, turn_cap)
     }
 
@@ -4565,12 +4844,12 @@ impl TrajTurnScratch {
         let leaf_val = loop {
             self.nodes[cur_id].ensure_priors(&cb, table, cache, puct_eps, use_cf_policy);
             let node = &self.nodes[cur_id];
-            let n0_cur = node.n_acts[0] as usize;
-            let n1_cur = node.n_acts[1] as usize;
+            let n0_cur = node.n_acts(0);
+            let n1_cur = node.n_acts(1);
             let i0 = node.select_puct(0, c_puct, fpu_red);
             let i1 = node.select_puct(1, c_puct, fpu_red);
-            let a0 = if n0_cur > 0 { node.acts[0][i0] } else { 7 };
-            let a1 = if n1_cur > 0 { node.acts[1][i1] } else { 7 };
+            let a0 = if n0_cur > 0 { node.act(0, i0) } else { 7 };
+            let a1 = if n1_cur > 0 { node.act(1, i1) } else { 7 };
             if depth == 0 || n0_cur > 1 || n1_cur > 1 {
                 self.path.push((cur_id, i0, i1));
             }
@@ -4596,12 +4875,11 @@ impl TrajTurnScratch {
             }
             let oq = !cb.quick_claw_observable(table);
             let nk = cb.search_key(table, 16, oq);
-            if let Some(&nid) = self.tt.get(&nk) {
+            if let Some(nid) = self.tt.probe_or_mark(nk, &mut self.nodes, || {
+                CfPrevNode::new(&cb, table)
+            }) {
                 cur_id = nid;
             } else {
-                let nid = self.nodes.len();
-                self.nodes.push(CfPrevNode::new(&cb, table));
-                self.tt.insert(nk, nid);
                 let alive_sum = cb.sides[0].alive_mask.count_ones()
                     + cb.sides[1].alive_mask.count_ones();
                 if alive_sum <= 3 {
@@ -4620,16 +4898,16 @@ impl TrajTurnScratch {
             }
         };
 
+        let leaf_f32 = leaf_val as f32;
         for &(nid, i0, i1) in self.path.iter().rev() {
             let n = &mut self.nodes[nid];
-            n.total += 1;
-            if n.n_acts[0] > 0 {
-                n.visits[0][i0] += 1;
-                n.sums[0][i0] += leaf_val;
+            if n.n_acts(0) > 0 {
+                n.sides[0].visits[i0] += 1;
+                n.sides[0].sums[i0] += leaf_f32;
             }
-            if n.n_acts[1] > 0 {
-                n.visits[1][i1] += 1;
-                n.sums[1][i1] += leaf_val;
+            if n.n_acts(1) > 0 {
+                n.sides[1].visits[i1] += 1;
+                n.sides[1].sums[i1] += leaf_f32;
             }
         }
         (leaf_val, u32::from(depth), self.nodes.len() - prev_nodes)
@@ -4640,19 +4918,20 @@ impl TrajTurnScratch {
         let rn = &self.nodes[0];
         let mut best_acts = [7u8; 2];
         for s in 0..2usize {
-            let k = rn.n_acts[s] as usize;
+            let k = rn.n_acts(s);
+            let mask = rn.noop_mask(s);
             if k > 0 {
                 let mut best_i = 0usize;
                 let mut best_v = 0u32;
                 let mut best_q = f64::NEG_INFINITY;
                 let mut found = false;
                 for i in 0..k {
-                    if ((rn.noop_mask[s] >> i) & 1) != 0 {
+                    if ((mask >> i) & 1) != 0 {
                         continue;
                     }
-                    let vi = rn.visits[s][i];
+                    let vi = rn.sides[s].visits[i];
                     let qi = if vi > 0 {
-                        let raw = rn.sums[s][i] / f64::from(vi);
+                        let raw = f64::from(rn.sides[s].sums[i]) / f64::from(vi);
                         if s == 0 { raw } else { 1.0 - raw }
                     } else {
                         0.5
@@ -4664,13 +4943,13 @@ impl TrajTurnScratch {
                         best_q = qi;
                     }
                 }
-                best_acts[s] = rn.acts[s][best_i];
+                best_acts[s] = rn.act(s, best_i);
             }
         }
-        let k0 = rn.n_acts[0] as usize;
-        let n0_tot: u32 = rn.visits[0][..k0].iter().sum();
+        let k0 = rn.n_acts(0);
+        let n0_tot: u32 = rn.sides[0].visits[..k0].iter().sum();
         let v_root0 = if n0_tot > 0 {
-            let w0: f64 = rn.sums[0][..k0].iter().sum();
+            let w0: f64 = rn.sides[0].sums[..k0].iter().map(|&x| f64::from(x)).sum();
             (w0 / f64::from(n0_tot)).clamp(0.0, 1.0)
         } else {
             0.5

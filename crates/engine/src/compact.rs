@@ -266,6 +266,8 @@ pub struct CompactPreviewRoster {
     roster_len: [u8; 2],
     quick_claw_mask: [u8; 2],
     berserk_gene_mask: [u8; 2],
+    mon_item_mask: [[u8; 6]; 2],
+    quick_claw_code: u8,
     clause_flags: u8,
     pub ruleset: crate::rules::Ruleset,
     dt: &'static CompactDexTables,
@@ -288,6 +290,8 @@ impl CompactPreviewRoster {
         let mut roster_len = [0u8; 2];
         let mut quick_claw_mask = [0u8; 2];
         let mut berserk_gene_mask = [0u8; 2];
+        let mut mon_item_mask = [[0u8; 6]; 2];
+        let mut quick_claw_code = 0xFFu8;
 
         for side_n in 0..2usize {
             let side = &battle.sides[side_n];
@@ -333,13 +337,14 @@ impl CompactPreviewRoster {
 
                 let item = p.item.map(|i| (i.0 & 0x7F) as u8 + 1).unwrap_or(0);
                 if item != 0 {
-                    if let Some(ispec) = dt.item_specs.get((item - 1) as usize) {
-                        if ispec.is_quick_claw {
-                            quick_claw_mask[side_n] |= 1u8 << r_slot;
-                        }
-                        if ispec.is_berserk_gene {
-                            berserk_gene_mask[side_n] |= 1u8 << r_slot;
-                        }
+                    let ispec = &dt.item_specs_by_code[item as usize];
+                    mon_item_mask[side_n][r_slot] = ispec.match_mask_bit;
+                    if ispec.is_quick_claw {
+                        quick_claw_mask[side_n] |= 1u8 << r_slot;
+                        quick_claw_code = item;
+                    }
+                    if ispec.is_berserk_gene {
+                        berserk_gene_mask[side_n] |= 1u8 << r_slot;
                     }
                 }
                 let gender_byte = match p.gender {
@@ -389,6 +394,8 @@ impl CompactPreviewRoster {
             roster_len,
             quick_claw_mask,
             berserk_gene_mask,
+            mon_item_mask,
+            quick_claw_code,
             clause_flags,
             ruleset: battle.ruleset,
             dt,
@@ -404,6 +411,7 @@ impl CompactPreviewRoster {
         let mut compact_mons = [CompactMon::default(); 6];
         let mut compact_sides = [CompactSide::default(); 2];
         let mut any_quick_claw = false;
+        let mut match_item_mask = 0u8;
 
         for side_n in 0..2usize {
             let picked = self.picked_len[side_n] as usize;
@@ -422,6 +430,7 @@ impl CompactPreviewRoster {
                     static_mons[c_idx] = self.mons[side_n][r_slot as usize];
                     move_specs[c_idx] = self.move_specs[side_n][r_slot as usize];
                     compact_mons[c_idx] = self.init_mons[side_n][r_slot as usize];
+                    match_item_mask |= self.mon_item_mask[side_n][r_slot as usize];
                     if (self.quick_claw_mask[side_n] & (1u8 << r_slot)) != 0 {
                         any_quick_claw = true;
                     }
@@ -463,6 +472,12 @@ impl CompactPreviewRoster {
             move_specs,
             type_chart: &dt.type_chart,
             item_specs: &dt.item_specs,
+            item_specs_by_code: &dt.item_specs_by_code,
+            acc_lut: if self.ruleset.is_castle() {
+                castle_acc_lut()
+            } else {
+                acc_lut()
+            },
             normal_type: dt.normal_type,
             fighting_type: dt.fighting_type,
             flying_type: dt.flying_type,
@@ -478,6 +493,8 @@ impl CompactPreviewRoster {
             match_fingerprint: fp,
             ruleset: self.ruleset,
             any_quick_claw,
+            match_item_mask,
+            quick_claw_code: if any_quick_claw { self.quick_claw_code } else { 0xFF },
         };
         let mut cb = CompactBattle {
             mons: compact_mons,
@@ -808,8 +825,10 @@ pub const fn get_stat_castle(
         boost
     };
     let eff_boost = if unboosted { 0 } else { clamped_boost };
-    let mut val = if eff_boost >= 0 {
-        (stored_stat * (2 + eff_boost as i32)) / 2
+    let mut val = if eff_boost == 0 {
+        stored_stat
+    } else if eff_boost > 0 {
+        (stored_stat * (2 + eff_boost as i32)) >> 1
     } else {
         (stored_stat * 2) / (2 - eff_boost as i32)
     };
@@ -861,6 +880,9 @@ pub const fn get_stat_castle(
 /// matching Perl `f64` speed comparison without truncation (`Probe 5B/8E/9B/12H`).
 #[inline(always)]
 pub const fn get_castle_speed_x3360(stored_spe: i32, boost: i8, is_paralyzed: bool) -> u32 {
+    const CASTLE_SPE_MULT: [u32; 13] = [
+        840, 960, 1120, 1344, 1680, 2240, 3360, 5040, 6720, 8400, 10080, 11760, 13440,
+    ];
     let clamped_boost = if boost < -6 {
         -6
     } else if boost > 6 {
@@ -868,17 +890,13 @@ pub const fn get_castle_speed_x3360(stored_spe: i32, boost: i8, is_paralyzed: bo
     } else {
         boost
     };
-    let spe = if stored_spe < 1 { 1u32 } else { stored_spe as u32 };
-    let (num, den): (u32, u32) = if clamped_boost >= 0 {
-        (spe * (2 + clamped_boost as u32), 2)
+    let spe = if stored_spe < 1 { 1u64 } else { stored_spe as u64 };
+    let raw = spe * (CASTLE_SPE_MULT[(clamped_boost + 6) as usize] as u64);
+    let max_val = (999 * CASTLE_SPEED_DENOM) as u64;
+    let pre_par_x3360 = if raw >= max_val {
+        max_val as u32
     } else {
-        (spe * 2, (2 - clamped_boost) as u32)
-    };
-    // Clamp pre-paralysis speed to 999.0 (`DamageCalc.java:57`).
-    let pre_par_x3360 = if num >= 999 * den {
-        999 * CASTLE_SPEED_DENOM
-    } else {
-        num * (CASTLE_SPEED_DENOM / den)
+        raw as u32
     };
     if is_paralyzed {
         pre_par_x3360 >> 2
@@ -968,6 +986,63 @@ pub fn castle_acc_lut() -> &'static AccTable {
     CASTLE_ACC_LUT_CELL.get_or_init(build_castle_acc_lut)
 }
 
+#[inline(always)]
+pub fn lookup_accuracy_threshold_with_lut(
+    lut: &AccTable,
+    base_pct: u8,
+    acc_boost: i8,
+    eva_boost: i8,
+    ignore_accuracy: bool,
+    ignore_evasion: bool,
+    ignore_positive_evasion: bool,
+    brightpowder: bool,
+) -> u8 {
+    if base_pct >= 100 && acc_boost == 0 && eva_boost == 0 && !brightpowder {
+        return 255;
+    }
+    let pct = base_pct.min(100) as usize;
+    let a_clamped = acc_boost.clamp(-6, 6);
+    let e_clamped = eva_boost.clamp(-6, 6);
+
+    let eff_acc = a_clamped & -(!ignore_accuracy as i8);
+    let drop_pos_eva = ignore_evasion | (ignore_positive_evasion & (e_clamped > 0));
+    let eff_eva = e_clamped & -(!drop_pos_eva as i8);
+
+    let raw = lut[pct][(eff_acc + 6) as usize][(eff_eva + 6) as usize];
+    let bp_sub = (-(brightpowder as i8) as u8) & 20;
+    raw.saturating_sub(bp_sub)
+}
+
+#[inline(always)]
+pub fn lookup_accuracy_threshold_castle_with_lut(
+    lut: &AccTable,
+    base_pct: u8,
+    acc_boost: i8,
+    eva_boost: i8,
+    ignore_accuracy: bool,
+    ignore_evasion: bool,
+    foresight_active: bool,
+    brightpowder: bool,
+) -> u8 {
+    if base_pct >= 100 && acc_boost == 0 && eva_boost == 0 && !brightpowder {
+        return 255;
+    }
+    let pct = base_pct.min(100) as usize;
+    let mut eff_acc = if ignore_accuracy { 0 } else { acc_boost.clamp(-6, 6) };
+    let mut eff_eva = if ignore_evasion { 0 } else { eva_boost.clamp(-6, 6) };
+    if foresight_active {
+        if eff_acc < eff_eva {
+            eff_acc = 0;
+            eff_eva = 0;
+        } else if eff_eva > 0 {
+            eff_eva = 0;
+        }
+    }
+    let raw = lut[pct][(eff_acc + 6) as usize][(eff_eva + 6) as usize];
+    let bp_sub = (-(brightpowder as i8) as u8) & 20;
+    raw.saturating_sub(bp_sub)
+}
+
 /// Branchless O(1) lookup of the Gen 2 `[0, 255]` accuracy threshold out of 256.
 /// Returns `255` when a move has 255/256 (or guaranteed hit in `hit_probability`).
 #[inline(always)]
@@ -980,17 +1055,16 @@ pub fn lookup_accuracy_threshold(
     ignore_positive_evasion: bool,
     brightpowder: bool,
 ) -> u8 {
-    let pct = base_pct.min(100) as usize;
-    let a_clamped = acc_boost.clamp(-6, 6);
-    let e_clamped = eva_boost.clamp(-6, 6);
-
-    let eff_acc = a_clamped & -(!ignore_accuracy as i8);
-    let drop_pos_eva = ignore_evasion | (ignore_positive_evasion & (e_clamped > 0));
-    let eff_eva = e_clamped & -(!drop_pos_eva as i8);
-
-    let raw = acc_lut()[pct][(eff_acc + 6) as usize][(eff_eva + 6) as usize];
-    let bp_sub = (-(brightpowder as i8) as u8) & 20;
-    raw.saturating_sub(bp_sub)
+    lookup_accuracy_threshold_with_lut(
+        acc_lut(),
+        base_pct,
+        acc_boost,
+        eva_boost,
+        ignore_accuracy,
+        ignore_evasion,
+        ignore_positive_evasion,
+        brightpowder,
+    )
 }
 
 /// Castle PBS accuracy threshold lookup using exact `3/9..=9/3` rationals,
@@ -1005,20 +1079,16 @@ pub fn lookup_accuracy_threshold_castle(
     foresight_active: bool,
     brightpowder: bool,
 ) -> u8 {
-    let pct = base_pct.min(100) as usize;
-    let mut eff_acc = if ignore_accuracy { 0 } else { acc_boost.clamp(-6, 6) };
-    let mut eff_eva = if ignore_evasion { 0 } else { eva_boost.clamp(-6, 6) };
-    if foresight_active {
-        if eff_acc < eff_eva {
-            eff_acc = 0;
-            eff_eva = 0;
-        } else if eff_eva > 0 {
-            eff_eva = 0;
-        }
-    }
-    let raw = castle_acc_lut()[pct][(eff_acc + 6) as usize][(eff_eva + 6) as usize];
-    let bp_sub = (-(brightpowder as i8) as u8) & 20;
-    raw.saturating_sub(bp_sub)
+    lookup_accuracy_threshold_castle_with_lut(
+        castle_acc_lut(),
+        base_pct,
+        acc_boost,
+        eva_boost,
+        ignore_accuracy,
+        ignore_evasion,
+        foresight_active,
+        brightpowder,
+    )
 }
 
 /// Branchless implementation of `Battle::hit_probability`.
@@ -1710,22 +1780,30 @@ impl CompactMon {
         self.rollout_rage = 0;
     }
 
-    /// Apply damage to either Substitute (`hp_pool[1]`) or main HP (`hp_pool[0]`)
-    /// using branchless array indexing. Returns actual damage dealt.
+    /// Apply damage to either Substitute (`hp_pool[1]`) or main HP (`hp_pool[0]`).
+    /// Returns actual damage dealt.
     #[inline(always)]
     pub fn apply_damage_branchless(&mut self, dmg: i16, bypasses_sub: bool) -> i16 {
         let has_sub = (self.hp_pool[1] > 0) & (!bypasses_sub);
-        let idx = has_sub as usize;
-        let cur = self.hp_pool[idx];
-        let dealt = if dmg < cur { dmg.max(0) } else { cur.max(0) };
-        self.hp_pool[idx] = cur - dealt;
-        if self.hp_pool[1] <= 0 {
-            self.vol_flags &= !vol_bit::SUBSTITUTE;
+        if has_sub {
+            let cur = self.hp_pool[1];
+            let dealt = if dmg < cur { dmg.max(0) } else { cur.max(0) };
+            let rem = cur - dealt;
+            self.hp_pool[1] = rem;
+            if rem <= 0 {
+                self.vol_flags &= !vol_bit::SUBSTITUTE;
+            }
+            dealt
+        } else {
+            let cur = self.hp_pool[0];
+            let dealt = if dmg < cur { dmg.max(0) } else { cur.max(0) };
+            let rem = cur - dealt;
+            self.hp_pool[0] = rem;
+            if rem <= 0 {
+                self.mark_fainted();
+            }
+            dealt
         }
-        if self.hp_pool[0] <= 0 {
-            self.mark_fainted();
-        }
-        dealt
     }
 }
 
@@ -1896,6 +1974,10 @@ pub struct StaticMonSpec {
     pub present_type_num: u8,
     /// Packed species flags (`bit 0 = is_farfetchd`, `bit 1 = is_chansey`, `bit 2 = is_ditto_base`).
     pub species_flags: u8,
+    /// Precomputed ceiling reciprocal `ceil(2^32 / maxhp)` for exact division-free `search_key` bucketing.
+    pub maxhp_recip32: u64,
+    /// Precomputed combined type effectiveness (`-9` = immune, else `-2..=+2`) for every attacking type `0..20`.
+    pub type_eff: [i8; 20],
 }
 
 /// Immutable per-move compiled metadata for branchless execution.
@@ -1972,7 +2054,17 @@ pub struct CompactMoveSpec {
     pub ignore_immunity: bool,
 }
 
-/// Precompiled per-item metadata for O(1) lookup in `CompactBattle`.
+/// Bitflags for `MatchTable::match_item_mask` (tracks whether any of the 6 picked mons starts with a rare item).
+pub(crate) const MATCH_ITEM_BERSERK_GENE: u8 = 1 << 0;
+pub(crate) const MATCH_ITEM_STATUS_BERRY: u8 = 1 << 1;
+pub(crate) const MATCH_ITEM_MYSTERY_BERRY: u8 = 1 << 2;
+pub(crate) const MATCH_ITEM_FOCUS_BAND: u8 = 1 << 3;
+pub(crate) const MATCH_ITEM_BRIGHTPOWDER: u8 = 1 << 4;
+pub(crate) const MATCH_ITEM_KINGS_ROCK: u8 = 1 << 5;
+pub(crate) const MATCH_ITEM_HEAL_BERRY: u8 = 1 << 6;
+
+/// Precompiled per-item metadata for O(1) lookup in `CompactBattle` (exact 32 bytes, power-of-2 stride).
+#[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompactItemSpec {
     pub boost_type: u8,
@@ -1999,7 +2091,22 @@ pub struct CompactItemSpec {
     pub is_stick: bool,
     pub is_lucky_punch: bool,
     pub is_berserk_gene: bool,
+    /// Precomputed healing berry HP restore (`30` Gold Berry, `20` Berry Juice, `10` Berry, else `0`).
+    pub heal_amount: u8,
+    /// Bitmask of `(1 << status_raw)` and bit `7` (Confusion) cured by this item in PS.
+    pub status_cure_mask_ps: u8,
+    /// Same as `status_cure_mask_ps` for PS single-status berries only (`0` for Mint/Miracle).
+    pub single_status_cure_mask_ps: u8,
+    /// Bitmask of `(1 << status_raw)` and bit `7` (Confusion) cured by this item in Castle PBS.
+    pub status_cure_mask_castle: u8,
+    /// Precomputed `MATCH_ITEM_*` bitmask contribution of this item.
+    pub match_mask_bit: u8,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<CompactItemSpec>() == 32);
+    assert!(std::mem::align_of::<CompactItemSpec>() == 32);
+};
 
 static DEFAULT_ITEM_SPEC: CompactItemSpec = CompactItemSpec {
     boost_type: NO_TYPE_ID,
@@ -2025,7 +2132,14 @@ static DEFAULT_ITEM_SPEC: CompactItemSpec = CompactItemSpec {
     is_stick: false,
     is_lucky_punch: false,
     is_berserk_gene: false,
+    heal_amount: 0,
+    status_cure_mask_ps: 0,
+    single_status_cure_mask_ps: 0,
+    status_cure_mask_castle: 0,
+    match_mask_bit: 0,
 };
+
+static DEFAULT_ITEM_SPECS_BY_CODE: [CompactItemSpec; 256] = [DEFAULT_ITEM_SPEC; 256];
 
 /// Process-wide precompiled Dex tables for `CompactBattle` and fast evaluation.
 pub struct CompactDexTables {
@@ -2049,6 +2163,8 @@ pub struct CompactDexTables {
     pub poison_immune_mask: u32,
     pub move_specs: Vec<CompactMoveSpec>,
     pub item_specs: Vec<CompactItemSpec>,
+    /// Zero-indexed compact item lookup table (`0` = `DEFAULT_ITEM_SPEC`, `i + 1` = `item_specs[i]`).
+    pub item_specs_by_code: [CompactItemSpec; 256],
     pub sub_cond: Option<crate::dex::CondId>,
     pub conf_cond: Option<crate::dex::CondId>,
     pub flinch_cond: Option<crate::dex::CondId>,
@@ -2430,6 +2546,7 @@ fn build_compact_dex_tables(dex: &Dex) -> CompactDexTables {
 
     debug_assert!(dex.items.len() < 128);
     let mut item_specs = Vec::with_capacity(dex.items.len());
+    let mut item_specs_by_code = [DEFAULT_ITEM_SPEC; 256];
     for i_raw in 0..dex.items.len() {
         let iid = ItemId(i_raw as u16);
         let siid = Some(iid);
@@ -2457,31 +2574,128 @@ fn build_compact_dex_tables(dex: &Dex) -> CompactDexTables {
         } else {
             ItemStatKind::None
         };
-        item_specs.push(CompactItemSpec {
+        let is_quick_claw = siid == ki.quickclaw;
+        let is_leftovers = siid == ki.leftovers;
+        let is_brightpowder = siid == ki.brightpowder;
+        let is_mintberry = siid == ki.mintberry;
+        let is_miracleberry = siid == ki.miracleberry;
+        let is_goldberry = siid == ki.goldberry;
+        let is_berry_juice = siid == ki.berryjuice;
+        let is_berry = siid == ki.berry;
+        let is_scope_lens = siid == ki.scopelens;
+        let is_focus_band = ikey == "focusband";
+        let is_kings_rock = ikey == "kingsrock";
+        let is_mystery_berry = siid == ki.mysteryberry || ikey == "mysteryberry";
+        let is_ice_berry = ikey == "iceberry";
+        let is_bitter_berry = ikey == "bitterberry";
+        let is_przcure_berry = ikey == "przcureberry";
+        let is_psncure_berry = ikey == "psncureberry";
+        let is_burnt_berry = ikey == "burntberry";
+        let is_stick = ikey == "stick";
+        let is_lucky_punch = ikey == "luckypunch";
+        let is_berserk_gene = siid == ki.berserkgene || ikey == "berserkgene";
+
+        let heal_amount = if is_goldberry {
+            30
+        } else if is_berry_juice {
+            20
+        } else if is_berry {
+            10
+        } else {
+            0
+        };
+        let single_status_cure_mask_ps = if is_ice_berry {
+            1u8 << (Status::Brn as u8)
+        } else if is_bitter_berry {
+            1u8 << 7
+        } else if is_przcure_berry {
+            1u8 << (Status::Par as u8)
+        } else if is_psncure_berry {
+            (1u8 << (Status::Psn as u8)) | (1u8 << (Status::Tox as u8))
+        } else if is_burnt_berry {
+            1u8 << (Status::Frz as u8)
+        } else {
+            0
+        };
+        let status_cure_mask_ps = if is_mintberry {
+            1u8 << (Status::Slp as u8)
+        } else if is_miracleberry {
+            0xFE // all non-zero statuses (bits 1..6) + confusion (bit 7)
+        } else {
+            single_status_cure_mask_ps
+        };
+        let status_cure_mask_castle = if is_mintberry {
+            1u8 << (Status::Slp as u8)
+        } else if is_miracleberry {
+            0xFE
+        } else if is_ice_berry {
+            (1u8 << (Status::Brn as u8)) | (1u8 << 7)
+        } else if is_przcure_berry {
+            1u8 << (Status::Par as u8)
+        } else if is_psncure_berry {
+            (1u8 << (Status::Psn as u8)) | (1u8 << (Status::Tox as u8))
+        } else if is_burnt_berry {
+            1u8 << (Status::Frz as u8)
+        } else {
+            0 // Bitter Berry is inert in Castle PBS
+        };
+        let mut match_mask_bit = 0u8;
+        if is_berserk_gene {
+            match_mask_bit |= MATCH_ITEM_BERSERK_GENE;
+        }
+        if (status_cure_mask_ps | status_cure_mask_castle) != 0 {
+            match_mask_bit |= MATCH_ITEM_STATUS_BERRY;
+        }
+        if is_mystery_berry {
+            match_mask_bit |= MATCH_ITEM_MYSTERY_BERRY;
+        }
+        if is_focus_band {
+            match_mask_bit |= MATCH_ITEM_FOCUS_BAND;
+        }
+        if is_brightpowder {
+            match_mask_bit |= MATCH_ITEM_BRIGHTPOWDER;
+        }
+        if is_kings_rock {
+            match_mask_bit |= MATCH_ITEM_KINGS_ROCK;
+        }
+        if heal_amount != 0 {
+            match_mask_bit |= MATCH_ITEM_HEAL_BERRY;
+        }
+
+        let spec = CompactItemSpec {
             boost_type,
             castle_boost_type,
             stat_kind,
-            is_quick_claw: siid == ki.quickclaw,
-            is_leftovers: siid == ki.leftovers,
-            is_brightpowder: siid == ki.brightpowder,
-            is_mintberry: siid == ki.mintberry,
-            is_miracleberry: siid == ki.miracleberry,
-            is_goldberry: siid == ki.goldberry,
-            is_berry_juice: siid == ki.berryjuice,
-            is_berry: siid == ki.berry,
-            is_scope_lens: siid == ki.scopelens,
-            is_focus_band: ikey == "focusband",
-            is_kings_rock: ikey == "kingsrock",
-            is_mystery_berry: siid == ki.mysteryberry || ikey == "mysteryberry",
-            is_ice_berry: ikey == "iceberry",
-            is_bitter_berry: ikey == "bitterberry",
-            is_przcure_berry: ikey == "przcureberry",
-            is_psncure_berry: ikey == "psncureberry",
-            is_burnt_berry: ikey == "burntberry",
-            is_stick: ikey == "stick",
-            is_lucky_punch: ikey == "luckypunch",
-            is_berserk_gene: siid == ki.berserkgene || ikey == "berserkgene",
-        });
+            is_quick_claw,
+            is_leftovers,
+            is_brightpowder,
+            is_mintberry,
+            is_miracleberry,
+            is_goldberry,
+            is_berry_juice,
+            is_berry,
+            is_scope_lens,
+            is_focus_band,
+            is_kings_rock,
+            is_mystery_berry,
+            is_ice_berry,
+            is_bitter_berry,
+            is_przcure_berry,
+            is_psncure_berry,
+            is_burnt_berry,
+            is_stick,
+            is_lucky_punch,
+            is_berserk_gene,
+            heal_amount,
+            status_cure_mask_ps,
+            single_status_cure_mask_ps,
+            status_cure_mask_castle,
+            match_mask_bit,
+        };
+        item_specs.push(spec);
+        if i_raw < 127 {
+            item_specs_by_code[i_raw + 1] = spec;
+        }
     }
 
     CompactDexTables {
@@ -2505,6 +2719,7 @@ fn build_compact_dex_tables(dex: &Dex) -> CompactDexTables {
         poison_immune_mask,
         move_specs,
         item_specs,
+        item_specs_by_code,
         sub_cond: dex.conds_id("substitute"),
         conf_cond: dex.conds_id("confusion"),
         flinch_cond: dex.conds_id("flinch"),
@@ -2565,6 +2780,10 @@ pub struct MatchTable {
     pub type_chart: &'static [[i8; 20]; 20],
     /// Reference to the process-wide precompiled per-item metadata slice (indexed by `compact_item - 1`).
     pub item_specs: &'static [CompactItemSpec],
+    /// Direct zero-indexed 256-entry lookup table (`0` = `DEFAULT_ITEM_SPEC`, `code` = `item_specs[code - 1]`).
+    pub item_specs_by_code: &'static [CompactItemSpec; 256],
+    /// Pre-resolved static accuracy LUT for this match's ruleset (zero `OnceLock` atomic loads on hot path).
+    pub acc_lut: &'static AccTable,
     pub normal_type: u8,
     pub fighting_type: u8,
     pub flying_type: u8,
@@ -2581,7 +2800,13 @@ pub struct MatchTable {
     pub ruleset: crate::rules::Ruleset,
     /// True if any of the 6 picked Pokemon starts holding Quick Claw (cannot be created out of thin air).
     pub any_quick_claw: bool,
+    /// Bitmask of `MATCH_ITEM_*` flags present among the 6 picked mons at match start.
+    pub match_item_mask: u8,
+    /// Exact compact item code (`1..=127`) for Quick Claw if `any_quick_claw`, else `0xFF`.
+    pub quick_claw_code: u8,
 }
+
+static DEFAULT_ACC_TABLE: AccTable = [[[1u8; 13]; 13]; 101];
 
 impl Default for MatchTable {
     fn default() -> Self {
@@ -2590,6 +2815,8 @@ impl Default for MatchTable {
             move_specs: [[CompactMoveSpec::default(); 4]; 6],
             type_chart: &DEFAULT_TYPE_CHART,
             item_specs: &[],
+            item_specs_by_code: &DEFAULT_ITEM_SPECS_BY_CODE,
+            acc_lut: &DEFAULT_ACC_TABLE,
             normal_type: 0,
             fighting_type: 0,
             flying_type: 0,
@@ -2605,6 +2832,8 @@ impl Default for MatchTable {
             match_fingerprint: 0,
             ruleset: crate::rules::Ruleset::PsStadium2,
             any_quick_claw: false,
+            match_item_mask: 0,
+            quick_claw_code: 0xFF,
         }
     }
 }
@@ -2613,12 +2842,7 @@ impl MatchTable {
     /// O(1) dynamic item metadata lookup by `CompactMon::item` (`0` = None, `1..=N` = `ItemId.0 + 1`).
     #[inline(always)]
     pub fn item_spec(&self, compact_item: u8) -> &'static CompactItemSpec {
-        if compact_item == 0 {
-            return &DEFAULT_ITEM_SPEC;
-        }
-        self.item_specs
-            .get((compact_item - 1) as usize)
-            .unwrap_or(&DEFAULT_ITEM_SPEC)
+        &self.item_specs_by_code[compact_item as usize]
     }
 
     /// Compute the net type effectiveness (`-2..=+2`) and immunity flag against a target,
@@ -2638,6 +2862,13 @@ impl MatchTable {
         } else {
             19
         };
+        let e = def_mon.type_eff[mt];
+        if e != -9 {
+            return (e, false);
+        }
+        if !foresight || (move_type != self.normal_type && move_type != self.fighting_type) {
+            return (0, true);
+        }
         let t0 = if (def_mon.types[0] as usize) < 20 {
             def_mon.types[0] as usize
         } else {
@@ -2645,10 +2876,7 @@ impl MatchTable {
         };
         let mut e0 = self.type_chart[mt][t0];
         if e0 == -9 {
-            if foresight
-                && (move_type == self.normal_type || move_type == self.fighting_type)
-                && def_mon.types[0] == self.ghost_type
-            {
+            if def_mon.types[0] == self.ghost_type {
                 e0 = 0;
             } else {
                 return (0, true);
@@ -2662,10 +2890,7 @@ impl MatchTable {
             };
             let mut e1 = self.type_chart[mt][t1];
             if e1 == -9 {
-                if foresight
-                    && (move_type == self.normal_type || move_type == self.fighting_type)
-                    && def_mon.types[1] == self.ghost_type
-                {
+                if def_mon.types[1] == self.ghost_type {
                     e1 = 0;
                 } else {
                     return (0, true);
@@ -2916,6 +3141,24 @@ fn build_static_mon_spec(
         static_fp = static_fp.wrapping_add(w).wrapping_mul(0xf1357aea2e62a9c5);
     }
 
+    let maxhp_u64 = (maxhp.max(1)) as u64;
+    let maxhp_recip32 = ((1u64 << 32) + maxhp_u64 - 1) / maxhp_u64;
+    let t0_idx = (p.types.t[0].0 as usize).min(19);
+    let dual_type = p.types.n > 1 && p.types.t[1].0 != p.types.t[0].0;
+    let t1_idx = (p.types.t[1].0 as usize).min(19);
+    let mut type_eff = [0i8; 20];
+    for mt in 0..20usize {
+        let e0 = dt.type_chart[mt][t0_idx];
+        if e0 == -9 {
+            type_eff[mt] = -9;
+        } else if dual_type {
+            let e1 = dt.type_chart[mt][t1_idx];
+            type_eff[mt] = if e1 == -9 { -9 } else { e0 + e1 };
+        } else {
+            type_eff[mt] = e0;
+        }
+    }
+
     let spec = StaticMonSpec {
         static_fp,
         type_mask,
@@ -2952,6 +3195,8 @@ fn build_static_mon_spec(
             }
             f
         },
+        maxhp_recip32,
+        type_eff,
     };
     (spec, move_specs)
 }
@@ -3557,18 +3802,30 @@ impl CompactBattle {
         compact_sides[0].pad = (fp >> 16) as u8;
         compact_sides[1].pad = (fp >> 24) as u8;
 
-        let any_quick_claw = compact_mons.iter().any(|m| {
-            m.item != 0
-                && dt
-                    .item_specs
-                    .get((m.item - 1) as usize)
-                    .is_some_and(|s| s.is_quick_claw)
-        });
+        let mut any_quick_claw = false;
+        let mut match_item_mask = 0u8;
+        let mut quick_claw_code = 0xFFu8;
+        for m in &compact_mons {
+            if m.item != 0 {
+                let ispec = &dt.item_specs_by_code[m.item as usize];
+                match_item_mask |= ispec.match_mask_bit;
+                if ispec.is_quick_claw {
+                    any_quick_claw = true;
+                    quick_claw_code = m.item;
+                }
+            }
+        }
         let table = MatchTable {
             mons: static_mons,
             move_specs,
             type_chart: &dt.type_chart,
             item_specs: &dt.item_specs,
+            item_specs_by_code: &dt.item_specs_by_code,
+            acc_lut: if battle.ruleset.is_castle() {
+                castle_acc_lut()
+            } else {
+                acc_lut()
+            },
             normal_type: dt.normal_type,
             fighting_type: dt.fighting_type,
             flying_type: dt.flying_type,
@@ -3584,6 +3841,8 @@ impl CompactBattle {
             match_fingerprint: fp,
             ruleset: battle.ruleset,
             any_quick_claw,
+            match_item_mask,
+            quick_claw_code,
         };
         let cb = CompactBattle {
             mons: compact_mons,
@@ -3663,10 +3922,11 @@ impl CompactBattle {
         if !table.any_quick_claw {
             return false;
         }
+        let qc = table.quick_claw_code;
         let idle = self.is_idle_move_request();
         for i in 0..6usize {
             let m = &self.mons[i];
-            if m.item != 0 && table.item_spec(m.item).is_quick_claw && (!idle || m.hp() > 0) {
+            if m.item == qc && (!idle || m.hp() > 0) {
                 return true;
             }
         }
@@ -3686,21 +3946,30 @@ impl CompactBattle {
         let words: &[u64; 32] = unsafe { &*(self as *const Self as *const [u64; 32]) };
         let mut h = table.match_fingerprint.wrapping_mul(0x9e3779b97f4a7c15);
         if hp_buckets > 0 {
+            let fast_buckets = hp_buckets <= 256;
+            let hb_u64 = hp_buckets as u64;
             for i in 0..6usize {
                 let base = i * 4;
                 let mon = &self.mons[i];
-                let maxhp = table.mons[i].maxhp.max(1) as i64;
+                let spec = &table.mons[i];
+                let maxhp = spec.maxhp.max(1);
                 let hp = mon.hp();
                 let hp_b = if hp <= 0 {
                     0u16
+                } else if hp == maxhp {
+                    hp_buckets as u16
+                } else if fast_buckets && maxhp <= 2048 {
+                    (((hp as u64 * hb_u64) * spec.maxhp_recip32) >> 32) as u16
                 } else {
-                    ((hp as i64) * hp_buckets / maxhp) as u16
+                    ((hp as i64) * hp_buckets / (maxhp as i64)) as u16
                 };
                 let sub = mon.sub_hp();
                 let sub_b = if sub <= 0 {
                     0u16
+                } else if fast_buckets && maxhp <= 2048 {
+                    ((((sub as u64 * hb_u64) * spec.maxhp_recip32) >> 32) as u16).max(1)
                 } else {
-                    (((sub as i64) * hp_buckets / maxhp) as u16).max(1)
+                    (((sub as i64) * hp_buckets / (maxhp as i64)) as u16).max(1)
                 };
                 let w0 = if cfg!(target_endian = "little") {
                     (words[base] & !0xFFFF_FFFFu64) | (hp_b as u64) | ((sub_b as u64) << 16)
@@ -4496,18 +4765,23 @@ impl CompactBattle {
         let mon = &self.mons[p_idx];
         let spec = &table.mons[p_idx];
         let side_st = &self.sides[side];
-        let ispec = table.item_spec(mon.item);
+        let need_item = stat_idx != stat_idx::SPE
+            && mon.item != 0
+            && (spec.species_stat_kind != ItemStatKind::None || (spec.species_flags & (1 << 2)) != 0);
         if table.ruleset.is_castle() {
-            let item_kind = if ispec.stat_kind == ItemStatKind::MetalPowder
-                && (spec.species_stat_kind == ItemStatKind::MetalPowder
-                    || (spec.species_flags & (1 << 2)) != 0)
-            {
-                // Castle #35: Metal Powder persists after Transform (checks base species Ditto).
-                ItemStatKind::MetalPowder
-            } else if ispec.stat_kind != ItemStatKind::None
-                && ispec.stat_kind == spec.species_stat_kind
-            {
-                ispec.stat_kind
+            let item_kind = if need_item {
+                let sk = table.item_spec(mon.item).stat_kind;
+                if sk == ItemStatKind::MetalPowder
+                    && (spec.species_stat_kind == ItemStatKind::MetalPowder
+                        || (spec.species_flags & (1 << 2)) != 0)
+                {
+                    // Castle #35: Metal Powder persists after Transform (checks base species Ditto).
+                    ItemStatKind::MetalPowder
+                } else if sk != ItemStatKind::None && sk == spec.species_stat_kind {
+                    sk
+                } else {
+                    ItemStatKind::None
+                }
             } else {
                 ItemStatKind::None
             };
@@ -4530,14 +4804,15 @@ impl CompactBattle {
             & ((mon.vol_flags & vol_bit::PAR_SPEED_DROP) != 0);
         let has_brn = (mon.status_raw() == Status::Brn as u8)
             & ((mon.vol_flags & vol_bit::BRN_ATK_DROP) != 0);
-        let item_kind = if ispec.stat_kind == ItemStatKind::MetalPowder
-            && (mon.ext_flags & ext_vol_bit::TRANSFORMED) != 0
-        {
-            ItemStatKind::None
-        } else if ispec.stat_kind != ItemStatKind::None
-            && ispec.stat_kind == spec.species_stat_kind
-        {
-            ispec.stat_kind
+        let item_kind = if need_item {
+            let sk = table.item_spec(mon.item).stat_kind;
+            if sk == ItemStatKind::MetalPowder && (mon.ext_flags & ext_vol_bit::TRANSFORMED) != 0 {
+                ItemStatKind::None
+            } else if sk != ItemStatKind::None && sk == spec.species_stat_kind {
+                sk
+            } else {
+                ItemStatKind::None
+            }
         } else {
             ItemStatKind::None
         };
@@ -4613,7 +4888,7 @@ impl CompactBattle {
     pub fn mon_action_speed(&self, table: &MatchTable, side: usize, party_slot: usize) -> i32 {
         let p_idx = side * 3 + party_slot;
         let mon = &self.mons[p_idx];
-        if self.quick_claw_for(side) && table.item_spec(mon.item).is_quick_claw {
+        if table.any_quick_claw && self.quick_claw_for(side) && mon.item == table.quick_claw_code {
             return QUICK_CLAW_ACTION_SPEED;
         }
         self.mon_stat(table, side, party_slot, stat_idx::SPE, false, false)
@@ -4639,9 +4914,11 @@ impl CompactBattle {
         if mspec.always_hit || lock_on_auto {
             return 1.0;
         }
-        let def_bp = table.item_spec(self.mons[def_idx].item).is_brightpowder;
+        let def_bp = (table.match_item_mask & MATCH_ITEM_BRIGHTPOWDER) != 0
+            && table.item_spec(self.mons[def_idx].item).is_brightpowder;
         if is_castle {
-            let acc = lookup_accuracy_threshold_castle(
+            let acc = lookup_accuracy_threshold_castle_with_lut(
+                table.acc_lut,
                 mspec.base_acc_pct,
                 self.mons[att_idx].boosts[stat_idx::ACC],
                 self.mons[def_idx].boosts[stat_idx::EVA],
@@ -4652,7 +4929,8 @@ impl CompactBattle {
             );
             return if acc == 255 { 1.0 } else { acc as f64 / 256.0 };
         }
-        let acc = lookup_accuracy_threshold(
+        let acc = lookup_accuracy_threshold_with_lut(
+            table.acc_lut,
             mspec.base_acc_pct,
             self.mons[att_idx].boosts[stat_idx::ACC],
             self.mons[def_idx].boosts[stat_idx::EVA],
@@ -4983,7 +5261,7 @@ impl CompactBattle {
         if mon.must_recharge() || mon.is_multi_turn_locked() {
             return false;
         }
-        let num_moves = table.mons[p_idx].num_moves as usize;
+        let num_moves = (table.mons[p_idx].num_moves as usize).min(4);
         if (mon.vol_flags & vol_bit::ENCORE) != 0 {
             let enc_slot = mon.encore_slot() as usize;
             if table.ruleset.is_castle() {
@@ -4993,19 +5271,25 @@ impl CompactBattle {
                 !(enc_slot < num_moves && mon.pp[enc_slot] > 0 && !mon.is_slot_disabled(enc_slot))
             }
         } else {
-            !(0..num_moves).any(|m| mon.pp[m] > 0 && !mon.is_slot_disabled(m))
+            let mut m = 0usize;
+            while m < num_moves {
+                if mon.pp[m] > 0 && !mon.is_slot_disabled(m) {
+                    return false;
+                }
+                m += 1;
+            }
+            true
         }
     }
 
-    /// Compute the branchless `ActionSortKey` for `side` (`0` or `1`) given a
-    /// compact action (`0..4` = move slot, `4..7` = switch to party index `0..3`).
     #[inline(always)]
-    pub fn action_sort_key(
+    fn action_sort_key_with_struggle(
         &self,
         table: &MatchTable,
         side: usize,
         action_code: u8,
         tie_bit: u8,
+        forced_struggle: bool,
     ) -> ActionSortKey {
         let p_idx = side * 3 + (self.sides[side].active_idx as usize);
         let mon = &self.mons[p_idx];
@@ -5018,32 +5302,45 @@ impl CompactBattle {
         } else {
             ActionPhase::Move
         };
-        let move_slot = if is_locked {
-            mon.locked_move_slot() as usize
-        } else if (mon.vol_flags & vol_bit::ENCORE) != 0 {
-            mon.encore_slot() as usize
-        } else {
-            (action_code & 3) as usize
-        };
-        let prio = if is_switch || must_recharge || self.is_forced_struggle(table, side) {
+        let prio = if is_switch || must_recharge || forced_struggle {
             0i8
         } else {
+            let move_slot = if is_locked {
+                mon.locked_move_slot() as usize
+            } else if (mon.vol_flags & vol_bit::ENCORE) != 0 {
+                mon.encore_slot() as usize
+            } else {
+                (action_code & 3) as usize
+            };
             table.move_specs[p_idx][move_slot.min(3)].priority
         };
-        let qc_active = table.item_spec(mon.item).is_quick_claw
-            & self.quick_claw_for(side);
+        let qc_active =
+            table.any_quick_claw && self.quick_claw_for(side) && mon.item == table.quick_claw_code;
         ActionSortKey::new(phase, prio, qc_active, speed, tie_bit)
     }
 
-    /// Compute the exact 64-bit Castle turn-order sort key using non-truncated
-    /// `x3360` speed (`Probe 5B/8E/9B/12H`) and 2-bit independent Quick Claw.
+    /// Compute the branchless `ActionSortKey` for `side` (`0` or `1`) given a
+    /// compact action (`0..4` = move slot, `4..7` = switch to party index `0..3`).
     #[inline(always)]
-    pub fn action_sort_key_exact(
+    pub fn action_sort_key(
         &self,
         table: &MatchTable,
         side: usize,
         action_code: u8,
         tie_bit: u8,
+    ) -> ActionSortKey {
+        let fs = self.is_forced_struggle(table, side);
+        self.action_sort_key_with_struggle(table, side, action_code, tie_bit, fs)
+    }
+
+    #[inline(always)]
+    fn action_sort_key_exact_with_struggle(
+        &self,
+        table: &MatchTable,
+        side: usize,
+        action_code: u8,
+        tie_bit: u8,
+        forced_struggle: bool,
     ) -> u64 {
         let active_slot = self.sides[side].active_idx as usize;
         let p_idx = side * 3 + active_slot;
@@ -5056,20 +5353,20 @@ impl CompactBattle {
         } else {
             ActionPhase::Move as u64
         };
-        let move_slot = if is_locked {
-            mon.locked_move_slot() as usize
-        } else if (mon.vol_flags & vol_bit::ENCORE) != 0 {
-            mon.encore_slot() as usize
-        } else {
-            (action_code & 3) as usize
-        };
-        let prio = if is_switch || must_recharge || self.is_forced_struggle(table, side) {
+        let prio = if is_switch || must_recharge || forced_struggle {
             0i8
         } else {
+            let move_slot = if is_locked {
+                mon.locked_move_slot() as usize
+            } else if (mon.vol_flags & vol_bit::ENCORE) != 0 {
+                mon.encore_slot() as usize
+            } else {
+                (action_code & 3) as usize
+            };
             table.move_specs[p_idx][move_slot.min(3)].priority
         };
-        let qc_active = table.item_spec(mon.item).is_quick_claw
-            & self.quick_claw_for(side);
+        let qc_active =
+            table.any_quick_claw && self.quick_claw_for(side) && mon.item == table.quick_claw_code;
         let speed_bits = if qc_active {
             CASTLE_QC_SATURATED_SPEED as u64
         } else {
@@ -5078,6 +5375,20 @@ impl CompactBattle {
         let phase_bits = (phase & 0x7) << 28;
         let prio_bits = (((prio as i32 + 8) as u64) & 0xF) << 24;
         phase_bits | prio_bits | (speed_bits << 1) | ((tie_bit & 1) as u64)
+    }
+
+    /// Compute the exact 64-bit Castle turn-order sort key using non-truncated
+    /// `x3360` speed (`Probe 5B/8E/9B/12H`) and 2-bit independent Quick Claw.
+    #[inline(always)]
+    pub fn action_sort_key_exact(
+        &self,
+        table: &MatchTable,
+        side: usize,
+        action_code: u8,
+        tie_bit: u8,
+    ) -> u64 {
+        let fs = self.is_forced_struggle(table, side);
+        self.action_sort_key_exact_with_struggle(table, side, action_code, tie_bit, fs)
     }
 
     /// Resolve effective move slot for `side` given `action_code` (`0..4`), honoring
@@ -5122,12 +5433,22 @@ impl CompactBattle {
         self.triple_kick_mult = 0;
         self.reserved_castle[2] &= !0x0C;
         // Preserve Perish Song user bits (bits 2..3) only while Perish Song is active.
-        let any_perish = self.mons.iter().any(|m| (m.vol_flags & vol_bit::PERISH_SONG) != 0);
-        self.turn_extra_flags = if any_perish {
-            self.turn_extra_flags & 0x0C
+        if (self.turn_extra_flags & 0x0C) != 0 {
+            let mut any_perish = false;
+            for i in 0..6usize {
+                if (self.mons[i].vol_flags & vol_bit::PERISH_SONG) != 0 {
+                    any_perish = true;
+                    break;
+                }
+            }
+            self.turn_extra_flags = if any_perish {
+                self.turn_extra_flags & 0x0C
+            } else {
+                0
+            };
         } else {
-            0
-        };
+            self.turn_extra_flags = 0;
+        }
 
         // Clear single-turn Protect/Endure/Flinch/Rage-armed flags at start of turn,
         // and trigger lead Berserk Gene if not already consumed at battle start.
@@ -5135,7 +5456,9 @@ impl CompactBattle {
             let idx = side * 3 + self.sides[side].active_idx as usize;
             self.mons[idx].vol_flags &= !(vol_bit::PROTECT | vol_bit::ENDURE | vol_bit::FLINCH);
             self.mons[idx].ext_flags &= !ext_vol_bit::RAGE_ARMED;
-            self.trigger_berserk_gene(table, side, &mut rng);
+            if (table.match_item_mask & MATCH_ITEM_BERSERK_GENE) != 0 {
+                self.trigger_berserk_gene(table, side, &mut rng);
+            }
         }
 
         // Snapshot start-of-turn Struggle state so mid-turn Disable aborts the queued move
@@ -5147,8 +5470,20 @@ impl CompactBattle {
 
         // Stage 0: Turn-order comparison (exact non-truncated speed in Castle, branchless u32 in PS).
         let (first, second) = if is_castle {
-            let k0 = self.action_sort_key_exact(table, 0, actions[0], 0);
-            let k1 = self.action_sort_key_exact(table, 1, actions[1], 1);
+            let k0 = self.action_sort_key_exact_with_struggle(
+                table,
+                0,
+                actions[0],
+                0,
+                forced_struggle[0],
+            );
+            let k1 = self.action_sort_key_exact_with_struggle(
+                table,
+                1,
+                actions[1],
+                1,
+                forced_struggle[1],
+            );
             if (k0 >> 1) == (k1 >> 1) {
                 let f = (rng.random(2) == 1) as usize;
                 (f, f ^ 1)
@@ -5157,8 +5492,10 @@ impl CompactBattle {
                 (f, f ^ 1)
             }
         } else {
-            let k0 = self.action_sort_key(table, 0, actions[0], 0);
-            let k1 = self.action_sort_key(table, 1, actions[1], 1);
+            let k0 =
+                self.action_sort_key_with_struggle(table, 0, actions[0], 0, forced_struggle[0]);
+            let k1 =
+                self.action_sort_key_with_struggle(table, 1, actions[1], 1, forced_struggle[1]);
             if k0.ties_without_rng(k1) {
                 let f = (rng.random(2) == 1) as usize;
                 (f, f ^ 1)
@@ -5322,7 +5659,6 @@ impl CompactBattle {
         if self.outcome == 0 && self.sides[0].request == 1 && self.sides[1].request == 1 {
             self.sides[0].side_flags |= 0x08;
             self.exec_residuals(table, &mut rng);
-            self.check_faints(table, &mut rng);
             if self.outcome == 0 && self.sides[0].request == 1 && self.sides[1].request == 1 {
                 self.sides[0].side_flags &= !0x08;
                 self.finish_turn_advance(table, &mut rng);
@@ -5341,12 +5677,22 @@ impl CompactBattle {
         self.speed_order = 0;
         self.triple_kick_mult = 0;
         self.bp_switch_flags &= 0x03;
-        let any_perish = self.mons.iter().any(|m| (m.vol_flags & vol_bit::PERISH_SONG) != 0);
-        self.turn_extra_flags = if any_perish {
-            self.turn_extra_flags & 0x0C
+        if (self.turn_extra_flags & 0x0C) != 0 {
+            let mut any_perish = false;
+            for i in 0..6usize {
+                if (self.mons[i].vol_flags & vol_bit::PERISH_SONG) != 0 {
+                    any_perish = true;
+                    break;
+                }
+            }
+            self.turn_extra_flags = if any_perish {
+                self.turn_extra_flags & 0x0C
+            } else {
+                0
+            };
         } else {
-            0
-        };
+            self.turn_extra_flags = 0;
+        }
     }
 
     /// Judge a Castle `L_TURN` timeout (`Probe 12A1-12A3`):
@@ -5386,12 +5732,15 @@ impl CompactBattle {
 
     #[inline(always)]
     fn clear_stale_perish_bits(&mut self) {
-        let any_perish = (0..6usize).any(|i| {
-            self.mons[i].hp() > 0 && (self.mons[i].vol_flags & vol_bit::PERISH_SONG) != 0
-        });
-        if !any_perish {
-            self.turn_extra_flags &= !0x0C;
+        if (self.turn_extra_flags & 0x0C) == 0 {
+            return;
         }
+        for i in 0..6usize {
+            if self.mons[i].hp() > 0 && (self.mons[i].vol_flags & vol_bit::PERISH_SONG) != 0 {
+                return;
+            }
+        }
+        self.turn_extra_flags &= !0x0C;
     }
 
     #[inline(always)]
@@ -5459,6 +5808,9 @@ impl CompactBattle {
     /// Trigger Berserk Gene on `side`'s active mon (+2 Atk, Confusion regardless of Safeguard, consume item).
     #[inline]
     fn trigger_berserk_gene(&mut self, table: &MatchTable, side: usize, rng: &mut Prng) {
+        if (table.match_item_mask & MATCH_ITEM_BERSERK_GENE) == 0 {
+            return;
+        }
         let idx = side * 3 + (self.sides[side].active_idx.min(2) as usize);
         if self.mons[idx].hp() <= 0 || self.mons[idx].item == 0 {
             return;
@@ -5752,13 +6104,13 @@ impl CompactBattle {
         &self,
         table: &MatchTable,
         att_idx: usize,
+        att_item: &CompactItemSpec,
         mspec: &CompactMoveSpec,
         rng: &mut Prng,
     ) -> bool {
         if mspec.special_kind == SpecialMoveKind::FlailReversal {
             return false;
         }
-        let att_item = table.item_spec(self.mons[att_idx].item);
         let spec = &table.mons[att_idx];
         let mut c_stage = mspec.crit_ratio as usize;
         if att_item.is_scope_lens {
@@ -5906,8 +6258,9 @@ impl CompactBattle {
                 move_slot = enc_slot;
             }
         }
-        let mut mspec = if is_struggle {
-            CompactMoveSpec {
+        let struggle_spec;
+        let mut mspec: &CompactMoveSpec = if is_struggle {
+            struggle_spec = CompactMoveSpec {
                 // Castle #42: Struggle gets Normal STAB (1.5x) & Pink Bow (1.1x) while still hitting neutrally.
                 move_type: if is_castle { table.normal_type } else { NO_TYPE_ID },
                 base_power: 50,
@@ -5922,9 +6275,10 @@ impl CompactBattle {
                 sec_boost: (NO_STAT_IDX, 0),
                 boosts: [(NO_STAT_IDX, 0); 3],
                 ..CompactMoveSpec::default()
-            }
+            };
+            &struggle_spec
         } else if move_slot < num_moves {
-            table.move_specs[att_idx][move_slot]
+            &table.move_specs[att_idx][move_slot]
         } else {
             self.mons[att_idx].vol_flags &= !vol_bit::DESTINY_BOND;
             self.exec_after_move_self(table, side);
@@ -5934,6 +6288,7 @@ impl CompactBattle {
         // Castle #36②: if the chosen move was drained to 0 PP (e.g. by faster Spite),
         // Mystery Berry triggers right before BeforeMove / PP deduction (with no maxpp clamp).
         if is_castle
+            && (table.match_item_mask & MATCH_ITEM_MYSTERY_BERRY) != 0
             && !is_struggle
             && !is_locked_cont
             && move_slot < num_moves
@@ -6122,6 +6477,7 @@ impl CompactBattle {
             self.mons[att_idx].set_last_move_slot(move_slot as u8);
             // PS Mystery Berry `onUpdate`: immediately restores +5 PP clamped to maxpp on reaching 0 PP.
             if !is_castle
+                && (table.match_item_mask & MATCH_ITEM_MYSTERY_BERRY) != 0
                 && self.mons[att_idx].pp[move_slot] == 0
                 && table.item_spec(self.mons[att_idx].item).is_mystery_berry
             {
@@ -6160,7 +6516,7 @@ impl CompactBattle {
                 return;
             }
             let picked = candidates[rng.random(n_cand as u32) as usize];
-            mspec = table.move_specs[att_idx][picked];
+            mspec = &table.move_specs[att_idx][picked];
             called_by_sleeptalk = true;
         }
 
@@ -6606,27 +6962,32 @@ impl CompactBattle {
                 };
                 if has_lock_on || thunder_rain {
                     true
-                } else if is_castle {
-                    let thresh = lookup_accuracy_threshold_castle(
-                        eff_base_acc,
-                        self.mons[att_idx].boosts[5],
-                        self.mons[def_idx].boosts[6],
-                        mspec.ignore_accuracy,
-                        mspec.ignore_evasion,
-                        def_foresight,
-                        table.item_spec(self.mons[def_idx].item).is_brightpowder,
-                    );
-                    thresh == 255 || rng.random_chance(thresh as u32, 256)
                 } else {
-                    let thresh = lookup_accuracy_threshold(
-                        eff_base_acc,
-                        self.mons[att_idx].boosts[5],
-                        self.mons[def_idx].boosts[6],
-                        mspec.ignore_accuracy,
-                        mspec.ignore_evasion,
-                        mspec.ignore_positive_evasion | def_foresight,
-                        table.item_spec(self.mons[def_idx].item).is_brightpowder,
-                    );
+                    let def_bp = (table.match_item_mask & MATCH_ITEM_BRIGHTPOWDER) != 0
+                        && table.item_spec(self.mons[def_idx].item).is_brightpowder;
+                    let thresh = if is_castle {
+                        lookup_accuracy_threshold_castle_with_lut(
+                            table.acc_lut,
+                            eff_base_acc,
+                            self.mons[att_idx].boosts[5],
+                            self.mons[def_idx].boosts[6],
+                            mspec.ignore_accuracy,
+                            mspec.ignore_evasion,
+                            def_foresight,
+                            def_bp,
+                        )
+                    } else {
+                        lookup_accuracy_threshold_with_lut(
+                            table.acc_lut,
+                            eff_base_acc,
+                            self.mons[att_idx].boosts[5],
+                            self.mons[def_idx].boosts[6],
+                            mspec.ignore_accuracy,
+                            mspec.ignore_evasion,
+                            mspec.ignore_positive_evasion | def_foresight,
+                            def_bp,
+                        )
+                    };
                     thresh == 255 || rng.random_chance(thresh as u32, 256)
                 }
             };
@@ -6704,7 +7065,8 @@ impl CompactBattle {
                 return;
             }
             let def_endure = (self.mons[def_idx].vol_flags & vol_bit::ENDURE) != 0 && !def_had_sub;
-            let def_has_focus_band = table.item_spec(self.mons[def_idx].item).is_focus_band;
+            let def_has_focus_band = (table.match_item_mask & MATCH_ITEM_FOCUS_BAND) != 0
+                && table.item_spec(self.mons[def_idx].item).is_focus_band;
             let att_item = table.item_spec(self.mons[att_idx].item);
             let mut dealt = 0i16;
             let mut main_dealt = 0i16;
@@ -6920,7 +7282,7 @@ impl CompactBattle {
                         def_foresight,
                     );
                     if !is_immune {
-                        let is_crit = self.roll_crit_hit(table, att_idx, &mspec, rng);
+                        let is_crit = self.roll_crit_hit(table, att_idx, att_item, mspec, rng);
                         let ignore_boosts = is_crit
                             && self.mons[att_idx].boosts[stat_idx::ATK]
                                 <= self.mons[def_idx].boosts[stat_idx::DEF];
@@ -7086,7 +7448,7 @@ impl CompactBattle {
                     if !eligible {
                         continue;
                     }
-                    let is_crit = self.roll_crit_hit(table, att_idx, &mspec, rng);
+                    let is_crit = self.roll_crit_hit(table, att_idx, att_item, mspec, rng);
                     let ally_lvl = table.mons[ally_idx].level as i32;
                     let ally_atk = table.mons[ally_idx].base_atk.max(1) as i32;
                     let mut base = if is_castle {
@@ -7187,7 +7549,7 @@ impl CompactBattle {
                         if self.mons[def_idx].hp() <= 0 {
                             break;
                         }
-                        let is_crit = self.roll_crit_hit(table, att_idx, &mspec, rng);
+                        let is_crit = self.roll_crit_hit(table, att_idx, att_item, mspec, rng);
                         let ignore_boosts = is_crit
                             && self.mons[att_idx].boosts[stat_idx::ATK]
                                 <= self.mons[def_idx].boosts[stat_idx::DEF];
@@ -7438,7 +7800,7 @@ impl CompactBattle {
                         if self.mons[def_idx].hp() <= 0 {
                             break;
                         }
-                        let is_crit = self.roll_crit_hit(table, att_idx, &mspec, rng);
+                        let is_crit = self.roll_crit_hit(table, att_idx, att_item, mspec, rng);
                         let ignore_boosts = is_crit
                             & (self.mons[att_idx].boosts[atk_stat]
                                 <= self.mons[def_idx].boosts[def_stat]);
@@ -7924,9 +8286,8 @@ impl CompactBattle {
     }
 
     /// Gen 2 `onAfterMoveSelf` slip damage (Burn, Poison, Toxic, Leech Seed, Castle Partial Trap, Nightmare, Curse).
-    #[inline]
+    #[inline(always)]
     fn exec_after_move_self(&mut self, table: &MatchTable, side: usize) {
-        let is_castle = table.ruleset.is_castle();
         let foe_side = side ^ 1;
         let idx = side * 3 + self.sides[side].active_idx as usize;
         let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
@@ -7936,6 +8297,23 @@ impl CompactBattle {
         if self.mons[idx].hp() <= 0 || self.mons[foe_idx].hp() <= 0 {
             return;
         }
+        let m = &self.mons[idx];
+        let st = m.status_raw();
+        let has_slip_status =
+            st == Status::Brn as u8 || st == Status::Psn as u8 || st == Status::Tox as u8;
+        let has_slip_vol = (m.vol_flags & (vol_bit::LEECH_SEED | vol_bit::NIGHTMARE | vol_bit::CURSE))
+            != 0
+            || (table.ruleset.is_castle() && m.partially_trapped());
+        if !has_slip_status && !has_slip_vol {
+            return;
+        }
+        self.exec_after_move_self_slow(table, idx, foe_idx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_after_move_self_slow(&mut self, table: &MatchTable, idx: usize, foe_idx: usize) {
+        let is_castle = table.ruleset.is_castle();
         let st = self.mons[idx].status_raw();
         if st == Status::Brn as u8 || st == Status::Psn as u8 {
             let cnt = self.mons[idx].status_counter();
@@ -8082,57 +8460,87 @@ impl CompactBattle {
     }
 
     /// PS single-status berries (`onUpdate` immediate trigger: Ice=Brn, Bitter=Conf, PrzCure=Par, PsnCure=Psn/Tox, Burnt=Frz).
-    #[inline]
+    #[inline(always)]
     fn check_single_status_berry_ps(&mut self, table: &MatchTable, side: usize) {
-        let idx = side * 3 + self.sides[side].active_idx as usize;
-        let mon = &mut self.mons[idx];
-        if mon.hp() <= 0 || mon.item == 0 {
+        if (table.match_item_mask & MATCH_ITEM_STATUS_BERRY) == 0 {
             return;
         }
-        let ispec = table.item_spec(mon.item);
+        let idx = side * 3 + self.sides[side].active_idx as usize;
+        let mon = &self.mons[idx];
+        if mon.hp() <= 0
+            || mon.item == 0
+            || (mon.status_raw() == 0 && (mon.vol_flags & vol_bit::CONFUSION) == 0)
+        {
+            return;
+        }
+        self.check_single_status_berry_ps_slow(table, idx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_single_status_berry_ps_slow(&mut self, table: &MatchTable, idx: usize) {
+        let mon = &mut self.mons[idx];
         let st = mon.status_raw();
+        let has_conf = (mon.vol_flags & vol_bit::CONFUSION) != 0;
+        let active_mask =
+            (if st != 0 { 1u8 << st } else { 0u8 }) | (if has_conf { 1u8 << 7 } else { 0u8 });
+        let ispec = table.item_spec(mon.item);
+        if (ispec.single_status_cure_mask_ps & active_mask) == 0 {
+            return;
+        }
         let prev_res = if st != Status::Slp as u8 && (mon.status_counter() & 0x10) != 0 {
             mon.status_counter()
         } else {
             0
         };
-        if ispec.is_ice_berry && st == Status::Brn as u8 {
-            mon.set_status(Status::None as u8, prev_res);
-            mon.vol_flags &= !vol_bit::BRN_ATK_DROP;
-            mon.item = 0;
-        } else if ispec.is_bitter_berry && (mon.vol_flags & vol_bit::CONFUSION) != 0 {
+        if ispec.is_bitter_berry {
             mon.vol_flags &= !vol_bit::CONFUSION;
             mon.timers[timer_idx::CONFUSION] = 0;
-            mon.item = 0;
-        } else if ispec.is_przcure_berry && st == Status::Par as u8 {
+        } else {
             mon.set_status(Status::None as u8, prev_res);
-            mon.vol_flags &= !vol_bit::PAR_SPEED_DROP;
-            mon.item = 0;
-        } else if ispec.is_psncure_berry && (st == Status::Psn as u8 || st == Status::Tox as u8) {
-            mon.set_status(Status::None as u8, prev_res);
-            mon.item = 0;
-        } else if ispec.is_burnt_berry && st == Status::Frz as u8 {
-            mon.set_status(Status::None as u8, prev_res);
-            mon.item = 0;
+            if ispec.is_ice_berry {
+                mon.vol_flags &= !vol_bit::BRN_ATK_DROP;
+            } else if ispec.is_przcure_berry {
+                mon.vol_flags &= !vol_bit::PAR_SPEED_DROP;
+            }
         }
+        mon.item = 0;
     }
 
     /// Gen 2 PS Mint Berry / Miracle Berry activation (`onBeforeMove` priority 11 + `onResidual` order 5)
-    /// plus single-status berries.
-    #[inline]
+    /// plus single-status berries (single `item_spec` lookup).
+    #[inline(always)]
     fn check_status_berry_trigger(&mut self, table: &MatchTable, side: usize) {
-        let idx = side * 3 + self.sides[side].active_idx as usize;
-        let mon = &mut self.mons[idx];
-        if mon.hp() <= 0 || mon.item == 0 {
+        if (table.match_item_mask & MATCH_ITEM_STATUS_BERRY) == 0 {
             return;
         }
-        let ispec = table.item_spec(mon.item);
+        let idx = side * 3 + self.sides[side].active_idx as usize;
+        let mon = &self.mons[idx];
+        if mon.hp() <= 0
+            || mon.item == 0
+            || (mon.status_raw() == 0 && (mon.vol_flags & vol_bit::CONFUSION) == 0)
+        {
+            return;
+        }
+        self.check_status_berry_trigger_slow(table, idx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_status_berry_trigger_slow(&mut self, table: &MatchTable, idx: usize) {
+        let mon = &mut self.mons[idx];
         let st = mon.status_raw();
-        if ispec.is_mintberry && st == Status::Slp as u8 {
+        let has_conf = (mon.vol_flags & vol_bit::CONFUSION) != 0;
+        let active_mask =
+            (if st != 0 { 1u8 << st } else { 0u8 }) | (if has_conf { 1u8 << 7 } else { 0u8 });
+        let ispec = table.item_spec(mon.item);
+        if (ispec.status_cure_mask_ps & active_mask) == 0 {
+            return;
+        }
+        if ispec.is_mintberry {
             mon.set_status(Status::None as u8, 0);
             mon.vol_flags &= !vol_bit::NIGHTMARE;
-            mon.item = 0;
-        } else if ispec.is_miracleberry && (st != 0 || (mon.vol_flags & vol_bit::CONFUSION) != 0) {
+        } else if ispec.is_miracleberry {
             let prev_res = if st != Status::Slp as u8 && (mon.status_counter() & 0x10) != 0 {
                 mon.status_counter()
             } else {
@@ -8144,31 +8552,61 @@ impl CompactBattle {
                 | vol_bit::BRN_ATK_DROP
                 | vol_bit::NIGHTMARE);
             mon.timers[timer_idx::CONFUSION] = 0;
-            mon.item = 0;
+        } else if ispec.is_bitter_berry {
+            mon.vol_flags &= !vol_bit::CONFUSION;
+            mon.timers[timer_idx::CONFUSION] = 0;
         } else {
-            self.check_single_status_berry_ps(table, side);
+            let prev_res = if st != Status::Slp as u8 && (mon.status_counter() & 0x10) != 0 {
+                mon.status_counter()
+            } else {
+                0
+            };
+            mon.set_status(Status::None as u8, prev_res);
+            if ispec.is_ice_berry {
+                mon.vol_flags &= !vol_bit::BRN_ATK_DROP;
+            } else if ispec.is_przcure_berry {
+                mon.vol_flags &= !vol_bit::PAR_SPEED_DROP;
+            }
         }
+        mon.item = 0;
     }
 
     /// Castle PBS status berry activation (spec #13, #32, #33):
     /// - `Ice Berry` (ID 81) cures Burn AND Confusion (`Probe 6`); `Bitter Berry` (ID 84) is inert!
     /// - `Miracle Berry` curing Sleep with `Nightmare` active leaves `MIRACLE_NIGHTMARE` ticking (`Probe 11B`)!
-    #[inline]
+    #[inline(always)]
     fn check_status_berry_castle(&mut self, table: &MatchTable, side: usize) {
-        let idx = side * 3 + self.sides[side].active_idx as usize;
-        let mon = &mut self.mons[idx];
-        if mon.hp() <= 0 || mon.item == 0 {
+        if (table.match_item_mask & MATCH_ITEM_STATUS_BERRY) == 0 {
             return;
         }
-        let ispec = table.item_spec(mon.item);
+        let idx = side * 3 + self.sides[side].active_idx as usize;
+        let mon = &self.mons[idx];
+        if mon.hp() <= 0
+            || mon.item == 0
+            || (mon.status_raw() == 0 && (mon.vol_flags & vol_bit::CONFUSION) == 0)
+        {
+            return;
+        }
+        self.check_status_berry_castle_slow(table, idx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_status_berry_castle_slow(&mut self, table: &MatchTable, idx: usize) {
+        let mon = &mut self.mons[idx];
         let st = mon.status_raw();
         let has_conf = (mon.vol_flags & vol_bit::CONFUSION) != 0;
-        if ispec.is_mintberry && st == Status::Slp as u8 {
+        let active_mask =
+            (if st != 0 { 1u8 << st } else { 0u8 }) | (if has_conf { 1u8 << 7 } else { 0u8 });
+        let ispec = table.item_spec(mon.item);
+        if (ispec.status_cure_mask_castle & active_mask) == 0 {
+            return;
+        }
+        if ispec.is_mintberry {
             mon.set_status(Status::None as u8, 0);
             mon.vol_flags &= !vol_bit::NIGHTMARE;
             mon.ext_flags &= !ext_vol_bit::MIRACLE_NIGHTMARE;
-            mon.item = 0;
-        } else if ispec.is_miracleberry && (st != 0 || has_conf) {
+        } else if ispec.is_miracleberry {
             let was_asleep_nightmare =
                 st == Status::Slp as u8 && (mon.vol_flags & vol_bit::NIGHTMARE) != 0;
             mon.set_status(Status::None as u8, 0);
@@ -8178,8 +8616,7 @@ impl CompactBattle {
                 mon.ext_flags |= ext_vol_bit::MIRACLE_NIGHTMARE;
             }
             mon.timers[timer_idx::CONFUSION] = 0;
-            mon.item = 0;
-        } else if ispec.is_ice_berry && (st == Status::Brn as u8 || has_conf) {
+        } else if ispec.is_ice_berry {
             // Castle #33 (`Probe 6`): Ice Berry (81) cures Burn AND Confusion!
             if st == Status::Brn as u8 {
                 mon.set_status(Status::None as u8, 0);
@@ -8189,19 +8626,13 @@ impl CompactBattle {
                 mon.vol_flags &= !vol_bit::CONFUSION;
                 mon.timers[timer_idx::CONFUSION] = 0;
             }
-            mon.item = 0;
-        } else if ispec.is_przcure_berry && st == Status::Par as u8 {
+        } else {
             mon.set_status(Status::None as u8, 0);
-            mon.vol_flags &= !vol_bit::PAR_SPEED_DROP;
-            mon.item = 0;
-        } else if ispec.is_psncure_berry && (st == Status::Psn as u8 || st == Status::Tox as u8) {
-            mon.set_status(Status::None as u8, 0);
-            mon.item = 0;
-        } else if ispec.is_burnt_berry && st == Status::Frz as u8 {
-            mon.set_status(Status::None as u8, 0);
-            mon.item = 0;
+            if ispec.is_przcure_berry {
+                mon.vol_flags &= !vol_bit::PAR_SPEED_DROP;
+            }
         }
-        // Note: `is_bitter_berry` (ID 84) is completely inert in Castle PBS!
+        mon.item = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8755,23 +9186,30 @@ impl CompactBattle {
     /// 6. Disable / Encore countdown & Stall reset (`1P -> 2P`)
     #[inline]
     fn exec_residuals_castle(&mut self, table: &MatchTable, rng: &mut Prng) {
+        let mut any_eot_ko = false;
         // 1. Future Sight (1P -> 2P; check faint after each side matching `Battle::castle_residual`)
-        for side in 0..2usize {
-            if self.future_sight_turns[side] > 0 {
-                self.future_sight_turns[side] -= 1;
-                if self.future_sight_turns[side] == 0 {
-                    self.resolve_future_sight_side(table, side, rng);
-                    let a0 = self.sides[0].alive_mask;
-                    let a1 = self.sides[1].alive_mask;
-                    if a0 == 0 && a1 == 0 {
-                        self.finish_outcome(3);
-                        return;
-                    } else if a0 == 0 {
-                        self.finish_outcome(2);
-                        return;
-                    } else if a1 == 0 {
-                        self.finish_outcome(1);
-                        return;
+        if (self.future_sight_turns[0] | self.future_sight_turns[1]) != 0 {
+            for side in 0..2usize {
+                if self.future_sight_turns[side] > 0 {
+                    self.future_sight_turns[side] -= 1;
+                    if self.future_sight_turns[side] == 0 {
+                        self.resolve_future_sight_side(table, side, rng);
+                        let p_idx = self.sides[side].active_idx as usize;
+                        if self.mons[side * 3 + p_idx].hp() <= 0 {
+                            any_eot_ko = true;
+                        }
+                        let a0 = self.sides[0].alive_mask;
+                        let a1 = self.sides[1].alive_mask;
+                        if a0 == 0 && a1 == 0 {
+                            self.finish_outcome(3);
+                            return;
+                        } else if a0 == 0 {
+                            self.finish_outcome(2);
+                            return;
+                        } else if a1 == 0 {
+                            self.finish_outcome(1);
+                            return;
+                        }
                     }
                 }
             }
@@ -8800,6 +9238,7 @@ impl CompactBattle {
                         let sand_dmg = table.mons[idx].quantum_1_8;
                         self.mons[idx].apply_damage_branchless(sand_dmg, true);
                         if self.mons[idx].hp() <= 0 {
+                            any_eot_ko = true;
                             self.sides[side].alive_mask &= !(1 << p_idx);
                             let foe_side = side ^ 1;
                             let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
@@ -8827,25 +9266,29 @@ impl CompactBattle {
         }
 
         // 4. Perish Song (1P -> 2P, Castle #7 `Probe 12I`)
-        for side in 0..2usize {
-            let p_idx = self.sides[side].active_idx as usize;
-            let idx = side * 3 + p_idx;
-            if self.mons[idx].hp() > 0 && (self.mons[idx].vol_flags & vol_bit::PERISH_SONG) != 0 {
-                let rem = self.mons[idx].perish_turns().saturating_sub(1);
-                self.mons[idx].set_perish_turns(rem);
-                if rem == 0 {
-                    self.mons[idx].mark_fainted();
-                    self.sides[side].alive_mask &= !(1 << p_idx);
-                    let foe_side = side ^ 1;
-                    let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
-                    self.mons[foe_idx].vol_flags &=
-                        !(vol_bit::TRAPPED_OR_LOCKED | vol_bit::FORESIGHT);
-                    self.mons[foe_idx].set_partially_trapped(false);
-                    self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
+        let i0 = self.sides[0].active_idx as usize;
+        let i1 = 3 + self.sides[1].active_idx as usize;
+        if ((self.mons[i0].vol_flags | self.mons[i1].vol_flags) & vol_bit::PERISH_SONG) != 0 {
+            for side in 0..2usize {
+                let p_idx = self.sides[side].active_idx as usize;
+                let idx = side * 3 + p_idx;
+                if self.mons[idx].hp() > 0 && (self.mons[idx].vol_flags & vol_bit::PERISH_SONG) != 0
+                {
+                    let rem = self.mons[idx].perish_turns().saturating_sub(1);
+                    self.mons[idx].set_perish_turns(rem);
+                    if rem == 0 {
+                        any_eot_ko = true;
+                        self.mons[idx].mark_fainted();
+                        self.sides[side].alive_mask &= !(1 << p_idx);
+                        let foe_side = side ^ 1;
+                        let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
+                        self.mons[foe_idx].vol_flags &=
+                            !(vol_bit::TRAPPED_OR_LOCKED | vol_bit::FORESIGHT);
+                        self.mons[foe_idx].set_partially_trapped(false);
+                        self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
+                    }
                 }
             }
-        }
-        {
             let a0 = self.sides[0].alive_mask;
             let a1 = self.sides[1].alive_mask;
             if a0 == 0 && a1 == 0 {
@@ -8869,10 +9312,10 @@ impl CompactBattle {
                 self.finish_outcome(1);
                 return;
             }
+            self.clear_stale_perish_bits();
         }
-        self.clear_stale_perish_bits();
 
-        // 5. Per-side [Items -> Freeze natural thaw] loop (1P items -> 1P thaw -> 2P items -> 2P thaw, spec #6).
+        // 5 & 6. Per-side [Items (mutually exclusive) -> Freeze thaw -> Disable/Encore/Stall/FuryCutter] (1P then 2P).
         for side in 0..2usize {
             let p_idx = self.sides[side].active_idx as usize;
             let idx = side * 3 + p_idx;
@@ -8883,34 +9326,22 @@ impl CompactBattle {
             let item = self.mons[idx].item;
             if item != 0 {
                 let ispec = table.item_spec(item);
-                // Leftovers
-                if ispec.is_leftovers && self.mons[idx].hp() < spec.maxhp {
-                    self.mons[idx].hp_pool[0] =
-                        (self.mons[idx].hp() + spec.quantum_1_16).min(spec.maxhp);
-                }
-                // Healing berries: strict `hp < floor(maxhp / 2)` (spec #31, `Probe 9F` & `E_20261028`).
-                if self.mons[idx].item != 0 && self.mons[idx].hp() < spec.maxhp / 2 {
-                    let heal = if ispec.is_goldberry {
-                        30
-                    } else if ispec.is_berry_juice {
-                        20
-                    } else if ispec.is_berry {
-                        10
-                    } else {
-                        0
-                    };
-                    if heal > 0 {
-                        self.mons[idx].hp_pool[0] = (self.mons[idx].hp() + heal).min(spec.maxhp);
+                if ispec.is_leftovers {
+                    if self.mons[idx].hp() < spec.maxhp {
+                        self.mons[idx].hp_pool[0] =
+                            (self.mons[idx].hp() + spec.quantum_1_16).min(spec.maxhp);
+                    }
+                } else if ispec.heal_amount != 0 {
+                    // Healing berries: strict `hp < floor(maxhp / 2)` (spec #31, `Probe 9F` & `E_20261028`).
+                    if self.mons[idx].hp() < spec.maxhp / 2 {
+                        self.mons[idx].hp_pool[0] =
+                            (self.mons[idx].hp() + ispec.heal_amount as i16).min(spec.maxhp);
                         self.mons[idx].item = 0;
                     }
-                }
-                // Status berries (e.g., after second-mover Rest)
-                if self.mons[idx].item != 0 {
+                } else if ispec.status_cure_mask_castle != 0 {
                     self.check_status_berry_castle(table, side);
-                }
-                // Mystery Berry (spec #36, `Probe 9F`): scan slots 0..num_moves, +5 PP with NO maxpp clamp!
-                if self.mons[idx].item != 0 && table.item_spec(self.mons[idx].item).is_mystery_berry
-                {
+                } else if ispec.is_mystery_berry {
+                    // Mystery Berry (spec #36, `Probe 9F`): scan slots 0..num_moves, +5 PP with NO maxpp clamp!
                     let nm = spec.num_moves as usize;
                     if let Some(z_slot) = (0..nm).find(|&m| self.mons[idx].pp[m] == 0) {
                         self.mons[idx].pp[z_slot] = 5;
@@ -8919,23 +9350,12 @@ impl CompactBattle {
                 }
             }
             // Freeze natural thaw (25/256) immediately after this side's items.
-            if self.mons[idx].hp() > 0
-                && self.mons[idx].status_raw() == Status::Frz as u8
-                && rng.random_chance(25, 256)
-            {
+            if self.mons[idx].status_raw() == Status::Frz as u8 && rng.random_chance(25, 256) {
                 self.mons[idx].set_status(Status::None as u8, 0);
             }
-        }
-
-        // 6. Disable / Encore countdown & Stall reset (1P -> 2P).
-        for side in 0..2usize {
-            let p_idx = self.sides[side].active_idx as usize;
-            let idx = side * 3 + p_idx;
-            if self.mons[idx].hp() <= 0 {
-                continue;
-            }
-            let spec = &table.mons[idx];
-            if (self.mons[idx].vol_flags & vol_bit::DISABLE) != 0 {
+            // Step 6 (no RNG, per-side independent): Disable / Encore countdown & Stall/FuryCutter/flags reset.
+            let vf = self.mons[idx].vol_flags;
+            if (vf & vol_bit::DISABLE) != 0 {
                 let rem = self.mons[idx].timers[timer_idx::DISABLE].saturating_sub(1);
                 self.mons[idx].timers[timer_idx::DISABLE] = rem;
                 if rem == 0 {
@@ -8943,7 +9363,7 @@ impl CompactBattle {
                     self.mons[idx].set_disable_slot(0);
                 }
             }
-            if (self.mons[idx].vol_flags & vol_bit::ENCORE) != 0 {
+            if (vf & vol_bit::ENCORE) != 0 {
                 let enc_slot = self.mons[idx].encore_slot() as usize;
                 let rem = self.mons[idx].timers[timer_idx::ENCORE].saturating_sub(1);
                 self.mons[idx].timers[timer_idx::ENCORE] = rem;
@@ -8956,7 +9376,7 @@ impl CompactBattle {
                     self.mons[idx].set_encore_slot(0);
                 }
             }
-            if (self.mons[idx].vol_flags & (vol_bit::PROTECT | vol_bit::ENDURE)) == 0 {
+            if (vf & (vol_bit::PROTECT | vol_bit::ENDURE)) == 0 {
                 self.mons[idx].set_stall_counter_ext(0);
             }
             if (self.reserved_castle[2] & (1u8 << (2 + side))) == 0 {
@@ -8965,7 +9385,9 @@ impl CompactBattle {
             self.mons[idx].vol_flags &= !(vol_bit::PROTECT | vol_bit::ENDURE | vol_bit::FLINCH);
         }
 
-        self.check_faints(table, rng);
+        if any_eot_ko {
+            self.check_faints(table, rng);
+        }
     }
 
     /// Gen 2 end-of-turn `Residual`: dispatches to [`Self::exec_residuals_castle`] in Castle PBS mode
@@ -8984,17 +9406,22 @@ impl CompactBattle {
             (s0 < s1) as usize
         };
         let order = [first, first ^ 1];
+        let mut any_eot_ko = false;
 
         // Order 1: Future Sight strike (if active).
-        for &side in &order {
-            if self.future_sight_turns[side] > 0 {
-                self.future_sight_turns[side] -= 1;
-                if self.future_sight_turns[side] == 0 {
-                    self.resolve_future_sight_side(table, side, rng);
+        if (self.future_sight_turns[0] | self.future_sight_turns[1]) != 0 {
+            for &side in &order {
+                if self.future_sight_turns[side] > 0 {
+                    self.future_sight_turns[side] -= 1;
+                    if self.future_sight_turns[side] == 0 {
+                        self.resolve_future_sight_side(table, side, rng);
+                        let p_idx = self.sides[side].active_idx as usize;
+                        if self.mons[side * 3 + p_idx].hp() <= 0 {
+                            any_eot_ko = true;
+                        }
+                    }
                 }
             }
-        }
-        {
             let a0 = self.sides[0].alive_mask;
             let a1 = self.sides[1].alive_mask;
             if a0 == 0 && a1 == 0 {
@@ -9026,6 +9453,7 @@ impl CompactBattle {
                         let sand_dmg = table.mons[idx].quantum_1_8;
                         self.mons[idx].apply_damage_branchless(sand_dmg, true);
                         if self.mons[idx].hp() <= 0 {
+                            any_eot_ko = true;
                             self.sides[side].alive_mask &= !(1 << p_idx);
                             let foe_side = side ^ 1;
                             let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
@@ -9053,38 +9481,41 @@ impl CompactBattle {
         }
 
         // Order 3: PS Partial Trap (Wrap / Bind / Fire Spin / Clamp / Whirlpool) before Perish / Leftovers / Berries.
-        for &side in &order {
-            let p_idx = self.sides[side].active_idx as usize;
-            let idx = side * 3 + p_idx;
-            if self.mons[idx].hp() <= 0 {
-                continue;
-            }
-            if self.mons[idx].partially_trapped()
-                && self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] > 0
-            {
-                let spec = &table.mons[idx];
-                let foe_side = side ^ 1;
-                let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
-                if self.mons[foe_idx].hp() <= 0 {
-                    self.mons[idx].set_partially_trapped(false);
-                } else {
-                    let rem = self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS];
-                    if rem <= 1 {
+        let i0 = self.sides[0].active_idx as usize;
+        let i1 = 3 + self.sides[1].active_idx as usize;
+        if self.mons[i0].partially_trapped() || self.mons[i1].partially_trapped() {
+            for &side in &order {
+                let p_idx = self.sides[side].active_idx as usize;
+                let idx = side * 3 + p_idx;
+                if self.mons[idx].hp() <= 0 {
+                    continue;
+                }
+                if self.mons[idx].partially_trapped()
+                    && self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] > 0
+                {
+                    let spec = &table.mons[idx];
+                    let foe_side = side ^ 1;
+                    let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
+                    if self.mons[foe_idx].hp() <= 0 {
                         self.mons[idx].set_partially_trapped(false);
                     } else {
-                        self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] = rem - 1;
-                        self.mons[idx].apply_damage_branchless(spec.quantum_1_16, true);
-                        if self.mons[idx].hp() <= 0 {
-                            self.sides[side].alive_mask &= !(1 << p_idx);
-                            self.mons[foe_idx].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
-                            self.mons[foe_idx].set_partially_trapped(false);
-                            self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
+                        let rem = self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS];
+                        if rem <= 1 {
+                            self.mons[idx].set_partially_trapped(false);
+                        } else {
+                            self.mons[idx].ext_timers[ext_timer_idx::PARTIAL_TRAP_TURNS] = rem - 1;
+                            self.mons[idx].apply_damage_branchless(spec.quantum_1_16, true);
+                            if self.mons[idx].hp() <= 0 {
+                                any_eot_ko = true;
+                                self.sides[side].alive_mask &= !(1 << p_idx);
+                                self.mons[foe_idx].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
+                                self.mons[foe_idx].set_partially_trapped(false);
+                                self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
+                            }
                         }
                     }
                 }
             }
-        }
-        {
             let a0 = self.sides[0].alive_mask;
             let a1 = self.sides[1].alive_mask;
             if a0 == 0 && a1 == 0 {
@@ -9100,24 +9531,26 @@ impl CompactBattle {
         }
 
         // Order 4: Perish Song countdown (both sides resolve before faint batch, matching Battle::field_event).
-        for &side in &order {
-            let p_idx = self.sides[side].active_idx as usize;
-            let idx = side * 3 + p_idx;
-            if self.mons[idx].hp() > 0 && (self.mons[idx].vol_flags & vol_bit::PERISH_SONG) != 0 {
-                let rem = self.mons[idx].perish_turns().saturating_sub(1);
-                self.mons[idx].set_perish_turns(rem);
-                if rem == 0 {
-                    self.mons[idx].mark_fainted();
-                    self.sides[side].alive_mask &= !(1 << p_idx);
-                    let foe_side = side ^ 1;
-                    let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
-                    self.mons[foe_idx].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
-                    self.mons[foe_idx].set_partially_trapped(false);
-                    self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
+        if ((self.mons[i0].vol_flags | self.mons[i1].vol_flags) & vol_bit::PERISH_SONG) != 0 {
+            for &side in &order {
+                let p_idx = self.sides[side].active_idx as usize;
+                let idx = side * 3 + p_idx;
+                if self.mons[idx].hp() > 0 && (self.mons[idx].vol_flags & vol_bit::PERISH_SONG) != 0
+                {
+                    let rem = self.mons[idx].perish_turns().saturating_sub(1);
+                    self.mons[idx].set_perish_turns(rem);
+                    if rem == 0 {
+                        any_eot_ko = true;
+                        self.mons[idx].mark_fainted();
+                        self.sides[side].alive_mask &= !(1 << p_idx);
+                        let foe_side = side ^ 1;
+                        let foe_idx = foe_side * 3 + self.sides[foe_side].active_idx as usize;
+                        self.mons[foe_idx].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
+                        self.mons[foe_idx].set_partially_trapped(false);
+                        self.mons[foe_idx].ext_flags &= !ext_vol_bit::ATTRACT;
+                    }
                 }
             }
-        }
-        {
             let a0 = self.sides[0].alive_mask;
             let a1 = self.sides[1].alive_mask;
             if a0 == 0 && a1 == 0 {
@@ -9130,40 +9563,49 @@ impl CompactBattle {
                 self.finish_outcome(1);
                 return;
             }
+            self.clear_stale_perish_bits();
         }
-        self.clear_stale_perish_bits();
 
-        // Order 5: Leftovers and Mint/Miracle Berry in speed order.
+        // Order 5: Leftovers and Mint/Miracle/Status Berry in speed order (single item_spec lookup).
         for &side in &order {
             let p_idx = self.sides[side].active_idx as usize;
             let idx = side * 3 + p_idx;
             if self.mons[idx].hp() <= 0 {
                 continue;
             }
-            let spec = &table.mons[idx];
-            if table.item_spec(self.mons[idx].item).is_leftovers
-                && self.mons[idx].hp() < spec.maxhp
-            {
-                self.mons[idx].hp_pool[0] =
-                    (self.mons[idx].hp() + spec.quantum_1_16).min(spec.maxhp);
+            let item = self.mons[idx].item;
+            if item != 0 {
+                let ispec = table.item_spec(item);
+                if ispec.is_leftovers {
+                    let spec = &table.mons[idx];
+                    if self.mons[idx].hp() < spec.maxhp {
+                        self.mons[idx].hp_pool[0] =
+                            (self.mons[idx].hp() + spec.quantum_1_16).min(spec.maxhp);
+                    }
+                } else if ispec.status_cure_mask_ps != 0 {
+                    self.check_status_berry_trigger(table, side);
+                }
             }
-            self.check_status_berry_trigger(table, side);
         }
 
         // Order 7: Freeze 25/256 thaw in speed order.
-        for &side in &order {
-            let p_idx = self.sides[side].active_idx as usize;
-            let idx = side * 3 + p_idx;
-            if self.mons[idx].hp() > 0
-                && self.mons[idx].status_raw() == Status::Frz as u8
-                && rng.random_chance(25, 256)
-            {
-                let prev_res = if (self.mons[idx].status_counter() & 0x10) != 0 {
-                    self.mons[idx].status_counter()
-                } else {
-                    0
-                };
-                self.mons[idx].set_status(Status::None as u8, prev_res);
+        if self.mons[i0].status_raw() == Status::Frz as u8
+            || self.mons[i1].status_raw() == Status::Frz as u8
+        {
+            for &side in &order {
+                let p_idx = self.sides[side].active_idx as usize;
+                let idx = side * 3 + p_idx;
+                if self.mons[idx].hp() > 0
+                    && self.mons[idx].status_raw() == Status::Frz as u8
+                    && rng.random_chance(25, 256)
+                {
+                    let prev_res = if (self.mons[idx].status_counter() & 0x10) != 0 {
+                        self.mons[idx].status_counter()
+                    } else {
+                        0
+                    };
+                    self.mons[idx].set_status(Status::None as u8, prev_res);
+                }
             }
         }
 
@@ -9175,7 +9617,8 @@ impl CompactBattle {
                 self.sides[side].lightscreen_turns.saturating_sub(1);
         }
 
-        // Order 10: Healing berries (Gold Berry +30, Berry Juice +20, Berry +10), Disable countdown.
+        // Order 10 + 13+: Healing berries, Disable/Encore countdown, Outrage LockedMoveEnd, Lock-On, Fury Cutter & Stall reset.
+        let check_heal_berry = (table.match_item_mask & MATCH_ITEM_HEAL_BERRY) != 0;
         for &side in &order {
             let p_idx = self.sides[side].active_idx as usize;
             let idx = side * 3 + p_idx;
@@ -9183,23 +9626,17 @@ impl CompactBattle {
                 continue;
             }
             let spec = &table.mons[idx];
-            if self.mons[idx].item != 0 && self.mons[idx].hp() <= spec.maxhp / 2 {
-                let ispec = table.item_spec(self.mons[idx].item);
-                let heal = if ispec.is_goldberry {
-                    30
-                } else if ispec.is_berry_juice {
-                    20
-                } else if ispec.is_berry {
-                    10
-                } else {
-                    0
-                };
+            if check_heal_berry && self.mons[idx].item != 0 && self.mons[idx].hp() <= spec.maxhp / 2
+            {
+                let heal = table.item_spec(self.mons[idx].item).heal_amount;
                 if heal > 0 {
-                    self.mons[idx].hp_pool[0] = (self.mons[idx].hp() + heal).min(spec.maxhp);
+                    self.mons[idx].hp_pool[0] =
+                        (self.mons[idx].hp() + heal as i16).min(spec.maxhp);
                     self.mons[idx].item = 0;
                 }
             }
-            if (self.mons[idx].vol_flags & vol_bit::DISABLE) != 0 {
+            let vf = self.mons[idx].vol_flags;
+            if (vf & vol_bit::DISABLE) != 0 {
                 let rem = self.mons[idx].timers[timer_idx::DISABLE].saturating_sub(1);
                 self.mons[idx].timers[timer_idx::DISABLE] = rem;
                 if rem == 0 {
@@ -9207,17 +9644,7 @@ impl CompactBattle {
                     self.mons[idx].set_disable_slot(0);
                 }
             }
-        }
-
-        // Order 13+: Encore countdown, PS Outrage LockedMoveEnd confusion, PS Lock-On expiry, Fury Cutter & Stall reset.
-        for &side in &order {
-            let p_idx = self.sides[side].active_idx as usize;
-            let idx = side * 3 + p_idx;
-            if self.mons[idx].hp() <= 0 {
-                continue;
-            }
-            let spec = &table.mons[idx];
-            if (self.mons[idx].vol_flags & vol_bit::ENCORE) != 0 {
+            if (vf & vol_bit::ENCORE) != 0 {
                 let enc_slot = self.mons[idx].encore_slot() as usize;
                 let rem = self.mons[idx].timers[timer_idx::ENCORE].saturating_sub(1);
                 self.mons[idx].timers[timer_idx::ENCORE] = rem;
@@ -9230,7 +9657,8 @@ impl CompactBattle {
                     self.mons[idx].set_encore_slot(0);
                 }
             }
-            if (self.mons[idx].ext_flags & ext_vol_bit::LOCKED_OUTRAGE) != 0 {
+            let ef = self.mons[idx].ext_flags;
+            if (ef & ext_vol_bit::LOCKED_OUTRAGE) != 0 {
                 if self.mons[idx].status_raw() == Status::Slp as u8 {
                     // `LockedMoveResidual`: sleep silently strips `lockedmove` without confusion.
                     self.mons[idx].ext_flags &= !ext_vol_bit::LOCKED_OUTRAGE;
@@ -9255,14 +9683,14 @@ impl CompactBattle {
                     }
                 }
             }
-            if (self.mons[idx].ext_flags & ext_vol_bit::LOCK_ON) != 0 {
+            if (ef & ext_vol_bit::LOCK_ON) != 0 {
                 let rem = self.mons[idx].lock_on_turns().saturating_sub(1);
                 self.mons[idx].set_lock_on_turns(rem);
                 if rem == 0 {
                     self.mons[idx].ext_flags &= !ext_vol_bit::LOCK_ON;
                 }
             }
-            if (self.mons[idx].vol_flags & (vol_bit::PROTECT | vol_bit::ENDURE)) == 0 {
+            if (vf & (vol_bit::PROTECT | vol_bit::ENDURE)) == 0 {
                 self.mons[idx].set_stall_counter(0);
             }
             if (self.reserved_castle[2] & (1u8 << (2 + side))) == 0 {
@@ -9271,7 +9699,9 @@ impl CompactBattle {
             self.mons[idx].vol_flags &= !(vol_bit::PROTECT | vol_bit::ENDURE | vol_bit::FLINCH);
         }
 
-        self.check_faints(table, rng);
+        if any_eot_ko {
+            self.check_faints(table, rng);
+        }
     }
 
     /// Resolve a simultaneous dual replacement Spikes faint:
@@ -9298,6 +9728,26 @@ impl CompactBattle {
         if self.outcome != 0 {
             return;
         }
+        let p0 = self.sides[0].active_idx as usize;
+        let p1 = self.sides[1].active_idx as usize;
+        if self.mons[p0].hp() > 0
+            && self.mons[3 + p1].hp() > 0
+            && (self.sides[0].alive_mask & (1 << p0)) != 0
+            && (self.sides[1].alive_mask & (1 << p1)) != 0
+        {
+            self.clear_stale_perish_bits();
+            self.sides[0].last_move_selfko = u8::MAX;
+            self.sides[1].last_move_selfko = u8::MAX;
+            self.sides[0].request = 1;
+            self.sides[1].request = 1;
+            return;
+        }
+        self.check_faints_slow(table, rng);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_faints_slow(&mut self, table: &MatchTable, rng: &mut Prng) {
         for side in 0..2usize {
             let p_idx = self.sides[side].active_idx as usize;
             let m_idx = side * 3 + p_idx;
@@ -9514,7 +9964,6 @@ impl CompactBattle {
             if (self.sides[0].side_flags & 0x08) == 0 {
                 self.sides[0].side_flags |= 0x08;
                 self.exec_residuals(table, &mut rng);
-                self.check_faints(table, &mut rng);
             }
             if self.outcome == 0 && self.sides[0].request == 1 && self.sides[1].request == 1 {
                 self.sides[0].side_flags &= !0x08;
@@ -9566,7 +10015,7 @@ impl CompactBattle {
             out[0] = mon.locked_move_slot();
             return 1;
         }
-        let num_moves = table.mons[idx].num_moves as usize;
+        let num_moves = (table.mons[idx].num_moves as usize).min(4);
         let is_castle = table.ruleset.is_castle();
         if (mon.vol_flags & vol_bit::ENCORE) != 0 {
             let enc_slot = mon.encore_slot() as usize;
@@ -9577,6 +10026,22 @@ impl CompactBattle {
             if enc_usable {
                 out[0] = enc_slot as u8;
                 n = 1;
+            }
+        } else if num_moves == 4 && (mon.vol_flags & vol_bit::DISABLE) == 0 {
+            let pp4 = u32::from_ne_bytes(mon.pp);
+            if (pp4.wrapping_sub(0x0101_0101) & !pp4 & 0x8080_8080) == 0 {
+                out[0] = 0;
+                out[1] = 1;
+                out[2] = 2;
+                out[3] = 3;
+                n = 4;
+            } else {
+                for m in 0..4usize {
+                    if mon.pp[m] > 0 {
+                        out[n] = m as u8;
+                        n += 1;
+                    }
+                }
             }
         } else {
             for m in 0..num_moves {
@@ -9590,7 +10055,8 @@ impl CompactBattle {
             out[0] = 0; // Struggle fallback
             n = 1;
         }
-        if !mon.is_trapped() {
+        let bench_mask = side_st.alive_mask & !(1u8 << side_st.active_idx);
+        if bench_mask != 0 && !mon.is_trapped() {
             let order = self.party_order(side);
             for &slot in &order {
                 if slot != side_st.active_idx && (side_st.alive_mask & (1 << slot)) != 0 {

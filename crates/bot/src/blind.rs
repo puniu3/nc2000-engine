@@ -1282,7 +1282,7 @@ pub struct BlindSearch {
     table: FxHashMap<u64, usize>,
     /// Native 256-byte `CompactBattle` tree nodes and transposition table (in-battle fast path).
     compact_nodes: Vec<crate::smmcts::CompactNode>,
-    compact_table: FxHashMap<u64, usize>,
+    compact_table: crate::smmcts::CompactTt,
     /// Maps each battle root index in `nodes` that also backs a compact root in `compact_nodes`
     /// so `node_count()` never double-counts shared roots.
     compact_root_battle_nodes: FxHashMap<usize, usize>,
@@ -1518,7 +1518,7 @@ impl BlindSearch {
             nodes: Vec::new(),
             table: FxHashMap::default(),
             compact_nodes: Vec::new(),
-            compact_table: FxHashMap::default(),
+            compact_table: crate::smmcts::CompactTt::new(),
             compact_root_battle_nodes: FxHashMap::default(),
             done: 0,
             depth_sum: 0,
@@ -1654,15 +1654,9 @@ impl BlindSearch {
         }
         let omit_qc = self.base_idle || !cb.quick_claw_observable(&table);
         let c_key = cb.search_key(&table, self.cfg.hp_buckets, omit_qc);
-        let c_root = match self.compact_table.get(&c_key) {
-            Some(&i) => i,
-            None => {
-                let idx = self.compact_nodes.len();
-                self.compact_nodes.push(c_node);
-                self.compact_table.insert(c_key, idx);
-                idx
-            }
-        };
+        let c_root = self
+            .compact_table
+            .get_or_materialize(c_key, &mut self.compact_nodes, || c_node);
         self.compact_root_battle_nodes
             .entry(battle_root)
             .or_insert(c_root);

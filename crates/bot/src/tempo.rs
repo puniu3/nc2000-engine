@@ -12,7 +12,7 @@ use nc2000_engine::state::{stat_idx, Status};
 use crate::eval::{compact_turn_limit_outcome, EvalWeights};
 use crate::linear::DmgKernel1D;
 
-#[inline]
+#[inline(always)]
 pub(crate) fn effective_speed(cb: &CompactBattle, table: &MatchTable, side: usize, slot: usize) -> i32 {
     if table.ruleset.is_castle() {
         return cb.castle_speed_x3360(table, side, slot) as i32;
@@ -21,9 +21,13 @@ pub(crate) fn effective_speed(cb: &CompactBattle, table: &MatchTable, side: usiz
     let mon = &cb.mons[idx];
     let is_active = cb.sides[side].active_idx as usize == slot;
     // In PS, `exec_switch` clears `vol_flags = 0` on bench and re-attaches `PAR_SPEED_DROP` on switch-in.
-    if !is_active && mon.status_raw() == Status::Par as u8 {
+    if !is_active {
         let base = (table.mons[idx].stored_stats[stat_idx::SPE] as i32).max(1);
-        return (base / 4).max(1);
+        return if mon.status_raw() == Status::Par as u8 {
+            (base / 4).max(1)
+        } else {
+            base.min(999)
+        };
     }
     cb.mon_stat(table, side, slot, stat_idx::SPE, false, false)
 }
@@ -142,6 +146,49 @@ pub(crate) struct CachedMoveDmg {
     pub(crate) flags: u16,
 }
 
+/// Shared bitflags for `compact_az::extract_mon_roles` (precomputed per-move in `StaticMonCache`).
+pub(crate) mod value_role_bit {
+    pub const ST: u32 = 1 << 0;
+    pub const HB: u32 = 1 << 1;
+    pub const BOOM: u32 = 1 << 2;
+    pub const SETUP: u32 = 1 << 3;
+    pub const PHAZE: u32 = 1 << 4;
+    pub const TRUE_PHAZE: u32 = 1 << 5;
+    pub const DISRUPT: u32 = 1 << 6;
+    pub const CNT_PURS: u32 = 1 << 7;
+    pub const SPIKES: u32 = 1 << 8;
+    pub const SPIN: u32 = 1 << 9;
+    pub const BP: u32 = 1 << 10;
+    pub const SLEEP: u32 = 1 << 11;
+    pub const PAR_TOX: u32 = 1 << 12;
+    pub const DBOND: u32 = 1 << 13;
+    pub const LEECH_SEED: u32 = 1 << 14;
+    pub const ENDURE: u32 = 1 << 15;
+    pub const WEATHER_OR_SCREEN: u32 = 1 << 16;
+    pub const ANY_REC: u32 = 1 << 17;
+}
+
+/// Shared bitflags for `interior_policy::RichScratch::mon_traits` (precomputed per-move in `StaticMonCache`).
+pub(crate) mod policy_trait_bit {
+    pub const ML: u32 = 1 << 0;
+    pub const PS: u32 = 1 << 1;
+    pub const REV: u32 = 1 << 2;
+    pub const REC: u32 = 1 << 3;
+    pub const BOOM: u32 = 1 << 4;
+    pub const SUN_BEN: u32 = 1 << 5;
+    pub const RAIN_BEN: u32 = 1 << 6;
+    pub const PHAZE: u32 = 1 << 7;
+    pub const HAZE: u32 = 1 << 8;
+    pub const BP: u32 = 1 << 9;
+    pub const SLP_MV: u32 = 1 << 10;
+    pub const DBOND: u32 = 1 << 11;
+    pub const HB: u32 = 1 << 12;
+    pub const SPIN: u32 = 1 << 13;
+    pub const SETUP: u32 = 1 << 14;
+    pub const SLPTALK: u32 = 1 << 15;
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct StaticMonCache {
     pub(crate) half_heal_slot: u8,
@@ -168,6 +215,19 @@ pub(crate) struct StaticMonCache {
     pub(crate) sleep_mask: u8,
     pub(crate) toxic_mask: u8,
     pub(crate) twave_mask: u8,
+    pub(crate) atk_mask: u8,
+    pub(crate) rec_mask: u8,
+    pub(crate) half_heal_mask: u8,
+    pub(crate) rest_mask: u8,
+    pub(crate) full_pp_mask: u8,
+    pub(crate) sum_max_pp: u16,
+    pub(crate) inv_sum_max_pp: f32,
+    pub(crate) inv_max_pp: [f32; 4],
+    pub(crate) inv_maxhp_f32: f32,
+    pub(crate) move_value_roles: [u32; 4],
+    pub(crate) full_value_roles: u32,
+    pub(crate) move_policy_traits: [u32; 4],
+    pub(crate) full_policy_traits: u32,
     pub(crate) st_attack_rate: f64,
     pub(crate) inv_maxhp: f64,
     pub(crate) q16_frac: f64,
@@ -207,6 +267,19 @@ impl Default for StaticMonCache {
             sleep_mask: 0,
             toxic_mask: 0,
             twave_mask: 0,
+            atk_mask: 0,
+            rec_mask: 0,
+            half_heal_mask: 0,
+            rest_mask: 0,
+            full_pp_mask: 0,
+            sum_max_pp: 0,
+            inv_sum_max_pp: 0.0,
+            inv_max_pp: [1.0; 4],
+            inv_maxhp_f32: 1.0,
+            move_value_roles: [0; 4],
+            full_value_roles: 0,
+            move_policy_traits: [0; 4],
+            full_policy_traits: 0,
             st_attack_rate: 0.0,
             inv_maxhp: 1.0,
             q16_frac: 0.0625,
@@ -350,10 +423,65 @@ impl TempoMatchCache {
             let mut sleep_mask = 0u8;
             let mut toxic_mask = 0u8;
             let mut twave_mask = 0u8;
+            let mut atk_mask = 0u8;
+            let mut rec_mask = 0u8;
+            let mut half_heal_mask = 0u8;
+            let mut rest_mask = 0u8;
+            let mut sum_max_pp = 0u16;
+            let mut inv_max_pp = [1.0f32; 4];
+            let mut move_value_roles = [0u32; 4];
+            let mut move_policy_traits = [0u32; 4];
             let mut usable_st_attacks = 0usize;
+            let is_ghost = (table.mons[i].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
+            let elec_type = table.electric_type;
             for m in 0..n_moves {
-                clean_cb.mons[i].pp[m] = table.mons[i].max_pp[m].max(1);
+                let mpp = table.mons[i].max_pp[m].max(1);
+                clean_cb.mons[i].pp[m] = mpp;
+                sum_max_pp += u16::from(mpp);
+                inv_max_pp[m] = 1.0 / f32::from(mpp);
                 let ms = &table.move_specs[i][m];
+                let mut vr = 0u32;
+                let mut pt = 0u32;
+                if !ms.is_status && !ms.is_selfdestruct {
+                    atk_mask |= 1u8 << m;
+                } else if ms.is_rest
+                    || ms.is_half_heal
+                    || ms.special_kind == SpecialMoveKind::WeatherHeal
+                {
+                    rec_mask |= 1u8 << m;
+                }
+                if ms.is_half_heal || ms.special_kind == SpecialMoveKind::WeatherHeal {
+                    half_heal_mask |= 1u8 << m;
+                }
+                if ms.is_rest {
+                    rest_mask |= 1u8 << m;
+                }
+                if ms.is_selfdestruct {
+                    vr |= value_role_bit::BOOM;
+                    pt |= policy_trait_bit::BOOM;
+                }
+                if ms.is_rest || ms.is_half_heal || ms.special_kind == SpecialMoveKind::WeatherHeal
+                {
+                    pt |= policy_trait_bit::REC;
+                }
+                if ms.is_fire || ms.is_solarbeam || ms.special_kind == SpecialMoveKind::WeatherHeal
+                {
+                    pt |= policy_trait_bit::SUN_BEN;
+                }
+                if ms.is_water
+                    || (ms.move_type == elec_type && !ms.is_status && ms.base_acc_pct <= 75)
+                {
+                    pt |= policy_trait_bit::RAIN_BEN;
+                }
+                if ms.is_sleep_usable {
+                    pt |= policy_trait_bit::SLPTALK;
+                }
+                if matches!(
+                    ms.special_kind,
+                    SpecialMoveKind::Counter | SpecialMoveKind::MirrorCoat | SpecialMoveKind::Pursuit
+                ) {
+                    vr |= value_role_bit::CNT_PURS | value_role_bit::DISRUPT;
+                }
                 if ms.is_half_heal {
                     half_heal_slot = m as u8;
                     half_heal_is_weather = false;
@@ -365,47 +493,94 @@ impl TempoMatchCache {
                 if ms.is_rest {
                     rest_slot = m as u8;
                 }
-                if ms.special_kind == SpecialMoveKind::Phaze && phaze_slot == 0xFF {
-                    phaze_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::Phaze {
+                    if phaze_slot == 0xFF {
+                        phaze_slot = m as u8;
+                    }
+                    vr |= value_role_bit::PHAZE | value_role_bit::TRUE_PHAZE;
+                    pt |= policy_trait_bit::PHAZE;
                 }
-                if ms.special_kind == SpecialMoveKind::Haze && haze_slot == 0xFF {
-                    haze_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::Haze {
+                    if haze_slot == 0xFF {
+                        haze_slot = m as u8;
+                    }
+                    vr |= value_role_bit::PHAZE;
+                    pt |= policy_trait_bit::HAZE;
                 }
-                if ms.special_kind == SpecialMoveKind::BatonPass && bp_slot == 0xFF {
-                    bp_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::BatonPass {
+                    if bp_slot == 0xFF {
+                        bp_slot = m as u8;
+                    }
+                    vr |= value_role_bit::BP;
+                    pt |= policy_trait_bit::BP;
                 }
-                if ms.special_kind == SpecialMoveKind::PerishSong && perish_slot == 0xFF {
-                    perish_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::PerishSong {
+                    if perish_slot == 0xFF {
+                        perish_slot = m as u8;
+                    }
+                    vr |= value_role_bit::DISRUPT;
+                    pt |= policy_trait_bit::PS;
                 }
-                if ms.special_kind == SpecialMoveKind::DestinyBond && dbond_slot == 0xFF {
-                    dbond_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::DestinyBond {
+                    if dbond_slot == 0xFF {
+                        dbond_slot = m as u8;
+                    }
+                    vr |= value_role_bit::DBOND;
+                    pt |= policy_trait_bit::DBOND;
                 }
-                if ms.special_kind == SpecialMoveKind::Encore && encore_slot == 0xFF {
-                    encore_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::Encore {
+                    if encore_slot == 0xFF {
+                        encore_slot = m as u8;
+                    }
+                    vr |= value_role_bit::DISRUPT;
                 }
-                if ms.special_kind == SpecialMoveKind::MeanLook && meanlook_slot == 0xFF {
-                    meanlook_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::MeanLook {
+                    if meanlook_slot == 0xFF {
+                        meanlook_slot = m as u8;
+                    }
+                    vr |= value_role_bit::DISRUPT;
+                    pt |= policy_trait_bit::ML;
                 }
                 if ms.special_kind == SpecialMoveKind::Pursuit && pursuit_slot == 0xFF {
                     pursuit_slot = m as u8;
                 }
-                if ms.special_kind == SpecialMoveKind::HealBell && healbell_slot == 0xFF {
-                    healbell_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::HealBell {
+                    if healbell_slot == 0xFF {
+                        healbell_slot = m as u8;
+                    }
+                    vr |= value_role_bit::HB;
+                    pt |= policy_trait_bit::HB;
                 }
-                if ms.special_kind == SpecialMoveKind::Spikes && spikes_slot == 0xFF {
-                    spikes_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::Spikes {
+                    if spikes_slot == 0xFF {
+                        spikes_slot = m as u8;
+                    }
+                    vr |= value_role_bit::SPIKES;
                 }
-                if ms.special_kind == SpecialMoveKind::RapidSpin && spin_slot == 0xFF {
-                    spin_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::RapidSpin {
+                    if spin_slot == 0xFF {
+                        spin_slot = m as u8;
+                    }
+                    vr |= value_role_bit::SPIN;
+                    pt |= policy_trait_bit::SPIN;
                 }
-                if (ms.primary_vol & vol_bit::LEECH_SEED) != 0 && leech_seed_slot == 0xFF {
-                    leech_seed_slot = m as u8;
+                if (ms.primary_vol & vol_bit::LEECH_SEED) != 0 {
+                    if leech_seed_slot == 0xFF {
+                        leech_seed_slot = m as u8;
+                    }
+                    vr |= value_role_bit::LEECH_SEED;
                 }
-                if ms.is_endure && endure_slot == 0xFF {
-                    endure_slot = m as u8;
+                if ms.is_endure {
+                    if endure_slot == 0xFF {
+                        endure_slot = m as u8;
+                    }
+                    vr |= value_role_bit::ENDURE;
                 }
-                if ms.special_kind == SpecialMoveKind::FlailReversal && reversal_slot == 0xFF {
-                    reversal_slot = m as u8;
+                if ms.special_kind == SpecialMoveKind::FlailReversal {
+                    if reversal_slot == 0xFF {
+                        reversal_slot = m as u8;
+                    }
+                    pt |= policy_trait_bit::REV;
                 }
                 if matches!(
                     ms.special_kind,
@@ -414,6 +589,7 @@ impl TempoMatchCache {
                         | SpecialMoveKind::Safeguard
                 ) {
                     screen_mask |= 1u8 << m;
+                    vr |= value_role_bit::WEATHER_OR_SCREEN;
                 }
                 if matches!(
                     ms.special_kind,
@@ -422,8 +598,8 @@ impl TempoMatchCache {
                         | SpecialMoveKind::SunnyDay
                 ) {
                     weather_mask |= 1u8 << m;
+                    vr |= value_role_bit::WEATHER_OR_SCREEN;
                 }
-                let is_ghost = (table.mons[i].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
                 if (ms.special_kind == SpecialMoveKind::Curse && !is_ghost)
                     || ms.special_kind == SpecialMoveKind::BellyDrum
                     || (ms.is_status
@@ -431,21 +607,50 @@ impl TempoMatchCache {
                         && ms.boosts.iter().any(|&(st, d)| st < 5 && d > 0))
                 {
                     setup_mask |= 1u8 << m;
+                    vr |= value_role_bit::SETUP;
+                    pt |= policy_trait_bit::SETUP;
                 }
                 if ms.primary_status == Status::Slp as u8 {
                     sleep_mask |= 1u8 << m;
+                    vr |= value_role_bit::SLEEP | value_role_bit::DISRUPT;
+                    pt |= policy_trait_bit::SLP_MV;
                 } else if ms.primary_status == Status::Tox as u8 {
                     toxic_mask |= 1u8 << m;
+                    vr |= value_role_bit::PAR_TOX | value_role_bit::DISRUPT;
                 } else if ms.primary_status == Status::Par as u8 {
                     twave_mask |= 1u8 << m;
+                    vr |= value_role_bit::PAR_TOX | value_role_bit::DISRUPT;
                 }
                 if ms.special_kind == SpecialMoveKind::SleepTalk {
                     sleep_talk_slot = m as u8;
+                    vr |= value_role_bit::ST;
                 } else if !ms.is_status && !ms.is_selfdestruct && ms.can_sleep_talk {
                     usable_st_attacks += 1;
                 }
+                move_value_roles[m] = vr;
+                move_policy_traits[m] = pt;
             }
+            let full_pp_mask = ((1u32 << n_moves) - 1) as u8;
+            let full_value_roles = move_value_roles[0]
+                | move_value_roles[1]
+                | move_value_roles[2]
+                | move_value_roles[3]
+                | if rec_mask != 0 {
+                    value_role_bit::ANY_REC
+                } else {
+                    0
+                };
+            let full_policy_traits = move_policy_traits[0]
+                | move_policy_traits[1]
+                | move_policy_traits[2]
+                | move_policy_traits[3];
             let inv_maxhp = 1.0 / (maxhp as f64);
+            let inv_maxhp_f32 = 1.0f32 / (maxhp as f32);
+            let inv_sum_max_pp = if sum_max_pp > 0 {
+                1.0f32 / f32::from(sum_max_pp)
+            } else {
+                0.0
+            };
             let ispec = table.item_spec(base_cb.mons[i].item);
             mons[i] = StaticMonCache {
                 half_heal_slot,
@@ -472,6 +677,19 @@ impl TempoMatchCache {
                 sleep_mask,
                 toxic_mask,
                 twave_mask,
+                atk_mask,
+                rec_mask,
+                half_heal_mask,
+                rest_mask,
+                full_pp_mask,
+                sum_max_pp,
+                inv_sum_max_pp,
+                inv_max_pp,
+                inv_maxhp_f32,
+                move_value_roles,
+                full_value_roles,
+                move_policy_traits,
+                full_policy_traits,
                 st_attack_rate: if sleep_talk_slot != 0xFF && n_moves > 1 {
                     usable_st_attacks as f64 / (n_moves - 1) as f64
                 } else {

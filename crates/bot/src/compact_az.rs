@@ -25,9 +25,10 @@ use crate::tempo::{
 
 pub use crate::compact_cf_weights::CF_VALUE_SIDE_DIM as CF_RAW_VALUE_SIDE_DIM;
 
+#[allow(dead_code)]
 #[inline(always)]
 fn relu(x: f32) -> f32 {
-    if x > 0.0 { x } else { 0.0 }
+    x.max(0.0)
 }
 
 // =========================================================================
@@ -119,24 +120,9 @@ fn compact_wait_exempt(cb: &CompactBattle, table: &MatchTable, side: usize) -> b
     false
 }
 
-#[inline]
+#[inline(always)]
 fn mon_immune_to_type(table: &MatchTable, mon_idx: usize, move_type: u8) -> bool {
-    if move_type >= 20 {
-        return false;
-    }
-    let mt = move_type as usize;
-    let spec = &table.mons[mon_idx];
-    let t0 = spec.types[0] as usize;
-    if t0 < 20 && table.type_chart[mt][t0] == -9 {
-        return true;
-    }
-    if spec.num_types > 1 {
-        let t1 = spec.types[1] as usize;
-        if t1 < 20 && table.type_chart[mt][t1] == -9 {
-            return true;
-        }
-    }
-    false
+    move_type < 20 && table.mons[mon_idx].type_eff[move_type as usize] == -9
 }
 
 /// Strictly sound turn-order-independent interior no-op bitmask for `CompactBattle` (`depth >= 1`).
@@ -161,6 +147,9 @@ pub fn compact_interior_noop_mask(
     }
     let a_idx = side * 3 + a_slot;
     let d_idx = opp * 3 + d_slot;
+    if cb.is_forced_struggle(table, side) {
+        return 0;
+    }
     let me = &cb.mons[a_idx];
     let foe = &cb.mons[d_idx];
     let maxhp = table.mons[a_idx].maxhp.max(1);
@@ -170,25 +159,35 @@ pub fn compact_interior_noop_mask(
     let wait_ex = compact_wait_exempt(cb, table, side);
 
     let foe_alive = (cb.sides[opp].alive_mask & (1 << d_slot)) != 0 && foe.hp() > 0;
+    let sleep_clause_on = (cb.clause_flags & 1) != 0 || is_castle;
+
     let mut foe_has_sleep_move = false;
     let mut foe_has_rapid_spin = false;
     let mut foe_has_heal_bell = false;
     let mut foe_can_uncap_boost = false;
-    if foe_alive {
-        let n_fm = table.mons[d_idx].num_moves as usize;
+    let mut foe_has_pain_split = false;
+    let mut foe_has_dmg_move = false;
+    let mut foe_has_prio_dmg = false;
+
+    // Scan foe active moves once (when wait_ex is true, only HealBell matters for rule 2 on PS).
+    if foe_alive && (!wait_ex || (sleep_clause_on && !is_castle)) {
+        let n_fm = (table.mons[d_idx].num_moves as usize).min(4);
         for m in 0..n_fm {
             if foe.pp[m] == 0 {
                 continue;
             }
             let fms = &table.move_specs[d_idx][m];
+            if fms.special_kind == SpecialMoveKind::HealBell {
+                foe_has_heal_bell = true;
+            }
+            if wait_ex {
+                continue;
+            }
             if fms.primary_status == Status::Slp as u8 {
                 foe_has_sleep_move = true;
             }
             if fms.special_kind == SpecialMoveKind::RapidSpin {
                 foe_has_rapid_spin = true;
-            }
-            if fms.special_kind == SpecialMoveKind::HealBell {
-                foe_has_heal_bell = true;
             }
             if fms.special_kind == SpecialMoveKind::Haze
                 || (!fms.boosts_self && fms.boosts.iter().any(|&(st_i, d)| st_i < 7 && d < 0))
@@ -196,83 +195,89 @@ pub fn compact_interior_noop_mask(
             {
                 foe_can_uncap_boost = true;
             }
-        }
-    }
-    let me_item = table.item_spec(me.item);
-    let me_has_heal_berry = me_item.is_goldberry || me_item.is_berry_juice || me_item.is_berry;
-    // Check if any living foe bench mon is asleep (or carries Heal Bell).
-    let mut foe_bench_asleep = false;
-    for slot in 0..3usize {
-        if (cb.sides[opp].alive_mask & (1 << slot)) == 0 {
-            continue;
-        }
-        let idx = opp * 3 + slot;
-        let m = &cb.mons[idx];
-        if m.hp() <= 0 {
-            continue;
-        }
-        if slot != d_slot && m.status_raw() == Status::Slp as u8 {
-            foe_bench_asleep = true;
-        }
-        if !foe_has_heal_bell {
-            for mi in 0..table.mons[idx].num_moves as usize {
-                if m.pp[mi] > 0 && table.move_specs[idx][mi].special_kind == SpecialMoveKind::HealBell
-                {
-                    foe_has_heal_bell = true;
-                    break;
-                }
-            }
-        }
-    }
-    let sleep_clause_on = (cb.clause_flags & 1) != 0 || is_castle;
-    let me_is_ghost = (table.mons[a_idx].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
-    let me_has_sub = (me.vol_flags & vol_bit::SUBSTITUTE) != 0;
-    let me_st = me.status_raw();
-    let me_waking_or_awake = me_st != Status::Slp as u8 || me.status_counter() <= 1;
-    let castle_spin_util = is_castle
-        && ((cb.sides[side].side_flags & 0x03) != 0
-            || (me.vol_flags & vol_bit::LEECH_SEED) != 0
-            || me.partially_trapped());
-    let foe_foresight = foe_alive && (foe.vol_flags & vol_bit::FORESIGHT) != 0;
-
-    let mut foe_has_pain_split = false;
-    let mut foe_may_break_sub_first = false;
-    if foe_alive {
-        let f_nm = table.mons[d_idx].num_moves as usize;
-        for m in 0..f_nm {
-            if foe.pp[m] > 0 && !foe.is_slot_disabled(m) {
-                let fms = &table.move_specs[d_idx][m];
+            if !foe.is_slot_disabled(m) {
                 if fms.special_kind == SpecialMoveKind::PainSplit {
                     foe_has_pain_split = true;
                 }
-                if !fms.is_status && fms.base_power > 0 {
-                    foe_may_break_sub_first = true;
+                if !fms.is_status {
+                    if fms.base_power > 0 {
+                        foe_has_dmg_move = true;
+                    }
+                    if fms.priority > 0 {
+                        foe_has_prio_dmg = true;
+                    }
                 }
             }
         }
-        let my_spd = effective_speed(cb, table, side, a_slot);
-        let foe_spd = effective_speed(cb, table, opp, d_slot);
-        let foe_has_qc = table.item_spec(foe.item).is_quick_claw;
-        let foe_has_prio_dmg = (0..f_nm).any(|m| {
-            foe.pp[m] > 0
-                && !foe.is_slot_disabled(m)
-                && !table.move_specs[d_idx][m].is_status
-                && table.move_specs[d_idx][m].priority > 0
-        });
-        if my_spd > foe_spd && !foe_has_qc && !foe_has_prio_dmg {
-            foe_may_break_sub_first = false;
+    }
+
+    // Check living foe bench mons for sleep & Heal Bell (skip active d_slot already scanned above).
+    let mut foe_bench_asleep = false;
+    if sleep_clause_on && (!is_castle || !wait_ex) {
+        let opp_mask = cb.sides[opp].alive_mask;
+        for slot in 0..3usize {
+            if slot == d_slot || (opp_mask & (1 << slot)) == 0 {
+                continue;
+            }
+            let idx = opp * 3 + slot;
+            let m = &cb.mons[idx];
+            if m.hp() <= 0 {
+                continue;
+            }
+            if m.status_raw() == Status::Slp as u8 {
+                foe_bench_asleep = true;
+            }
+            if !foe_has_heal_bell {
+                let nm = (table.mons[idx].num_moves as usize).min(4);
+                for mi in 0..nm {
+                    if m.pp[mi] > 0 && table.move_specs[idx][mi].special_kind == SpecialMoveKind::HealBell
+                    {
+                        foe_has_heal_bell = true;
+                        break;
+                    }
+                }
+            }
         }
     }
-    let forced_struggle = cb.is_forced_struggle(table, side);
+
+    let me_has_sub = (me.vol_flags & vol_bit::SUBSTITUTE) != 0;
+    let me_st = me.status_raw();
+    let me_waking_or_awake = me_st != Status::Slp as u8 || me.status_counter() <= 1;
+    let mut me_has_heal_berry = false;
+    let mut me_is_ghost = false;
+    let mut castle_spin_util = false;
+    let mut foe_foresight = false;
+    let mut foe_may_break_sub_first = false;
+    if !wait_ex {
+        let me_item = table.item_spec(me.item);
+        me_has_heal_berry = me_item.is_goldberry || me_item.is_berry_juice || me_item.is_berry;
+        me_is_ghost = (table.mons[a_idx].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
+        castle_spin_util = is_castle
+            && ((cb.sides[side].side_flags & 0x03) != 0
+                || (me.vol_flags & vol_bit::LEECH_SEED) != 0
+                || me.partially_trapped());
+        foe_foresight = foe_alive && (foe.vol_flags & vol_bit::FORESIGHT) != 0;
+        if me_has_sub && foe_has_dmg_move {
+            foe_may_break_sub_first = true;
+            if !foe_has_prio_dmg && !table.item_spec(foe.item).is_quick_claw {
+                let my_spd = effective_speed(cb, table, side, a_slot);
+                let foe_spd = effective_speed(cb, table, opp, d_slot);
+                if my_spd > foe_spd {
+                    foe_may_break_sub_first = false;
+                }
+            }
+        }
+    }
 
     let mut mask = 0u8;
+    let num_my_moves = (table.mons[a_idx].num_moves as usize).min(4);
     for i in 0..n_acts.min(7) {
         let act = acts[i];
-        if act >= 4 || forced_struggle {
+        if act >= 4 {
             continue;
         }
         let m_slot = act as usize;
-        if m_slot >= table.mons[a_idx].num_moves as usize {
+        if m_slot >= num_my_moves {
             continue;
         }
         let ms = &table.move_specs[a_idx][m_slot];
@@ -454,174 +459,164 @@ pub use crate::interior_policy::policy_priors_both;
 //    Zero `FastGolf` / Zero `Blindspot` calls; <= 0.85 us/leaf!
 // =========================================================================
 
-/// Fast O(1) pair query for `extract_raw_value_features`:
+#[derive(Clone, Copy)]
+struct RawLeafMonMeta {
+    ispec: &'static nc2000_engine::compact::CompactItemSpec,
+    hp_f: f32,
+    inv_maxhp: f32,
+    inv_hp: f32,
+    att_cache_ok: bool,
+    def_cache_ok: bool,
+    def_has_sub: bool,
+    has_boosts: bool,
+    att_burned: bool,
+}
+
+/// Fast O(1) pair query for `extract_raw_value_features` using hoisted per-mon metadata:
 /// returns `(best_non_boom_dmg_vs_maxhp, best_non_boom_dmg_vs_curhp, ohko_prob, boom_dmg_vs_maxhp)`.
 #[inline]
-fn fast_raw_pair_stats(
+#[allow(clippy::too_many_arguments)]
+fn fast_raw_pair_stats_hoisted(
     cb: &CompactBattle,
     table: &MatchTable,
     cview: Option<&CacheView<'_>>,
+    att_meta: &RawLeafMonMeta,
+    def_meta: &RawLeafMonMeta,
+    weather_active: bool,
+    is_castle: bool,
+    def_ref: u8,
+    def_ls: u8,
     att_side: usize,
     att_slot: usize,
     def_side: usize,
     def_slot: usize,
 ) -> (f32, f32, f32, f32) {
     let att_idx = att_side * 3 + att_slot;
-    let def_idx = def_side * 3 + def_slot;
-    let def_hp = cb.mons[def_idx].hp().max(0) as f32;
-    let def_maxhp = table.mons[def_idx].maxhp.max(1) as f32;
+    let def_hp = def_meta.hp_f;
     if def_hp <= 0.0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
     let att_mon = &cb.mons[att_idx];
-    let def_mon = &cb.mons[def_idx];
-    let inv_def_max = 1.0 / def_maxhp;
-    let inv_def_hp = 1.0 / def_hp;
+    let def_mon = &cb.mons[def_side * 3 + def_slot];
+    let inv_def_max = def_meta.inv_maxhp;
+    let inv_def_hp = def_meta.inv_hp;
 
     if let Some(cv) = cview {
-        let ce = cv.pair(att_side, att_slot, def_slot);
-        let weather_active = cb.weather_turns > 0
-            && matches!(cb.weather_kind, CompactWeather::Rain | CompactWeather::Sun);
-        let def_has_sub =
-            cb.sides[def_side].active_idx as usize == def_slot && def_mon.sub_hp() > 0;
-        let cache_ok = !ce.any_dynamic_bp
-            && !(ce.has_weather_acc && weather_active)
-            && !(ce.has_drain && def_has_sub)
-            && cv.mon(att_side, att_slot).item_matches_init(&table.item_spec(att_mon.item))
-            && cv.mon(def_side, def_slot).item_matches_init(&table.item_spec(def_mon.item))
-            && (def_mon.vol_flags & vol_bit::FORESIGHT) == 0
-            && (att_mon.ext_flags
-                & (ext_vol_bit::FOCUS_ENERGY
-                    | ext_vol_bit::LOCK_ON
-                    | ext_vol_bit::DEFENSE_CURL
-                    | ext_vol_bit::TRANSFORMED
-                    | ext_vol_bit::RAGE))
-                == 0
-            && (def_mon.ext_flags
-                & (ext_vol_bit::MINIMIZE
-                    | ext_vol_bit::TRANSFORMED
-                    | ext_vol_bit::DIGGING
-                    | ext_vol_bit::FLYING))
-                == 0;
-        if cache_ok {
-            let att_is_active = cb.sides[att_side].active_idx as usize == att_slot;
-            let att_burned = att_mon.status_raw() == Status::Brn as u8
-                && (table.ruleset.is_castle()
-                    || !att_is_active
-                    || (att_mon.vol_flags & vol_bit::BRN_ATK_DROP) != 0);
-            let def_ref = cb.sides[def_side].reflect_turns;
-            let def_ls = cb.sides[def_side].lightscreen_turns;
-            let need_scale = att_mon.boosts != [0; 7]
-                || def_mon.boosts != [0; 7]
-                || att_burned
-                || def_ref > 0
-                || def_ls > 0
-                || weather_active;
-
-            let mut best_d_max = 0.0f32;
-            let mut best_d_cur = 0.0f32;
-            let mut best_ko = 0.0f32;
-            let mut boom_d = 0.0f32;
-
-            // Fast path when unscaled, no recharge move, and `best_norm_slot` has PP & is not disabled!
-            let bns = ce.best_norm_slot as usize;
-            if !need_scale
-                && !ce.has_recharge
-                && bns < 4
-                && att_mon.pp[bns] > 0
-                && !att_mon.is_slot_disabled(bns)
+        if att_meta.att_cache_ok && def_meta.def_cache_ok {
+            let ce = cv.pair(att_side, att_slot, def_slot);
+            if !ce.any_dynamic_bp
+                && !(ce.has_weather_acc && weather_active)
+                && !(ce.has_drain && def_meta.def_has_sub)
             {
-                let md = ce.moves[bns];
-                if md.mean_dmg > 0.0 {
-                    best_ko = fast_ko_prob(&md, def_hp) as f32;
-                    best_d_max = (md.mean_dmg * inv_def_max).clamp(0.0, 1.5);
-                    best_d_cur = (md.mean_dmg * inv_def_hp).clamp(0.0, 1.5);
-                    // A higher-accuracy lower-BP move can still have strictly higher OHKO probability
-                    // when `best_norm_slot` is inaccurate (e.g. Thunder vs Thunderbolt at low foe HP).
-                    if best_ko < 0.999 && md.p_hit < 0.999 {
-                        let nm = table.mons[att_idx].num_moves as usize;
-                        for m in 0..nm {
-                            if m == bns || att_mon.pp[m] == 0 || att_mon.is_slot_disabled(m) {
-                                continue;
-                            }
-                            let ms = &table.move_specs[att_idx][m];
-                            if ms.is_status || ms.is_selfdestruct {
-                                continue;
-                            }
-                            let md_alt = ce.moves[m];
-                            if md_alt.max_norm > 0.0 || md_alt.mean_dmg > 0.0 {
-                                let ko_alt = fast_ko_prob(&md_alt, def_hp) as f32;
-                                if ko_alt > best_ko {
-                                    best_ko = ko_alt;
+                let need_scale = att_meta.has_boosts
+                    || def_meta.has_boosts
+                    || att_meta.att_burned
+                    || def_ref > 0
+                    || def_ls > 0
+                    || weather_active;
+
+                // Fast path when unscaled, no recharge move, and `best_norm_slot` has PP & is not disabled!
+                let bns = ce.best_norm_slot as usize;
+                if !need_scale
+                    && !ce.has_recharge
+                    && bns < 4
+                    && att_mon.pp[bns] > 0
+                    && !att_mon.is_slot_disabled(bns)
+                {
+                    let mut best_d_max = 0.0f32;
+                    let mut best_d_cur = 0.0f32;
+                    let mut best_ko = 0.0f32;
+                    let mut boom_d = 0.0f32;
+                    let md = ce.moves[bns];
+                    if md.mean_dmg > 0.0 {
+                        best_ko = fast_ko_prob(&md, def_hp) as f32;
+                        best_d_max = (md.mean_dmg * inv_def_max).clamp(0.0, 1.5);
+                        best_d_cur = (md.mean_dmg * inv_def_hp).clamp(0.0, 1.5);
+                        if best_ko < 0.999 && md.p_hit < 0.999 {
+                            let nm = (table.mons[att_idx].num_moves as usize).min(4);
+                            for m in 0..nm {
+                                if m == bns || att_mon.pp[m] == 0 || att_mon.is_slot_disabled(m) {
+                                    continue;
+                                }
+                                let ms = &table.move_specs[att_idx][m];
+                                if ms.is_status || ms.is_selfdestruct {
+                                    continue;
+                                }
+                                let md_alt = ce.moves[m];
+                                if md_alt.max_norm > 0.0 || md_alt.mean_dmg > 0.0 {
+                                    let ko_alt = fast_ko_prob(&md_alt, def_hp) as f32;
+                                    if ko_alt > best_ko {
+                                        best_ko = ko_alt;
+                                    }
                                 }
                             }
                         }
                     }
+                    let bs = ce.boom_slot as usize;
+                    if bs < 4 && att_mon.pp[bs] > 0 && !att_mon.is_slot_disabled(bs) {
+                        boom_d = (ce.moves[bs].mean_dmg * inv_def_max).clamp(0.0, 1.5);
+                    }
+                    return (best_d_max, best_d_cur, best_ko, boom_d);
                 }
-                let bs = ce.boom_slot as usize;
-                if bs < 4 && att_mon.pp[bs] > 0 && !att_mon.is_slot_disabled(bs) {
-                    boom_d = (ce.moves[bs].mean_dmg * inv_def_max).clamp(0.0, 1.5);
+
+                let mut best_eff = 0.0f32;
+                let mut best_ko = 0.0f32;
+                let mut best_boom_mean = 0.0f32;
+                let nm = (table.mons[att_idx].num_moves as usize).min(4);
+                for m in 0..nm {
+                    if att_mon.pp[m] == 0 || att_mon.is_slot_disabled(m) {
+                        continue;
+                    }
+                    let ms = &table.move_specs[att_idx][m];
+                    if ms.is_status {
+                        continue;
+                    }
+                    let mut md = ce.moves[m];
+                    if md.max_norm <= 0.0 && md.mean_dmg <= 0.0 {
+                        continue;
+                    }
+                    if need_scale {
+                        md = scale_cached_move(
+                            md,
+                            &att_mon.boosts,
+                            &def_mon.boosts,
+                            att_meta.att_burned,
+                            def_ref,
+                            def_ls,
+                            cb.weather_kind,
+                            weather_active,
+                            is_castle,
+                        );
+                    }
+                    if ms.is_selfdestruct {
+                        if md.mean_dmg > best_boom_mean {
+                            best_boom_mean = md.mean_dmg;
+                        }
+                        continue;
+                    }
+                    let ko = fast_ko_prob(&md, def_hp) as f32;
+                    let eff = if ms.is_recharge && ko < 0.85 {
+                        md.mean_dmg * 0.55
+                    } else {
+                        md.mean_dmg
+                    };
+                    if eff > best_eff {
+                        best_eff = eff;
+                    }
+                    if ko > best_ko {
+                        best_ko = ko;
+                    }
                 }
+                let best_d_max = (best_eff * inv_def_max).clamp(0.0, 1.5);
+                let best_d_cur = (best_eff * inv_def_hp).clamp(0.0, 1.5);
+                let boom_d = (best_boom_mean * inv_def_max).clamp(0.0, 1.5);
                 return (best_d_max, best_d_cur, best_ko, boom_d);
             }
-
-            let nm = table.mons[att_idx].num_moves as usize;
-            for m in 0..nm {
-                if att_mon.pp[m] == 0 || att_mon.is_slot_disabled(m) {
-                    continue;
-                }
-                let ms = &table.move_specs[att_idx][m];
-                if ms.is_status {
-                    continue;
-                }
-                let mut md = ce.moves[m];
-                if md.max_norm <= 0.0 && md.mean_dmg <= 0.0 {
-                    continue;
-                }
-                if need_scale {
-                    md = scale_cached_move(
-                        md,
-                        &att_mon.boosts,
-                        &def_mon.boosts,
-                        att_burned,
-                        def_ref,
-                        def_ls,
-                        cb.weather_kind,
-                        weather_active,
-                        table.ruleset.is_castle(),
-                    );
-                }
-                if ms.is_selfdestruct {
-                    let bd = (md.mean_dmg * inv_def_max).clamp(0.0, 1.5);
-                    if bd > boom_d {
-                        boom_d = bd;
-                    }
-                    continue;
-                }
-                let ko = fast_ko_prob(&md, def_hp) as f32;
-                let eff = if ms.is_recharge && ko < 0.85 {
-                    md.mean_dmg * 0.55
-                } else {
-                    md.mean_dmg
-                };
-                let dm = (eff * inv_def_max).clamp(0.0, 1.5);
-                let dc = (eff * inv_def_hp).clamp(0.0, 1.5);
-                if dm > best_d_max {
-                    best_d_max = dm;
-                }
-                if dc > best_d_cur {
-                    best_d_cur = dc;
-                }
-                if ko > best_ko {
-                    best_ko = ko;
-                }
-            }
-            return (best_d_max, best_d_cur, best_ko, boom_d);
         }
     }
 
     // Slow fallback when dynamic BP / Foresight / no cache.
-    let nm = table.mons[att_idx].num_moves as usize;
+    let nm = (table.mons[att_idx].num_moves as usize).min(4);
     let mut best_d_max = 0.0f32;
     let mut best_d_cur = 0.0f32;
     let mut best_ko = 0.0f32;
@@ -637,7 +632,6 @@ fn fast_raw_pair_stats(
         }
         let (frac, _) =
             cb.expected_hit_fraction_with_acc(table, att_side, att_slot, def_side, def_slot, m);
-        // `expected_hit_fraction_with_acc` already returns expected damage / current `def_hp`.
         let dc_raw = frac as f32;
         let dm = (dc_raw * hp_frac).clamp(0.0, 1.5);
         if ms.is_selfdestruct {
@@ -663,34 +657,26 @@ fn fast_raw_pair_stats(
     (best_d_max, best_d_cur, best_ko, boom_d)
 }
 
+use crate::tempo::value_role_bit as role_bit;
+
 #[derive(Clone, Copy)]
 struct RawMonRoles {
     hpp: f32,
     rpp: f32,
     min_atk_pp: f32,
     tot_pp: f32,
-    has_st: f32,
-    has_hb: f32,
-    has_boom: f32,
-    has_setup: f32,
-    has_phaze: f32,
-    has_true_phaze: f32,
-    has_disrupt: f32,
-    has_cnt_purs: f32,
-    has_spikes: f32,
-    has_spin: f32,
-    has_bp: f32,
-    has_sleep: f32,
-    has_par_tox: f32,
-    has_dbond: f32,
-    has_leech_seed: f32,
-    has_endure: f32,
-    reversal_slot: u8,
-    has_weather_or_screen: f32,
-    sum_pp: u32,
-    sum_max: u32,
     min_rec_frac: f32,
-    any_rec: bool,
+    flags: u32,
+    sum_pp: u16,
+    sum_max: u16,
+    reversal_slot: u8,
+}
+
+impl RawMonRoles {
+    #[inline(always)]
+    fn flag(&self, bit: u32) -> f32 {
+        if (self.flags & bit) != 0 { 1.0 } else { 0.0 }
+    }
 }
 
 impl Default for RawMonRoles {
@@ -700,33 +686,16 @@ impl Default for RawMonRoles {
             rpp: 0.0,
             min_atk_pp: 0.0,
             tot_pp: 0.0,
-            has_st: 0.0,
-            has_hb: 0.0,
-            has_boom: 0.0,
-            has_setup: 0.0,
-            has_phaze: 0.0,
-            has_true_phaze: 0.0,
-            has_disrupt: 0.0,
-            has_cnt_purs: 0.0,
-            has_spikes: 0.0,
-            has_spin: 0.0,
-            has_bp: 0.0,
-            has_sleep: 0.0,
-            has_par_tox: 0.0,
-            has_dbond: 0.0,
-            has_leech_seed: 0.0,
-            has_endure: 0.0,
-            reversal_slot: 0xFF,
-            has_weather_or_screen: 0.0,
+            min_rec_frac: 1.0,
+            flags: 0,
             sum_pp: 0,
             sum_max: 0,
-            min_rec_frac: 1.0,
-            any_rec: false,
+            reversal_slot: 0xFF,
         }
     }
 }
 
-#[inline]
+#[inline(always)]
 fn extract_mon_roles(
     cb: &CompactBattle,
     table: &MatchTable,
@@ -736,12 +705,134 @@ fn extract_mon_roles(
 ) -> RawMonRoles {
     let idx = side * 3 + slot;
     let m = &cb.mons[idx];
-    let nm = table.mons[idx].num_moves as usize;
+    let nm = (table.mons[idx].num_moves as usize).min(4);
+
+    // Ultra-fast O(1) cached path (zero `CompactMoveSpec` loads, zero `fdiv`!).
+    if let Some(cv) = cview {
+        let cm = cv.mon(side, slot);
+        let mut sum_pp = 0u32;
+        let mut pp_pos_mask = 0u8;
+        let mut all_full_pp = true;
+        for mi in 0..nm {
+            let pp = m.pp[mi];
+            let mpp = table.mons[idx].max_pp[mi].max(1);
+            sum_pp += u32::from(pp);
+            if pp > 0 {
+                pp_pos_mask |= 1u8 << mi;
+            }
+            if pp < mpp {
+                all_full_pp = false;
+            }
+        }
+        let sum_max = u32::from(cm.sum_max_pp);
+        let (flags, min_atk_pp, min_rec_frac, tot_pp) = if all_full_pp {
+            // Common fast path (~65% of mons): every move has `pp >= max_pp`!
+            (
+                cm.full_value_roles,
+                if cm.atk_mask != 0 { 1.0 } else { 0.0 },
+                1.0f32,
+                if sum_max > 0 { 1.0 } else { 0.0 },
+            )
+        } else {
+            let mut fl = if cm.rec_mask != 0 {
+                role_bit::ANY_REC
+            } else {
+                0
+            };
+            let mut min_atk = 1.0f32;
+            let mut min_rec = 1.0f32;
+            if pp_pos_mask == cm.full_pp_mask {
+                fl = cm.full_value_roles;
+            } else {
+                for mi in 0..nm {
+                    if (pp_pos_mask & (1u8 << mi)) != 0 {
+                        fl |= cm.move_value_roles[mi];
+                    }
+                }
+            }
+            for mi in 0..nm {
+                let bit = 1u8 << mi;
+                let pp = m.pp[mi];
+                let mpp = table.mons[idx].max_pp[mi].max(1);
+                if pp < mpp {
+                    let frac = f32::from(pp) * cm.inv_max_pp[mi];
+                    if (cm.atk_mask & bit) != 0 {
+                        if frac < min_atk {
+                            min_atk = frac;
+                        }
+                    } else if (cm.rec_mask & bit) != 0 && frac < min_rec {
+                        min_rec = frac;
+                    }
+                }
+            }
+            (
+                fl,
+                if cm.atk_mask != 0 {
+                    min_atk.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                min_rec,
+                if sum_max > 0 {
+                    if sum_pp >= sum_max {
+                        1.0
+                    } else {
+                        (sum_pp as f32 * cm.inv_sum_max_pp).clamp(0.0, 1.0)
+                    }
+                } else {
+                    0.0
+                },
+            )
+        };
+        let hpp = if (cm.half_heal_slot as usize) < 4 {
+            (f32::from(m.pp[cm.half_heal_slot as usize]) * (1.0 / 16.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rpp = if (cm.rest_slot as usize) < 4 {
+            (f32::from(m.pp[cm.rest_slot as usize]) * (1.0 / 10.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let reversal_slot = if (cm.reversal_slot as usize) < 4
+            && (pp_pos_mask & (1u8 << cm.reversal_slot)) != 0
+            && !m.is_slot_disabled(cm.reversal_slot as usize)
+        {
+            cm.reversal_slot
+        } else {
+            0xFF
+        };
+        return RawMonRoles {
+            hpp,
+            rpp,
+            min_atk_pp,
+            tot_pp,
+            min_rec_frac,
+            flags,
+            sum_pp: sum_pp as u16,
+            sum_max: cm.sum_max_pp,
+            reversal_slot,
+        };
+    }
+
+    extract_mon_roles_uncached(cb, table, idx, nm)
+}
+
+#[cold]
+#[inline(never)]
+fn extract_mon_roles_uncached(
+    cb: &CompactBattle,
+    table: &MatchTable,
+    idx: usize,
+    nm: usize,
+) -> RawMonRoles {
+    let m = &cb.mons[idx];
     let mut r = RawMonRoles::default();
     let mut sum_pp = 0u32;
     let mut sum_max = 0u32;
     let mut min_atk = 1.0f32;
     let mut any_atk = false;
+    let is_g = (table.mons[idx].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
 
     for mi in 0..nm {
         let pp = m.pp[mi];
@@ -751,182 +842,112 @@ fn extract_mon_roles(
         let ms = &table.move_specs[idx][mi];
         if !ms.is_status && !ms.is_selfdestruct {
             any_atk = true;
-            let frac = f32::from(pp) / f32::from(mpp);
-            if frac < min_atk {
-                min_atk = frac;
+            if pp < mpp {
+                let frac = f32::from(pp) / f32::from(mpp);
+                if frac < min_atk {
+                    min_atk = frac;
+                }
             }
-        }
-        if ms.is_rest || ms.is_half_heal || ms.special_kind == SpecialMoveKind::WeatherHeal {
-            r.any_rec = true;
-            let rf = f32::from(pp) / f32::from(mpp);
-            if rf < r.min_rec_frac {
-                r.min_rec_frac = rf;
+        } else if ms.is_rest || ms.is_half_heal || ms.special_kind == SpecialMoveKind::WeatherHeal {
+            r.flags |= role_bit::ANY_REC;
+            if pp < mpp {
+                let rf = f32::from(pp) / f32::from(mpp);
+                if rf < r.min_rec_frac {
+                    r.min_rec_frac = rf;
+                }
             }
         }
         if pp == 0 {
             continue;
         }
         if ms.is_selfdestruct {
-            r.has_boom = 1.0;
+            r.flags |= role_bit::BOOM;
         }
         if matches!(
             ms.special_kind,
             SpecialMoveKind::Counter | SpecialMoveKind::MirrorCoat | SpecialMoveKind::Pursuit
         ) {
-            r.has_cnt_purs = 1.0;
-            r.has_disrupt = 1.0;
+            r.flags |= role_bit::CNT_PURS | role_bit::DISRUPT;
         }
-        if cview.is_none() {
-            if ms.is_half_heal || ms.special_kind == SpecialMoveKind::WeatherHeal {
-                r.hpp = r.hpp.max(f32::from(pp));
-            }
-            if ms.is_rest {
-                r.rpp = r.rpp.max(f32::from(pp));
-            }
-            if ms.special_kind == SpecialMoveKind::SleepTalk {
-                r.has_st = 1.0;
-            }
-            if ms.special_kind == SpecialMoveKind::HealBell {
-                r.has_hb = 1.0;
-            }
-            let is_g = (table.mons[idx].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
-            if (ms.special_kind == SpecialMoveKind::Curse && !is_g)
-                || ms.special_kind == SpecialMoveKind::BellyDrum
-                || (ms.is_status
-                    && ms.boosts_self
-                    && ms.boosts.iter().any(|&(st_i, d)| st_i < 5 && d > 0))
-            {
-                r.has_setup = 1.0;
-            }
-            if ms.special_kind == SpecialMoveKind::Phaze {
-                r.has_phaze = 1.0;
-                r.has_true_phaze = 1.0;
-            } else if ms.special_kind == SpecialMoveKind::Haze {
-                r.has_phaze = 1.0;
-            }
-            if matches!(
-                ms.primary_status,
-                s if s == Status::Par as u8 || s == Status::Slp as u8 || s == Status::Tox as u8
+        if ms.is_half_heal || ms.special_kind == SpecialMoveKind::WeatherHeal {
+            r.hpp = r.hpp.max(f32::from(pp));
+        }
+        if ms.is_rest {
+            r.rpp = r.rpp.max(f32::from(pp));
+        }
+        if ms.special_kind == SpecialMoveKind::SleepTalk {
+            r.flags |= role_bit::ST;
+        }
+        if ms.special_kind == SpecialMoveKind::HealBell {
+            r.flags |= role_bit::HB;
+        }
+        if (ms.special_kind == SpecialMoveKind::Curse && !is_g)
+            || ms.special_kind == SpecialMoveKind::BellyDrum
+            || (ms.is_status
+                && ms.boosts_self
+                && ms.boosts.iter().any(|&(st_i, d)| st_i < 5 && d > 0))
+        {
+            r.flags |= role_bit::SETUP;
+        }
+        if ms.special_kind == SpecialMoveKind::Phaze {
+            r.flags |= role_bit::PHAZE | role_bit::TRUE_PHAZE;
+        } else if ms.special_kind == SpecialMoveKind::Haze {
+            r.flags |= role_bit::PHAZE;
+        }
+        if matches!(
+            ms.primary_status,
+            s if s == Status::Par as u8 || s == Status::Slp as u8 || s == Status::Tox as u8
+        )
+            || matches!(
+                ms.special_kind,
+                SpecialMoveKind::Encore | SpecialMoveKind::MeanLook | SpecialMoveKind::PerishSong
             )
-                || matches!(
-                    ms.special_kind,
-                    SpecialMoveKind::Encore | SpecialMoveKind::MeanLook | SpecialMoveKind::PerishSong
-                )
-            {
-                r.has_disrupt = 1.0;
-            }
-            match ms.special_kind {
-                SpecialMoveKind::Spikes => r.has_spikes = 1.0,
-                SpecialMoveKind::RapidSpin => r.has_spin = 1.0,
-                SpecialMoveKind::BatonPass => r.has_bp = 1.0,
-                SpecialMoveKind::DestinyBond => r.has_dbond = 1.0,
-                SpecialMoveKind::FlailReversal => {
-                    if r.reversal_slot == 0xFF && !m.is_slot_disabled(mi) {
-                        r.reversal_slot = mi as u8;
-                    }
+        {
+            r.flags |= role_bit::DISRUPT;
+        }
+        match ms.special_kind {
+            SpecialMoveKind::Spikes => r.flags |= role_bit::SPIKES,
+            SpecialMoveKind::RapidSpin => r.flags |= role_bit::SPIN,
+            SpecialMoveKind::BatonPass => r.flags |= role_bit::BP,
+            SpecialMoveKind::DestinyBond => r.flags |= role_bit::DBOND,
+            SpecialMoveKind::FlailReversal => {
+                if r.reversal_slot == 0xFF && !m.is_slot_disabled(mi) {
+                    r.reversal_slot = mi as u8;
                 }
-                SpecialMoveKind::Reflect
-                | SpecialMoveKind::LightScreen
-                | SpecialMoveKind::Safeguard
-                | SpecialMoveKind::Sandstorm
-                | SpecialMoveKind::RainDance
-                | SpecialMoveKind::SunnyDay => r.has_weather_or_screen = 1.0,
-                _ => {}
             }
-            if ms.primary_status == Status::Slp as u8 {
-                r.has_sleep = 1.0;
-            } else if ms.primary_status == Status::Par as u8
-                || ms.primary_status == Status::Tox as u8
-            {
-                r.has_par_tox = 1.0;
-            }
-            if (ms.primary_vol & vol_bit::LEECH_SEED) != 0 {
-                r.has_leech_seed = 1.0;
-            }
-            if ms.is_endure {
-                r.has_endure = 1.0;
-            }
+            SpecialMoveKind::Reflect
+            | SpecialMoveKind::LightScreen
+            | SpecialMoveKind::Safeguard
+            | SpecialMoveKind::Sandstorm
+            | SpecialMoveKind::RainDance
+            | SpecialMoveKind::SunnyDay => r.flags |= role_bit::WEATHER_OR_SCREEN,
+            _ => {}
+        }
+        if ms.primary_status == Status::Slp as u8 {
+            r.flags |= role_bit::SLEEP;
+        } else if ms.primary_status == Status::Par as u8
+            || ms.primary_status == Status::Tox as u8
+        {
+            r.flags |= role_bit::PAR_TOX;
+        }
+        if (ms.primary_vol & vol_bit::LEECH_SEED) != 0 {
+            r.flags |= role_bit::LEECH_SEED;
+        }
+        if ms.is_endure {
+            r.flags |= role_bit::ENDURE;
         }
     }
-    if let Some(cv) = cview {
-        let cm = cv.mon(side, slot);
-        if (cm.half_heal_slot as usize) < 4 {
-            r.hpp = f32::from(m.pp[cm.half_heal_slot as usize]);
-        }
-        if (cm.rest_slot as usize) < 4 {
-            r.rpp = f32::from(m.pp[cm.rest_slot as usize]);
-        }
-        if (cm.sleep_talk_slot as usize) < 4 && m.pp[cm.sleep_talk_slot as usize] > 0 {
-            r.has_st = 1.0;
-        }
-        if (cm.healbell_slot as usize) < 4 && m.pp[cm.healbell_slot as usize] > 0 {
-            r.has_hb = 1.0;
-        }
-        if cm.setup_mask != 0
-            && (0..nm).any(|mi| ((cm.setup_mask >> mi) & 1) != 0 && m.pp[mi] > 0)
-        {
-            r.has_setup = 1.0;
-        }
-        if (cm.phaze_slot as usize) < 4 && m.pp[cm.phaze_slot as usize] > 0 {
-            r.has_phaze = 1.0;
-            r.has_true_phaze = 1.0;
-        }
-        if (cm.haze_slot as usize) < 4 && m.pp[cm.haze_slot as usize] > 0 {
-            r.has_phaze = 1.0;
-        }
-        if cm.sleep_mask != 0
-            && (0..nm).any(|mi| ((cm.sleep_mask >> mi) & 1) != 0 && m.pp[mi] > 0)
-        {
-            r.has_sleep = 1.0;
-        }
-        let ptox_mask = cm.toxic_mask | cm.twave_mask;
-        if ptox_mask != 0 && (0..nm).any(|mi| ((ptox_mask >> mi) & 1) != 0 && m.pp[mi] > 0) {
-            r.has_par_tox = 1.0;
-        }
-        if r.has_sleep > 0.0
-            || r.has_par_tox > 0.0
-            || ((cm.encore_slot as usize) < 4 && m.pp[cm.encore_slot as usize] > 0)
-            || ((cm.meanlook_slot as usize) < 4 && m.pp[cm.meanlook_slot as usize] > 0)
-            || ((cm.perish_slot as usize) < 4 && m.pp[cm.perish_slot as usize] > 0)
-        {
-            r.has_disrupt = 1.0;
-        }
-        if (cm.spikes_slot as usize) < 4 && m.pp[cm.spikes_slot as usize] > 0 {
-            r.has_spikes = 1.0;
-        }
-        if (cm.spin_slot as usize) < 4 && m.pp[cm.spin_slot as usize] > 0 {
-            r.has_spin = 1.0;
-        }
-        if (cm.bp_slot as usize) < 4 && m.pp[cm.bp_slot as usize] > 0 {
-            r.has_bp = 1.0;
-        }
-        if (cm.dbond_slot as usize) < 4 && m.pp[cm.dbond_slot as usize] > 0 {
-            r.has_dbond = 1.0;
-        }
-        if (cm.leech_seed_slot as usize) < 4 && m.pp[cm.leech_seed_slot as usize] > 0 {
-            r.has_leech_seed = 1.0;
-        }
-        if (cm.endure_slot as usize) < 4 && m.pp[cm.endure_slot as usize] > 0 {
-            r.has_endure = 1.0;
-        }
-        if (cm.reversal_slot as usize) < 4
-            && m.pp[cm.reversal_slot as usize] > 0
-            && !m.is_slot_disabled(cm.reversal_slot as usize)
-        {
-            r.reversal_slot = cm.reversal_slot;
-        }
-        let ws_mask = cm.screen_mask | cm.weather_mask;
-        if ws_mask != 0 && (0..nm).any(|mi| ((ws_mask >> mi) & 1) != 0 && m.pp[mi] > 0) {
-            r.has_weather_or_screen = 1.0;
-        }
-    }
-    r.sum_pp = sum_pp;
-    r.sum_max = sum_max;
-    r.hpp = (r.hpp / 16.0).clamp(0.0, 1.0);
-    r.rpp = (r.rpp / 10.0).clamp(0.0, 1.0);
+    r.sum_pp = sum_pp as u16;
+    r.sum_max = sum_max as u16;
+    r.hpp = (r.hpp * (1.0 / 16.0)).clamp(0.0, 1.0);
+    r.rpp = (r.rpp * (1.0 / 10.0)).clamp(0.0, 1.0);
     r.min_atk_pp = if any_atk { min_atk.clamp(0.0, 1.0) } else { 0.0 };
     r.tot_pp = if sum_max > 0 {
-        (sum_pp as f32 / sum_max as f32).clamp(0.0, 1.0)
+        if sum_pp >= sum_max {
+            1.0
+        } else {
+            (sum_pp as f32 / sum_max as f32).clamp(0.0, 1.0)
+        }
     } else {
         0.0
     };
@@ -1015,18 +1036,94 @@ pub fn extract_raw_value_features(
 ) -> ([f32; CF_VALUE_SIDE_DIM], [f32; CF_VALUE_SIDE_DIM]) {
     let view_opt = cache.and_then(|c| c.view_for(cb));
     let cview = view_opt.as_ref();
+    let weather_active = cb.weather_turns > 0
+        && matches!(cb.weather_kind, CompactWeather::Rain | CompactWeather::Sun);
+    let is_castle = table.ruleset.is_castle();
+    let fly_bit = 1u32 << (table.flying_type & 31);
 
     let mut alive = [[false; 3]; 2];
+    let mut alive_cnt = [0u32; 2];
+    let mut grounded_cnt = [0u32; 2];
+    let mut side_has_asleep = [false; 2];
     let mut speeds = [[0i32; 3]; 2];
     let mut roles = [[RawMonRoles::default(); 3]; 2];
+    let default_ispec = table.item_spec(0);
+    let mut meta = [[RawLeafMonMeta {
+        ispec: default_ispec,
+        hp_f: 0.0,
+        inv_maxhp: 1.0,
+        inv_hp: 0.0,
+        att_cache_ok: false,
+        def_cache_ok: false,
+        def_has_sub: false,
+        has_boosts: false,
+        att_burned: false,
+    }; 3]; 2];
+
     for s in 0..2usize {
         let mask = cb.sides[s].alive_mask;
+        let act_slot = cb.sides[s].active_idx as usize;
+        alive_cnt[s] = mask.count_ones();
         for sl in 0..3usize {
-            let ok = (mask & (1 << sl)) != 0 && cb.mons[s * 3 + sl].hp() > 0;
+            let idx = s * 3 + sl;
+            let mon = &cb.mons[idx];
+            let hp = mon.hp();
+            let ok = (mask & (1 << sl)) != 0 && hp > 0;
             alive[s][sl] = ok;
             if ok {
+                if (table.mons[idx].type_mask & fly_bit) == 0 {
+                    grounded_cnt[s] += 1;
+                }
+                let st = mon.status_raw();
+                if st == Status::Slp as u8 {
+                    side_has_asleep[s] = true;
+                }
                 speeds[s][sl] = effective_speed(cb, table, s, sl);
                 roles[s][sl] = extract_mon_roles(cb, table, cview, s, sl);
+
+                let ispec = table.item_spec(mon.item);
+                let maxhp = table.mons[idx].maxhp.max(1);
+                let maxhp_f = maxhp as f32;
+                let hp_f = hp as f32;
+                let is_active = act_slot == sl;
+                let (inv_maxhp, item_ok) = if let Some(cv) = cview {
+                    let cm = cv.mon(s, sl);
+                    (cm.inv_maxhp_f32, cm.item_matches_init(ispec))
+                } else {
+                    (1.0 / maxhp_f, false)
+                };
+                let inv_hp = if hp == maxhp { inv_maxhp } else { 1.0 / hp_f };
+                let att_cache_ok = item_ok
+                    && (mon.ext_flags
+                        & (ext_vol_bit::FOCUS_ENERGY
+                            | ext_vol_bit::LOCK_ON
+                            | ext_vol_bit::DEFENSE_CURL
+                            | ext_vol_bit::TRANSFORMED
+                            | ext_vol_bit::RAGE))
+                        == 0;
+                let def_cache_ok = item_ok
+                    && (mon.vol_flags & vol_bit::FORESIGHT) == 0
+                    && (mon.ext_flags
+                        & (ext_vol_bit::MINIMIZE
+                            | ext_vol_bit::TRANSFORMED
+                            | ext_vol_bit::DIGGING
+                            | ext_vol_bit::FLYING))
+                        == 0;
+                let def_has_sub = is_active && mon.sub_hp() > 0;
+                let has_boosts = mon.boosts != [0; 7];
+                let att_burned = st == Status::Brn as u8
+                    && (is_castle || !is_active || (mon.vol_flags & vol_bit::BRN_ATK_DROP) != 0);
+                meta[s][sl] = RawLeafMonMeta {
+                    ispec,
+                    hp_f,
+                    inv_maxhp,
+                    inv_hp,
+                    att_cache_ok,
+                    def_cache_ok,
+                    def_has_sub,
+                    has_boosts,
+                    att_burned,
+                };
             }
         }
     }
@@ -1034,6 +1131,8 @@ pub fn extract_raw_value_features(
     let mut pairs = [[[(0.0f32, 0.0f32, 0.0f32, 0.0f32); 3]; 3]; 2];
     for s in 0..2usize {
         let opp = 1 - s;
+        let def_ref = cb.sides[opp].reflect_turns;
+        let def_ls = cb.sides[opp].lightscreen_turns;
         for a in 0..3usize {
             if !alive[s][a] {
                 continue;
@@ -1042,7 +1141,21 @@ pub fn extract_raw_value_features(
                 if !alive[opp][e] {
                     continue;
                 }
-                pairs[s][a][e] = fast_raw_pair_stats(cb, table, cview, s, a, opp, e);
+                pairs[s][a][e] = fast_raw_pair_stats_hoisted(
+                    cb,
+                    table,
+                    cview,
+                    &meta[s][a],
+                    &meta[opp][e],
+                    weather_active,
+                    is_castle,
+                    def_ref,
+                    def_ls,
+                    s,
+                    a,
+                    opp,
+                    e,
+                );
             }
         }
     }
@@ -1060,90 +1173,138 @@ pub fn extract_raw_value_features(
                 nb += 1;
             }
         }
-        let bkey = |sl: usize| -> (u8, i32, i32, [i16; 5], i16, u8, u8) {
-            let idx = s * 3 + sl;
-            let ok = alive[s][sl];
-            let maxhp = table.mons[idx].maxhp.max(1);
-            let hp_q = if ok {
-                ((cb.mons[idx].hp() as i32) * 10_000) / (maxhp as i32)
-            } else {
-                -1
-            };
-            let mut best_d = 0.0f32;
-            for e in 0..3usize {
-                if alive[opp][e] && pairs[s][sl][e].0 > best_d {
-                    best_d = pairs[s][sl][e].0;
-                }
-            }
-            let dmg_q = (best_d * 10_000.0) as i32;
-            (
-                u8::from(ok),
-                hp_q,
-                dmg_q,
-                table.mons[idx].stored_stats,
-                maxhp,
-                cb.mons[idx].status_raw(),
-                cb.mons[idx].item,
-            )
-        };
-        if bkey(bench[1]) > bkey(bench[0]) {
+        let a0 = alive[s][bench[0]];
+        let a1 = alive[s][bench[1]];
+        if a1 && !a0 {
             bench.swap(0, 1);
+        } else if a0 && a1 {
+            let bkey = |sl: usize| -> (i32, i32, [i16; 5], i16, u8, u8) {
+                let idx = s * 3 + sl;
+                let maxhp = table.mons[idx].maxhp.max(1);
+                let hp_q = ((cb.mons[idx].hp() as i32) * 10_000) / (maxhp as i32);
+                let mut best_d = 0.0f32;
+                for e in 0..3usize {
+                    if alive[opp][e] && pairs[s][sl][e].0 > best_d {
+                        best_d = pairs[s][sl][e].0;
+                    }
+                }
+                let dmg_q = (best_d * 10_000.0) as i32;
+                (
+                    hp_q,
+                    dmg_q,
+                    table.mons[idx].stored_stats,
+                    maxhp,
+                    cb.mons[idx].status_raw(),
+                    cb.mons[idx].item,
+                )
+            };
+            if bkey(bench[1]) > bkey(bench[0]) {
+                bench.swap(0, 1);
+            }
         }
         ord[s] = [act, bench[0], bench[1]];
     }
 
-    let turn_prog = (cb.turn as f32 / 80.0).clamp(0.0, 1.5);
-    let fly_bit = 1u32 << (table.flying_type & 31);
+    // Cross-side mirrored unwalled threat & hardest wall (0-ULP bench-invariant).
+    let mut best_unwalled = [0.0f32; 2];
+    let mut max_wall_hard_side = [0.0f32; 2];
+    for s in 0..2usize {
+        let opp = 1 - s;
+        let mut max_wh = 0.0f32;
+        let mut best_u = 0.0f32;
+        for a in 0..3usize {
+            if !alive[s][a] {
+                continue;
+            }
+            let mut min_own_d = f32::INFINITY;
+            for e in 0..3usize {
+                if alive[opp][e] {
+                    let d_me = pairs[s][a][e].0;
+                    if d_me < min_own_d {
+                        min_own_d = d_me;
+                    }
+                }
+            }
+            if min_own_d.is_finite() && min_own_d > best_u {
+                best_u = min_own_d;
+            }
+        }
+        for e in 0..3usize {
+            if !alive[opp][e] {
+                continue;
+            }
+            let mut best_dm = 0.0f32;
+            for a in 0..3usize {
+                if alive[s][a] {
+                    let d_me = pairs[s][a][e].0;
+                    if d_me > best_dm {
+                        best_dm = d_me;
+                    }
+                }
+            }
+            let hard = (1.0 / (best_dm + 0.12)).min(8.0) * (1.0 / 8.0);
+            if hard > max_wh {
+                max_wh = hard;
+            }
+        }
+        best_unwalled[s] = best_u;
+        max_wall_hard_side[s] = max_wh;
+    }
 
-    let encode_side = |side: usize| -> [f32; CF_VALUE_SIDE_DIM] {
-        let mut x = [0.0f32; CF_VALUE_SIDE_DIM];
+    let turn_prog = (cb.turn as f32 * (1.0 / 80.0)).clamp(0.0, 1.5);
+
+    let mut out = ([0.0f32; CF_VALUE_SIDE_DIM], [0.0f32; CF_VALUE_SIDE_DIM]);
+    for side in 0..2usize {
+        let x: &mut [f32; CF_VALUE_SIDE_DIM] = if side == 0 { &mut out.0 } else { &mut out.1 };
         let opp = 1 - side;
         let act = ord[side][0];
+        let opp_act = ord[opp][0];
         let a_idx = side * 3 + act;
         let a_mon = &cb.mons[a_idx];
         let a_ok = alive[side][act];
-        let a_r = roles[side][act];
+        let o_ok = alive[opp][opp_act];
+        let a_r = &roles[side][act];
 
         // 1. Active mon (28 floats: 0..28) + Active v3 extra (8 floats: 176..184)
         let mut rec_sum = 0.0f32;
-        let mut team_hb = 0.0f32;
-        let mut team_spikes = 0.0f32;
-        let mut team_forced_phaze = 0.0f32;
-        let mut team_spin = 0.0f32;
-        let mut team_sleep = 0.0f32;
-        let mut team_dbond = 0.0f32;
-        let mut team_leech = 0.0f32;
+        let mut team_flags = 0u32;
+        let mut team_pp_sum = 0u32;
+        let mut team_max_sum = 0u32;
+        let mut min_rec_frac = 1.0f32;
+        let mut safe_sw = 0.0f32;
+        let mut min_ratio = 1.0f32;
+
         if a_ok {
-            let a_maxhp = table.mons[a_idx].maxhp.max(1) as f32;
+            let am = &meta[side][act];
+            let inv_maxhp = am.inv_maxhp;
             let st = a_mon.status_raw();
             let cnt = a_mon.status_counter();
-            let ispec = table.item_spec(a_mon.item);
+            let ispec = am.ispec;
             rec_sum += a_r.hpp * 16.0 + 2.0 * a_r.rpp * 10.0;
-            team_hb = team_hb.max(a_r.has_hb);
-            team_spikes = team_spikes.max(a_r.has_spikes);
-            team_forced_phaze = team_forced_phaze.max(a_r.has_true_phaze);
-            team_spin = team_spin.max(a_r.has_spin);
-            team_sleep = team_sleep.max(a_r.has_sleep);
-            team_dbond = team_dbond.max(a_r.has_dbond);
-            team_leech = team_leech.max(a_r.has_leech_seed);
+            team_flags |= a_r.flags;
+            team_pp_sum += u32::from(a_r.sum_pp);
+            team_max_sum += u32::from(a_r.sum_max);
+            if (a_r.flags & role_bit::ANY_REC) != 0 && a_r.min_rec_frac < min_rec_frac {
+                min_rec_frac = a_r.min_rec_frac;
+            }
             x[0] = 1.0;
-            x[1] = (a_mon.hp() as f32 / a_maxhp).clamp(0.0, 1.0);
-            x[2] = ((a_mon.sub_hp() as f32 / a_maxhp) * 4.0).clamp(0.0, 1.0);
-            x[3] = (expected_sleep_turns(cb, side, act) as f32 / 4.0).clamp(0.0, 1.0);
+            x[1] = (am.hp_f * inv_maxhp).clamp(0.0, 1.0);
+            x[2] = ((a_mon.sub_hp() as f32 * inv_maxhp) * 4.0).clamp(0.0, 1.0);
+            x[3] = (expected_sleep_turns(cb, side, act) as f32 * 0.25).clamp(0.0, 1.0);
             x[4] = if st == Status::Par as u8 { 1.0 } else { 0.0 };
             x[5] = if st == Status::Brn as u8 { 1.0 } else { 0.0 };
             x[6] = if st == Status::Psn as u8 { 1.0 } else { 0.0 };
             x[7] = if st == Status::Tox as u8 {
-                ((cnt & 0x0F) as f32 + 1.0).min(8.0) / 8.0
+                ((cnt & 0x0F) as f32 + 1.0).min(8.0) * 0.125
             } else {
                 0.0
             };
             x[8] = if st == Status::Frz as u8 { 1.0 } else { 0.0 };
-            x[9] = (a_mon.boosts[0] as f32 / 4.0).clamp(-1.5, 1.5);
-            x[10] = (a_mon.boosts[1] as f32 / 4.0).clamp(-1.5, 1.5);
-            x[11] = (a_mon.boosts[2] as f32 / 4.0).clamp(-1.5, 1.5);
-            x[12] = (a_mon.boosts[3] as f32 / 4.0).clamp(-1.5, 1.5);
-            x[13] = (a_mon.boosts[4] as f32 / 4.0).clamp(-1.5, 1.5);
+            x[9] = (a_mon.boosts[0] as f32 * 0.25).clamp(-1.5, 1.5);
+            x[10] = (a_mon.boosts[1] as f32 * 0.25).clamp(-1.5, 1.5);
+            x[11] = (a_mon.boosts[2] as f32 * 0.25).clamp(-1.5, 1.5);
+            x[12] = (a_mon.boosts[3] as f32 * 0.25).clamp(-1.5, 1.5);
+            x[13] = (a_mon.boosts[4] as f32 * 0.25).clamp(-1.5, 1.5);
             x[14] = if ispec.is_leftovers { 1.0 } else { 0.0 };
             x[15] = if ispec.is_mintberry || ispec.is_miracleberry { 1.0 } else { 0.0 };
             x[16] = if ispec.is_goldberry || ispec.is_berry_juice || ispec.is_berry {
@@ -1162,7 +1323,7 @@ pub fn extract_raw_value_features(
             x[20] = a_r.rpp;
             x[21] = a_r.min_atk_pp;
             x[22] = a_r.tot_pp;
-            x[23] = a_r.has_st;
+            x[23] = a_r.flag(role_bit::ST);
             x[24] = if (a_mon.vol_flags & vol_bit::PERISH_SONG) != 0 {
                 match a_mon.perish_turns() {
                     1 => 1.0,
@@ -1190,11 +1351,11 @@ pub fn extract_raw_value_features(
             x[176] = if ispec.is_focus_band { 1.0 } else { 0.0 };
             x[177] = if ispec.is_brightpowder { 1.0 } else { 0.0 };
             x[178] = if ispec.is_scope_lens { 1.0 } else { 0.0 };
-            x[179] = a_r.has_dbond;
-            x[180] = a_r.has_leech_seed;
-            x[181] = a_r.has_endure;
+            x[179] = a_r.flag(role_bit::DBOND);
+            x[180] = a_r.flag(role_bit::LEECH_SEED);
+            x[181] = a_r.flag(role_bit::ENDURE);
             x[182] = reversal_threat_200bp(cb, table, side, act, a_r.reversal_slot, &alive[opp]);
-            x[183] = a_r.has_weather_or_screen;
+            x[183] = a_r.flag(role_bit::WEATHER_OR_SCREEN);
         }
 
         // 2. Canonical Bench 1 & 2 (2 * 20 = 40 floats: 28..68) + v3 Bench extra (2 * 16 = 32 floats: 144..176)
@@ -1207,23 +1368,34 @@ pub fn extract_raw_value_features(
             }
             let idx = side * 3 + sl;
             let m = &cb.mons[idx];
-            let maxhp = table.mons[idx].maxhp.max(1) as f32;
+            let mm = &meta[side][sl];
+            let inv_maxhp = mm.inv_maxhp;
             let ehp = entry_hp(cb, table, side, sl).max(0) as f32;
+            let ehp_frac = (ehp * inv_maxhp).clamp(0.0, 1.0);
             let st = m.status_raw();
-            let ispec = table.item_spec(m.item);
-            let mr = roles[side][sl];
+            let ispec = mm.ispec;
+            let mr = &roles[side][sl];
             rec_sum += mr.hpp * 16.0 + 2.0 * mr.rpp * 10.0;
-            team_hb = team_hb.max(mr.has_hb);
-            team_spikes = team_spikes.max(mr.has_spikes);
-            team_forced_phaze = team_forced_phaze.max(mr.has_true_phaze);
-            team_spin = team_spin.max(mr.has_spin);
-            team_sleep = team_sleep.max(mr.has_sleep);
-            team_dbond = team_dbond.max(mr.has_dbond);
-            team_leech = team_leech.max(mr.has_leech_seed);
+            team_flags |= mr.flags;
+            team_pp_sum += u32::from(mr.sum_pp);
+            team_max_sum += u32::from(mr.sum_max);
+            if (mr.flags & role_bit::ANY_REC) != 0 && mr.min_rec_frac < min_rec_frac {
+                min_rec_frac = mr.min_rec_frac;
+            }
+            if o_ok && ehp_frac > 0.05 {
+                let f_dm = pairs[opp][opp_act][sl].0;
+                let ratio = (f_dm / ehp_frac).clamp(0.0, 1.5);
+                if ratio < 0.45 {
+                    safe_sw += 1.0;
+                }
+                if ratio < min_ratio {
+                    min_ratio = ratio;
+                }
+            }
             x[base] = 1.0;
-            x[base + 1] = (m.hp() as f32 / maxhp).clamp(0.0, 1.0);
-            x[base + 2] = (ehp / maxhp).clamp(0.0, 1.0);
-            x[base + 3] = (expected_sleep_turns(cb, side, sl) as f32 / 4.0).clamp(0.0, 1.0);
+            x[base + 1] = (mm.hp_f * inv_maxhp).clamp(0.0, 1.0);
+            x[base + 2] = ehp_frac;
+            x[base + 3] = (expected_sleep_turns(cb, side, sl) as f32 * 0.25).clamp(0.0, 1.0);
             x[base + 4] = if st == Status::Par as u8 { 1.0 } else { 0.0 };
             x[base + 5] = if st == Status::Brn as u8 { 1.0 } else { 0.0 };
             x[base + 6] = if st == Status::Psn as u8 || st == Status::Tox as u8 {
@@ -1247,24 +1419,24 @@ pub fn extract_raw_value_features(
             x[base + 11] = mr.rpp;
             x[base + 12] = mr.min_atk_pp;
             x[base + 13] = mr.tot_pp;
-            x[base + 14] = mr.has_st;
-            x[base + 15] = mr.has_hb;
-            x[base + 16] = mr.has_boom;
-            x[base + 17] = mr.has_setup;
-            x[base + 18] = mr.has_phaze;
-            x[base + 19] = mr.has_disrupt;
+            x[base + 14] = mr.flag(role_bit::ST);
+            x[base + 15] = mr.flag(role_bit::HB);
+            x[base + 16] = mr.flag(role_bit::BOOM);
+            x[base + 17] = mr.flag(role_bit::SETUP);
+            x[base + 18] = mr.flag(role_bit::PHAZE);
+            x[base + 19] = mr.flag(role_bit::DISRUPT);
 
             // v3 Bench extra (16 floats per bench slot: 144..160 and 160..176)
-            x[v3_base] = mr.has_spikes;
-            x[v3_base + 1] = mr.has_spin;
-            x[v3_base + 2] = mr.has_bp;
-            x[v3_base + 3] = mr.has_sleep;
-            x[v3_base + 4] = mr.has_par_tox;
-            x[v3_base + 5] = mr.has_dbond;
-            x[v3_base + 6] = mr.has_leech_seed;
-            x[v3_base + 7] = mr.has_endure;
+            x[v3_base] = mr.flag(role_bit::SPIKES);
+            x[v3_base + 1] = mr.flag(role_bit::SPIN);
+            x[v3_base + 2] = mr.flag(role_bit::BP);
+            x[v3_base + 3] = mr.flag(role_bit::SLEEP);
+            x[v3_base + 4] = mr.flag(role_bit::PAR_TOX);
+            x[v3_base + 5] = mr.flag(role_bit::DBOND);
+            x[v3_base + 6] = mr.flag(role_bit::LEECH_SEED);
+            x[v3_base + 7] = mr.flag(role_bit::ENDURE);
             x[v3_base + 8] = reversal_threat_200bp(cb, table, side, sl, mr.reversal_slot, &alive[opp]);
-            x[v3_base + 9] = mr.has_weather_or_screen;
+            x[v3_base + 9] = mr.flag(role_bit::WEATHER_OR_SCREEN);
             x[v3_base + 10] = if ispec.is_mintberry || ispec.is_miracleberry { 1.0 } else { 0.0 };
             x[v3_base + 11] = if ispec.is_goldberry || ispec.is_berry_juice || ispec.is_berry {
                 1.0
@@ -1278,25 +1450,28 @@ pub fn extract_raw_value_features(
                 0.0
             };
             x[v3_base + 14] = if ispec.is_berserk_gene { 1.0 } else { 0.0 };
-            x[v3_base + 15] = (f32::from(table.mons[idx].stored_stats[4]) / 350.0).clamp(0.0, 2.0);
+            x[v3_base + 15] = (f32::from(table.mons[idx].stored_stats[4]) * (1.0 / 350.0)).clamp(0.0, 2.0);
         }
 
         // 3. Ordered 3x3 Matchup Tensor (9 * 5 = 45 floats: 68..113)
-        let my_alive_cnt = cb.sides[side].alive_mask.count_ones();
-        let opp_alive_cnt = cb.sides[opp].alive_mask.count_ones();
+        let my_alive_cnt = alive_cnt[side];
+        let opp_alive_cnt = alive_cnt[opp];
         let mut off = 68usize;
-        let mut max_wall_hard = 0.0f32;
         for i in 0..3usize {
             let a = ord[side][i];
+            if !alive[side][a] {
+                off += 15;
+                continue;
+            }
+            let sa = speeds[side][a];
             for j in 0..3usize {
                 let e = ord[opp][j];
-                if alive[side][a] && alive[opp][e] {
+                if alive[opp][e] {
                     let (dm, dc, ko, _) = pairs[side][a][e];
-                    let sa = speeds[side][a];
                     let se = speeds[opp][e];
                     let scmp = if sa > se { 1.0 } else if sa < se { -1.0 } else { 0.0 };
-                    let er = roles[opp][e];
-                    let e_lefties = table.item_spec(cb.mons[opp * 3 + e].item).is_leftovers;
+                    let er = &roles[opp][e];
+                    let e_lefties = meta[opp][e].ispec.is_leftovers;
                     let walls = if er.hpp > 0.0 && dm < 0.45 {
                         1.0
                     } else if er.rpp > 0.0 && dm < 0.38 {
@@ -1315,69 +1490,11 @@ pub fn extract_raw_value_features(
                 off += 5;
             }
         }
-        // Hardest living foe to break + unwalled threats (0-ULP bench-invariant min/max over pairs).
-        let mut worst_unwalled_foe = 0.0f32;
-        for e in 0..3usize {
-            if !alive[opp][e] {
-                continue;
-            }
-            let mut best_dm = 0.0f32;
-            let mut min_foe_d = f32::INFINITY;
-            for a in 0..3usize {
-                if alive[side][a] {
-                    let d_me = pairs[side][a][e].0;
-                    if d_me > best_dm {
-                        best_dm = d_me;
-                    }
-                    let d_foe = pairs[opp][e][a].0;
-                    if d_foe < min_foe_d {
-                        min_foe_d = d_foe;
-                    }
-                }
-            }
-            let hard = (1.0 / (best_dm + 0.12)).min(8.0) / 8.0;
-            if hard > max_wall_hard {
-                max_wall_hard = hard;
-            }
-            if min_foe_d.is_finite() && min_foe_d > worst_unwalled_foe {
-                worst_unwalled_foe = min_foe_d;
-            }
-        }
-        let mut best_unwalled_own = 0.0f32;
-        for a in 0..3usize {
-            if !alive[side][a] {
-                continue;
-            }
-            let mut min_own_d = f32::INFINITY;
-            for e in 0..3usize {
-                if alive[opp][e] {
-                    let d_me = pairs[side][a][e].0;
-                    if d_me < min_own_d {
-                        min_own_d = d_me;
-                    }
-                }
-            }
-            if min_own_d.is_finite() && min_own_d > best_unwalled_own {
-                best_unwalled_own = min_own_d;
-            }
-        }
 
         // 4. Global Side Summary (15 floats: 113..128)
-        let mut opp_grounded = 0u32;
-        let mut opp_asleep = false;
-        for sl in 0..3usize {
-            if alive[opp][sl] {
-                if (table.mons[opp * 3 + sl].type_mask & fly_bit) == 0 {
-                    opp_grounded += 1;
-                }
-                if cb.mons[opp * 3 + sl].status_raw() == Status::Slp as u8 {
-                    opp_asleep = true;
-                }
-            }
-        }
-        let opp_act = ord[opp][0];
+        let opp_grounded = grounded_cnt[opp];
         let mut max_boom_vs_act = 0.0f32;
-        if my_alive_cnt >= 2 && alive[opp][opp_act] {
+        if my_alive_cnt >= 2 && o_ok {
             for a in 0..3usize {
                 if alive[side][a] && pairs[side][a][opp_act].3 > max_boom_vs_act {
                     max_boom_vs_act = pairs[side][a][opp_act].3;
@@ -1385,123 +1502,215 @@ pub fn extract_raw_value_features(
             }
         }
 
-        x[113] = (my_alive_cnt as f32) / 3.0;
+        x[113] = (my_alive_cnt as f32) * (1.0 / 3.0);
         x[114] = if opp_alive_cnt >= 2 && spikes_layers(cb, opp) > 0 {
-            (opp_grounded as f32) / 3.0
+            (opp_grounded as f32) * (1.0 / 3.0)
         } else {
             0.0
         };
-        x[115] = (cb.sides[side].reflect_turns as f32 / 5.0).clamp(0.0, 1.0);
-        x[116] = (cb.sides[side].lightscreen_turns as f32 / 5.0).clamp(0.0, 1.0);
-        x[117] = (cb.sides[side].safeguard_turns as f32 / 5.0).clamp(0.0, 1.0);
-        x[118] = if opp_asleep { 1.0 } else { 0.0 };
-        x[119] = team_hb;
-        x[120] = if a_ok { a_r.has_cnt_purs } else { 0.0 };
-        x[121] = if a_ok { a_r.has_boom } else { 0.0 };
-        x[122] = if a_ok { a_r.has_setup } else { 0.0 };
-        x[123] = if a_ok { a_r.has_phaze } else { 0.0 };
+        x[115] = (cb.sides[side].reflect_turns as f32 * 0.2).clamp(0.0, 1.0);
+        x[116] = (cb.sides[side].lightscreen_turns as f32 * 0.2).clamp(0.0, 1.0);
+        x[117] = (cb.sides[side].safeguard_turns as f32 * 0.2).clamp(0.0, 1.0);
+        x[118] = if side_has_asleep[opp] { 1.0 } else { 0.0 };
+        x[119] = if (team_flags & role_bit::HB) != 0 { 1.0 } else { 0.0 };
+        x[120] = if a_ok { a_r.flag(role_bit::CNT_PURS) } else { 0.0 };
+        x[121] = if a_ok { a_r.flag(role_bit::BOOM) } else { 0.0 };
+        x[122] = if a_ok { a_r.flag(role_bit::SETUP) } else { 0.0 };
+        x[123] = if a_ok { a_r.flag(role_bit::PHAZE) } else { 0.0 };
         x[124] = max_boom_vs_act;
-        x[125] = ((1.0 + rec_sum / 8.0).ln() / 4.0).clamp(0.0, 1.5);
-        x[126] = max_wall_hard;
+        x[125] = if rec_sum > 0.0 {
+            ((1.0 + rec_sum * 0.125).ln() * 0.25).clamp(0.0, 1.5)
+        } else {
+            0.0
+        };
+        x[126] = max_wall_hard_side[side];
         x[127] = turn_prog;
 
-        // 5. v2 High-Signal Mechanical Extension (16 floats: 128..144, O(1) reusing `roles` & `pairs`)
-        let o_ok = alive[opp][opp_act];
+        // 5. v2 High-Signal Mechanical Extension (16 floats: 128..144)
         if a_ok {
-            x[128] = a_r.has_bp;
-            x[129] = a_r.has_spikes;
-            x[130] = a_r.has_spin;
-            x[131] = a_r.has_hb;
-            x[132] = a_r.has_sleep;
-            x[133] = a_r.has_par_tox;
+            x[128] = a_r.flag(role_bit::BP);
+            x[129] = a_r.flag(role_bit::SPIKES);
+            x[130] = a_r.flag(role_bit::SPIN);
+            x[131] = a_r.flag(role_bit::HB);
+            x[132] = a_r.flag(role_bit::SLEEP);
+            x[133] = a_r.flag(role_bit::PAR_TOX);
 
-            // Active Boom threat vs foe active (when alive >= 2)
             if o_ok && my_alive_cnt >= 2 {
                 x[138] = pairs[side][act][opp_act].3;
             }
-            // Active defensive wall vs foe active
-            if o_ok {
-                let f_dm = pairs[opp][opp_act][act].0;
-                let a_hpp = x[19];
-                let a_rpp = x[20];
-                let a_left = x[14];
-                x[139] = if a_hpp > 0.0 && f_dm < 0.45 {
-                    1.0
-                } else if a_rpp > 0.0 && f_dm < 0.38 {
-                    0.7
-                } else if a_left > 0.0 && f_dm < 0.22 {
-                    0.4
-                } else {
-                    0.0
-                };
-            }
-            // Pure mechanical stored stat magnitudes (species-ID-free)
+            // x[139] is filled after both sides encode as exact mirror of opp's x[72]!
             let st = &table.mons[a_idx].stored_stats;
-            x[140] = (f32::from(st[0]) / 350.0).clamp(0.0, 2.0);
-            x[141] = (f32::from(st[1]) / 350.0).clamp(0.0, 2.0);
-            x[142] = (f32::from(st[2]) / 350.0).clamp(0.0, 2.0);
-            x[143] = (f32::from(st[3]) / 350.0).clamp(0.0, 2.0);
+            x[140] = (f32::from(st[0]) * (1.0 / 350.0)).clamp(0.0, 2.0);
+            x[141] = (f32::from(st[1]) * (1.0 / 350.0)).clamp(0.0, 2.0);
+            x[142] = (f32::from(st[2]) * (1.0 / 350.0)).clamp(0.0, 2.0);
+            x[143] = (f32::from(st[3]) * (1.0 / 350.0)).clamp(0.0, 2.0);
         }
 
-        let mut safe_sw = 0.0f32;
-        let mut min_ratio = 1.0f32;
-        let mut team_pp_sum = 0u32;
-        let mut team_max_sum = 0u32;
-        let mut min_rec_frac = 1.0f32;
-        let mut any_rec = false;
-        for sl in 0..3usize {
-            if !alive[side][sl] {
-                continue;
-            }
-            let mr = roles[side][sl];
-            team_pp_sum += mr.sum_pp;
-            team_max_sum += mr.sum_max;
-            if mr.any_rec {
-                any_rec = true;
-                if mr.min_rec_frac < min_rec_frac {
-                    min_rec_frac = mr.min_rec_frac;
-                }
-            }
-            if sl != act && o_ok {
-                let idx = side * 3 + sl;
-                let maxhp = table.mons[idx].maxhp.max(1) as f32;
-                let ehp_frac = (entry_hp(cb, table, side, sl).max(0) as f32 / maxhp).clamp(0.0, 1.0);
-                if ehp_frac > 0.05 {
-                    let f_dm = pairs[opp][opp_act][sl].0;
-                    let ratio = (f_dm / ehp_frac).clamp(0.0, 1.5);
-                    if ratio < 0.45 {
-                        safe_sw += 1.0;
-                    }
-                    if ratio < min_ratio {
-                        min_ratio = ratio;
-                    }
-                }
-            }
-        }
-        x[134] = (safe_sw / 2.0).clamp(0.0, 1.0);
+        x[134] = (safe_sw * 0.5).clamp(0.0, 1.0);
         x[135] = (1.0 - min_ratio.min(1.0)).clamp(0.0, 1.0);
         x[136] = if team_max_sum > 0 {
-            (team_pp_sum as f32 / team_max_sum as f32).clamp(0.0, 1.0)
+            if team_pp_sum >= team_max_sum {
+                1.0
+            } else {
+                (team_pp_sum as f32 / team_max_sum as f32).clamp(0.0, 1.0)
+            }
         } else {
             0.0
         };
-        x[137] = if any_rec { min_rec_frac.clamp(0.0, 1.0) } else { 0.0 };
+        x[137] = if (team_flags & role_bit::ANY_REC) != 0 {
+            min_rec_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         // 6. v3 Team-level Turn-1 Interactions (8 floats: 184..192)
-        let opp_grounded_frac = (opp_grounded as f32) / 3.0;
+        let team_spikes = if (team_flags & role_bit::SPIKES) != 0 { 1.0 } else { 0.0 };
+        let team_forced_phaze = if (team_flags & role_bit::TRUE_PHAZE) != 0 { 1.0 } else { 0.0 };
+        let opp_grounded_frac = (opp_grounded as f32) * (1.0 / 3.0);
         x[184] = if opp_alive_cnt >= 2 { team_spikes * opp_grounded_frac } else { 0.0 };
         x[185] = if opp_alive_cnt >= 2 { team_spikes * team_forced_phaze } else { 0.0 };
-        x[186] = team_spin;
-        x[187] = team_sleep;
-        x[188] = team_dbond;
-        x[189] = team_leech;
-        x[190] = worst_unwalled_foe;
-        x[191] = best_unwalled_own;
-        x
-    };
+        x[186] = if (team_flags & role_bit::SPIN) != 0 { 1.0 } else { 0.0 };
+        x[187] = if (team_flags & role_bit::SLEEP) != 0 { 1.0 } else { 0.0 };
+        x[188] = if (team_flags & role_bit::DBOND) != 0 { 1.0 } else { 0.0 };
+        x[189] = if (team_flags & role_bit::LEECH_SEED) != 0 { 1.0 } else { 0.0 };
+        x[190] = best_unwalled[opp];
+        x[191] = best_unwalled[side];
+    }
 
-    (encode_side(0), encode_side(1))
+    // Active defensive wall vs foe active is bit-identical to opponent's active-vs-active wall x[72].
+    out.0[139] = out.1[72];
+    out.1[139] = out.0[72];
+    out
 }
+
+// =========================================================================
+// Compile-time dead-neuron compaction & 64B-aligned weight packing for CF-V_net.
+// Automatically adapts to any updated weights in `compact_cf_weights.rs`.
+// =========================================================================
+
+#[repr(C, align(64))]
+struct AlignedBuf<T>(T);
+
+const fn cf_v_is_h1_live(h: usize) -> bool {
+    let mut w2_nz = false;
+    let mut j = 0;
+    while j < CF_VALUE_H2 {
+        if CF_V_W2_PLUS_T[h][j] != 0.0 || CF_V_W2_MINUS_T[h][j] != 0.0 {
+            w2_nz = true;
+            break;
+        }
+        j += 1;
+    }
+    if !w2_nz {
+        return false;
+    }
+    if CF_V_B1[h] > 0.0 {
+        return true;
+    }
+    let mut k = 0;
+    while k < CF_VALUE_SIDE_DIM {
+        if CF_V_W1_PLUS_T[k][h] != 0.0 || CF_V_W1_MINUS_T[k][h] != 0.0 {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+const fn cf_v_build_live_h1() -> (usize, [usize; CF_VALUE_H1]) {
+    let mut map = [0usize; CF_VALUE_H1];
+    let mut n = 0usize;
+    let mut h = 0usize;
+    while h < CF_VALUE_H1 {
+        if cf_v_is_h1_live(h) {
+            map[n] = h;
+            n += 1;
+        }
+        h += 1;
+    }
+    (n, map)
+}
+
+const CF_V_LIVE_META: (usize, [usize; CF_VALUE_H1]) = cf_v_build_live_h1();
+const CF_V_LIVE_H1: usize = CF_V_LIVE_META.0;
+const CF_V_LIVE_MAP: [usize; CF_VALUE_H1] = CF_V_LIVE_META.1;
+// Pad live H1 count up to next multiple of 16 on x86_64 (supports AVX-512, AVX2, and SSE2
+// runtime dispatch with one 64B-aligned table) and multiple of 4 on NEON/WASM/scalar.
+#[cfg(target_arch = "x86_64")]
+const CF_V_LIVE_H1_PAD: usize = (CF_V_LIVE_H1 + 15) & !15;
+#[cfg(not(target_arch = "x86_64"))]
+const CF_V_LIVE_H1_PAD: usize = (CF_V_LIVE_H1 + 3) & !3;
+
+const fn cf_v_pack_b1() -> [f32; CF_V_LIVE_H1_PAD] {
+    let mut out = [0.0f32; CF_V_LIVE_H1_PAD];
+    let mut i = 0;
+    while i < CF_V_LIVE_H1 {
+        out[i] = CF_V_B1[CF_V_LIVE_MAP[i]];
+        i += 1;
+    }
+    out
+}
+
+const fn cf_v_pack_w1(src: &[[f32; CF_VALUE_H1]; CF_VALUE_SIDE_DIM]) -> [[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM] {
+    let mut out = [[0.0f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM];
+    let mut k = 0;
+    while k < CF_VALUE_SIDE_DIM {
+        let mut i = 0;
+        while i < CF_V_LIVE_H1 {
+            out[k][i] = src[k][CF_V_LIVE_MAP[i]];
+            i += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+const fn cf_v_pack_w2(src: &[[f32; CF_VALUE_H2]; CF_VALUE_H1]) -> [[f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD] {
+    let mut out = [[0.0f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD];
+    let mut i = 0;
+    while i < CF_V_LIVE_H1 {
+        let h = CF_V_LIVE_MAP[i];
+        let mut j = 0;
+        while j < CF_VALUE_H2 {
+            out[i][j] = src[h][j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+const fn cf_v_row_nz_mask(src: &[[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM]) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    let mut k = 0;
+    while k < CF_VALUE_SIDE_DIM {
+        let mut i = 0;
+        while i < CF_V_LIVE_H1 {
+            if src[k][i] != 0.0 {
+                out[k >> 6] |= 1u64 << (k & 63);
+                break;
+            }
+            i += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+static CF_V_B1_PACK: AlignedBuf<[f32; CF_V_LIVE_H1_PAD]> = AlignedBuf(cf_v_pack_b1());
+static CF_V_W1_PLUS_PACK: AlignedBuf<[[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM]> =
+    AlignedBuf(cf_v_pack_w1(&CF_V_W1_PLUS_T));
+static CF_V_W1_MINUS_PACK: AlignedBuf<[[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM]> =
+    AlignedBuf(cf_v_pack_w1(&CF_V_W1_MINUS_T));
+static CF_V_W2_PLUS_PACK: AlignedBuf<[[f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD]> =
+    AlignedBuf(cf_v_pack_w2(&CF_V_W2_PLUS_T));
+static CF_V_W2_MINUS_PACK: AlignedBuf<[[f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD]> =
+    AlignedBuf(cf_v_pack_w2(&CF_V_W2_MINUS_T));
+static CF_V_B2_PACK: AlignedBuf<[f32; CF_VALUE_H2]> = AlignedBuf(CF_V_B2);
+static CF_V_W_OUT_PACK: AlignedBuf<[f32; CF_VALUE_H2]> = AlignedBuf(CF_V_W_OUT);
+static CF_V_W_LIN_PACK: AlignedBuf<[f32; CF_VALUE_SIDE_DIM]> = AlignedBuf(CF_V_W_LIN);
+const CF_V_W1_PLUS_MASK: [u64; 3] = cf_v_row_nz_mask(&CF_V_W1_PLUS_PACK.0);
+const CF_V_W1_MINUS_MASK: [u64; 3] = cf_v_row_nz_mask(&CF_V_W1_MINUS_PACK.0);
 
 /// Pure forward logit of the embedded Direct Raw-Board `CF-V_net v4`:
 /// 192-dim linear rule base (`CF_V_W_LIN`) + compact 0-ULP antisymmetric Siamese residual MLP
@@ -1511,54 +1720,565 @@ pub fn eval_cf_value_logit_from_features(
     x0: &[f32; CF_VALUE_SIDE_DIM],
     x1: &[f32; CF_VALUE_SIDE_DIM],
 ) -> f32 {
+    eval_cf_full_simd(x0, x1)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+    use core::arch::aarch64::*;
+    use core::mem::MaybeUninit;
+    const VEC_H1: usize = CF_V_LIVE_H1_PAD / 4;
+    const VEC_H2: usize = CF_VALUE_H2 / 4;
+    unsafe {
+        let mut xs_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+        let mut xd_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+        let xsp = xs_buf.as_mut_ptr() as *mut f32;
+        let xdp = xd_buf.as_mut_ptr() as *mut f32;
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let wl_ptr = CF_V_W_LIN_PACK.0.as_ptr();
+
+        let zero = vdupq_n_f32(0.0);
+        let bit_w = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        let mut z_lin_v = zero;
+        let mut xs_mask = [0u64; 3];
+        let mut xd_mask = [0u64; 3];
+
+        // Branchless 4-wide NEON feature sum/diff + linear dot + 192-bit non-zero bitmasks.
+        for g in 0..3usize {
+            let mut sm = 0u64;
+            let mut dm = 0u64;
+            let base = g * 64;
+            for c in 0..16usize {
+                let k = base + c * 4;
+                let a = vld1q_f32(p0.add(k));
+                let b = vld1q_f32(p1.add(k));
+                let xs = vaddq_f32(a, b);
+                let xd = vsubq_f32(a, b);
+                vst1q_f32(xsp.add(k), xs);
+                vst1q_f32(xdp.add(k), xd);
+                z_lin_v = vfmaq_f32(z_lin_v, vld1q_f32(wl_ptr.add(k)), xd);
+                let s_nz = vmvnq_u32(vceqq_f32(xs, zero));
+                let d_nz = vmvnq_u32(vceqq_f32(xd, zero));
+                let sb = vaddvq_u32(vandq_u32(s_nz, bit_w)) as u64;
+                let db = vaddvq_u32(vandq_u32(d_nz, bit_w)) as u64;
+                sm |= sb << (c * 4);
+                dm |= db << (c * 4);
+            }
+            xs_mask[g] = sm & CF_V_W1_PLUS_MASK[g];
+            xd_mask[g] = dm & CF_V_W1_MINUS_MASK[g];
+        }
+
+        // Layer 1A: accumulate a1[0..PAD] in NEON registers (zero stack spills).
+        let mut a1_v = [zero; VEC_H1];
+        let b1_ptr = CF_V_B1_PACK.0.as_ptr();
+        for c in 0..VEC_H1 {
+            a1_v[c] = vld1q_f32(b1_ptr.add(c * 4));
+        }
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xs_mask[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = vdupq_n_f32(*xsp.add(k));
+                let rp = CF_V_W1_PLUS_PACK.0.get_unchecked(k).as_ptr();
+                for c in 0..VEC_H1 {
+                    a1_v[c] = vfmaq_f32(a1_v[c], vld1q_f32(rp.add(c * 4)), s);
+                }
+            }
+        }
+        // Spill a1 once (176B) before Pass 1B so Pass 1B also gets all registers cleanly.
+        let mut a1_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let a1p = a1_buf.as_mut_ptr() as *mut f32;
+        for c in 0..VEC_H1 {
+            vst1q_f32(a1p.add(c * 4), a1_v[c]);
+        }
+
+        // Layer 1B: accumulate b1[0..PAD] in NEON registers.
+        let mut b1_v = [zero; VEC_H1];
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xd_mask[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let d = vdupq_n_f32(*xdp.add(k));
+                let rp = CF_V_W1_MINUS_PACK.0.get_unchecked(k).as_ptr();
+                for c in 0..VEC_H1 {
+                    b1_v[c] = vfmaq_f32(b1_v[c], vld1q_f32(rp.add(c * 4)), d);
+                }
+            }
+        }
+
+        // ReLU + Siamese sum/diff + 64-bit active masks for Layer 2 (zero _bzero!).
+        let mut hs_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let mut hd_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let hsp = hs_buf.as_mut_ptr() as *mut f32;
+        let hdp = hd_buf.as_mut_ptr() as *mut f32;
+        let mut hs_mask = 0u64;
+        let mut hd_mask = 0u64;
+        for c in 0..VEC_H1 {
+            let a = vld1q_f32(a1p.add(c * 4));
+            let b = b1_v[c];
+            let h0 = vmaxq_f32(vaddq_f32(a, b), zero);
+            let h1 = vmaxq_f32(vsubq_f32(a, b), zero);
+            let hs = vaddq_f32(h0, h1);
+            let hd = vsubq_f32(h0, h1);
+            vst1q_f32(hsp.add(c * 4), hs);
+            vst1q_f32(hdp.add(c * 4), hd);
+            let sb = vaddvq_u32(vandq_u32(vmvnq_u32(vceqq_f32(hs, zero)), bit_w)) as u64;
+            let db = vaddvq_u32(vandq_u32(vmvnq_u32(vceqq_f32(hd, zero)), bit_w)) as u64;
+            hs_mask |= sb << (c * 4);
+            hd_mask |= db << (c * 4);
+        }
+        let live_clip = if CF_V_LIVE_H1 >= 64 { u64::MAX } else { (1u64 << CF_V_LIVE_H1) - 1 };
+        hs_mask &= live_clip;
+        hd_mask &= live_clip;
+
+        // Layer 2: split a2 and b2 over sparse bitmasks (6 NEON regs each, zero spills!).
+        let mut a2_v = [zero; VEC_H2];
+        let b2_ptr = CF_V_B2_PACK.0.as_ptr();
+        for c in 0..VEC_H2 {
+            a2_v[c] = vld1q_f32(b2_ptr.add(c * 4));
+        }
+        while hs_mask != 0 {
+            let h = hs_mask.trailing_zeros() as usize;
+            hs_mask &= hs_mask - 1;
+            let s = vdupq_n_f32(*hsp.add(h));
+            let rp = CF_V_W2_PLUS_PACK.0.get_unchecked(h).as_ptr();
+            for c in 0..VEC_H2 {
+                a2_v[c] = vfmaq_f32(a2_v[c], vld1q_f32(rp.add(c * 4)), s);
+            }
+        }
+        let mut b2_v = [zero; VEC_H2];
+        while hd_mask != 0 {
+            let h = hd_mask.trailing_zeros() as usize;
+            hd_mask &= hd_mask - 1;
+            let d = vdupq_n_f32(*hdp.add(h));
+            let rp = CF_V_W2_MINUS_PACK.0.get_unchecked(h).as_ptr();
+            for c in 0..VEC_H2 {
+                b2_v[c] = vfmaq_f32(b2_v[c], vld1q_f32(rp.add(c * 4)), d);
+            }
+        }
+
+        // Output layer + symmetric pairwise reduction (0-ULP antisymmetric!).
+        let mut acc = zero;
+        let wo_ptr = CF_V_W_OUT_PACK.0.as_ptr();
+        for c in 0..VEC_H2 {
+            let a = a2_v[c];
+            let b = b2_v[c];
+            let d = vsubq_f32(vmaxq_f32(vaddq_f32(a, b), zero), vmaxq_f32(vsubq_f32(a, b), zero));
+            acc = vfmaq_f32(acc, vld1q_f32(wo_ptr.add(c * 4)), d);
+        }
+        let tot = vaddq_f32(z_lin_v, acc);
+        let sum2 = vadd_f32(vget_low_f32(tot), vget_high_f32(tot));
+        vget_lane_f32::<0>(sum2) + vget_lane_f32::<1>(sum2)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx2", target_feature = "fma"))]
+    {
+        return unsafe { eval_cf_full_avx512(x0, x1) };
+    }
+    #[cfg(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        not(target_feature = "avx512f")
+    ))]
+    {
+        return unsafe { eval_cf_full_avx2(x0, x1) };
+    }
+    #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                return unsafe { eval_cf_full_avx512(x0, x1) };
+            }
+            return unsafe { eval_cf_full_avx2(x0, x1) };
+        }
+        eval_cf_full_scalar(x0, x1)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn eval_cf_full_avx512(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+    use core::arch::x86_64::*;
+    use core::mem::MaybeUninit;
+    const VEC_H1: usize = CF_V_LIVE_H1_PAD / 16;
+    const VEC_H2: usize = CF_VALUE_H2 / 8;
+    unsafe {
+        let mut xs_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+        let mut xd_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+        let xsp = xs_buf.as_mut_ptr() as *mut f32;
+        let xdp = xd_buf.as_mut_ptr() as *mut f32;
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let wl_ptr = CF_V_W_LIN_PACK.0.as_ptr();
+        let zero512 = _mm512_setzero_ps();
+        let mut z_lin_v = zero512;
+        let mut xs_mask = [0u64; 3];
+        let mut xd_mask = [0u64; 3];
+        for g in 0..3usize {
+            let mut sm = 0u64;
+            let mut dm = 0u64;
+            let base = g * 64;
+            for c in 0..4usize {
+                let k = base + c * 16;
+                let a = _mm512_loadu_ps(p0.add(k));
+                let b = _mm512_loadu_ps(p1.add(k));
+                let xs = _mm512_add_ps(a, b);
+                let xd = _mm512_sub_ps(a, b);
+                _mm512_storeu_ps(xsp.add(k), xs);
+                _mm512_storeu_ps(xdp.add(k), xd);
+                z_lin_v = _mm512_fmadd_ps(_mm512_load_ps(wl_ptr.add(k)), xd, z_lin_v);
+                let sb = _mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(xs, zero512) as u64;
+                let db = _mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(xd, zero512) as u64;
+                sm |= sb << (c * 16);
+                dm |= db << (c * 16);
+            }
+            xs_mask[g] = sm & CF_V_W1_PLUS_MASK[g];
+            xd_mask[g] = dm & CF_V_W1_MINUS_MASK[g];
+        }
+        let mut a1_v = [zero512; VEC_H1];
+        let b1_ptr = CF_V_B1_PACK.0.as_ptr();
+        for c in 0..VEC_H1 {
+            a1_v[c] = _mm512_load_ps(b1_ptr.add(c * 16));
+        }
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xs_mask[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = _mm512_set1_ps(*xsp.add(k));
+                let rp = CF_V_W1_PLUS_PACK.0.get_unchecked(k).as_ptr();
+                for c in 0..VEC_H1 {
+                    a1_v[c] = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(c * 16)), s, a1_v[c]);
+                }
+            }
+        }
+        let mut b1_v = [zero512; VEC_H1];
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xd_mask[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let d = _mm512_set1_ps(*xdp.add(k));
+                let rp = CF_V_W1_MINUS_PACK.0.get_unchecked(k).as_ptr();
+                for c in 0..VEC_H1 {
+                    b1_v[c] = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(c * 16)), d, b1_v[c]);
+                }
+            }
+        }
+        let mut hs_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let mut hd_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let hsp = hs_buf.as_mut_ptr() as *mut f32;
+        let hdp = hd_buf.as_mut_ptr() as *mut f32;
+        let mut hs_mask = 0u64;
+        let mut hd_mask = 0u64;
+        for c in 0..VEC_H1 {
+            let h0 = _mm512_max_ps(_mm512_add_ps(a1_v[c], b1_v[c]), zero512);
+            let h1 = _mm512_max_ps(_mm512_sub_ps(a1_v[c], b1_v[c]), zero512);
+            let hs = _mm512_add_ps(h0, h1);
+            let hd = _mm512_sub_ps(h0, h1);
+            _mm512_storeu_ps(hsp.add(c * 16), hs);
+            _mm512_storeu_ps(hdp.add(c * 16), hd);
+            hs_mask |= (_mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(hs, zero512) as u64) << (c * 16);
+            hd_mask |= (_mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(hd, zero512) as u64) << (c * 16);
+        }
+        let live_clip = if CF_V_LIVE_H1 >= 64 { u64::MAX } else { (1u64 << CF_V_LIVE_H1) - 1 };
+        hs_mask &= live_clip;
+        hd_mask &= live_clip;
+
+        let zero256 = _mm256_setzero_ps();
+        let mut a2_v = [zero256; VEC_H2];
+        let b2_ptr = CF_V_B2_PACK.0.as_ptr();
+        for c in 0..VEC_H2 {
+            a2_v[c] = _mm256_loadu_ps(b2_ptr.add(c * 8));
+        }
+        while hs_mask != 0 {
+            let h = hs_mask.trailing_zeros() as usize;
+            hs_mask &= hs_mask - 1;
+            let s = _mm256_set1_ps(*hsp.add(h));
+            let rp = CF_V_W2_PLUS_PACK.0.get_unchecked(h).as_ptr();
+            for c in 0..VEC_H2 {
+                a2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), s, a2_v[c]);
+            }
+        }
+        let mut b2_v = [zero256; VEC_H2];
+        while hd_mask != 0 {
+            let h = hd_mask.trailing_zeros() as usize;
+            hd_mask &= hd_mask - 1;
+            let d = _mm256_set1_ps(*hdp.add(h));
+            let rp = CF_V_W2_MINUS_PACK.0.get_unchecked(h).as_ptr();
+            for c in 0..VEC_H2 {
+                b2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), d, b2_v[c]);
+            }
+        }
+        let mut acc = zero256;
+        let wo_ptr = CF_V_W_OUT_PACK.0.as_ptr();
+        for c in 0..VEC_H2 {
+            let d = _mm256_sub_ps(
+                _mm256_max_ps(_mm256_add_ps(a2_v[c], b2_v[c]), zero256),
+                _mm256_max_ps(_mm256_sub_ps(a2_v[c], b2_v[c]), zero256),
+            );
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo_ptr.add(c * 8)), d, acc);
+        }
+        let zl_lo = _mm512_castps512_ps256(z_lin_v);
+        let zl_hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(z_lin_v)));
+        let tot = _mm256_add_ps(acc, _mm256_add_ps(zl_lo, zl_hi));
+        let hi = _mm256_extractf128_ps::<1>(tot);
+        let lo = _mm256_castps256_ps128(tot);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
+        _mm_cvtss_f32(s1)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_cf_full_avx2(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+    use core::arch::x86_64::*;
+    use core::mem::MaybeUninit;
+    const VEC_H1: usize = CF_V_LIVE_H1_PAD / 8;
+    const VEC_H2: usize = CF_VALUE_H2 / 8;
+    unsafe {
+        let mut xs_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+        let mut xd_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+        let xsp = xs_buf.as_mut_ptr() as *mut f32;
+        let xdp = xd_buf.as_mut_ptr() as *mut f32;
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let wl_ptr = CF_V_W_LIN_PACK.0.as_ptr();
+        let zero = _mm256_setzero_ps();
+        let mut z_lin_v = zero;
+        let mut xs_mask = [0u64; 3];
+        let mut xd_mask = [0u64; 3];
+        for g in 0..3usize {
+            let mut sm = 0u64;
+            let mut dm = 0u64;
+            let base = g * 64;
+            for c in 0..8usize {
+                let k = base + c * 8;
+                let a = _mm256_loadu_ps(p0.add(k));
+                let b = _mm256_loadu_ps(p1.add(k));
+                let xs = _mm256_add_ps(a, b);
+                let xd = _mm256_sub_ps(a, b);
+                _mm256_storeu_ps(xsp.add(k), xs);
+                _mm256_storeu_ps(xdp.add(k), xd);
+                z_lin_v = _mm256_fmadd_ps(_mm256_load_ps(wl_ptr.add(k)), xd, z_lin_v);
+                let sb = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(xs, zero)) as u32 as u64;
+                let db = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(xd, zero)) as u32 as u64;
+                sm |= sb << (c * 8);
+                dm |= db << (c * 8);
+            }
+            xs_mask[g] = sm & CF_V_W1_PLUS_MASK[g];
+            xd_mask[g] = dm & CF_V_W1_MINUS_MASK[g];
+        }
+        let mut a1_v = [zero; VEC_H1];
+        let b1_ptr = CF_V_B1_PACK.0.as_ptr();
+        for c in 0..VEC_H1 {
+            a1_v[c] = _mm256_loadu_ps(b1_ptr.add(c * 8));
+        }
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xs_mask[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = _mm256_set1_ps(*xsp.add(k));
+                let rp = CF_V_W1_PLUS_PACK.0.get_unchecked(k).as_ptr();
+                for c in 0..VEC_H1 {
+                    a1_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), s, a1_v[c]);
+                }
+            }
+        }
+        let mut a1_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let a1p = a1_buf.as_mut_ptr() as *mut f32;
+        for c in 0..VEC_H1 {
+            _mm256_storeu_ps(a1p.add(c * 8), a1_v[c]);
+        }
+
+        let mut b1_v = [zero; VEC_H1];
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xd_mask[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let d = _mm256_set1_ps(*xdp.add(k));
+                let rp = CF_V_W1_MINUS_PACK.0.get_unchecked(k).as_ptr();
+                for c in 0..VEC_H1 {
+                    b1_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), d, b1_v[c]);
+                }
+            }
+        }
+        let mut hs_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let mut hd_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
+        let hsp = hs_buf.as_mut_ptr() as *mut f32;
+        let hdp = hd_buf.as_mut_ptr() as *mut f32;
+        let mut hs_mask = 0u64;
+        let mut hd_mask = 0u64;
+        for c in 0..VEC_H1 {
+            let a = _mm256_loadu_ps(a1p.add(c * 8));
+            let b = b1_v[c];
+            let h0 = _mm256_max_ps(_mm256_add_ps(a, b), zero);
+            let h1 = _mm256_max_ps(_mm256_sub_ps(a, b), zero);
+            let hs = _mm256_add_ps(h0, h1);
+            let hd = _mm256_sub_ps(h0, h1);
+            _mm256_storeu_ps(hsp.add(c * 8), hs);
+            _mm256_storeu_ps(hdp.add(c * 8), hd);
+            hs_mask |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(hs, zero)) as u32 as u64) << (c * 8);
+            hd_mask |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(hd, zero)) as u32 as u64) << (c * 8);
+        }
+        let live_clip = if CF_V_LIVE_H1 >= 64 { u64::MAX } else { (1u64 << CF_V_LIVE_H1) - 1 };
+        hs_mask &= live_clip;
+        hd_mask &= live_clip;
+
+        let mut a2_v = [zero; VEC_H2];
+        let b2_ptr = CF_V_B2_PACK.0.as_ptr();
+        for c in 0..VEC_H2 {
+            a2_v[c] = _mm256_loadu_ps(b2_ptr.add(c * 8));
+        }
+        while hs_mask != 0 {
+            let h = hs_mask.trailing_zeros() as usize;
+            hs_mask &= hs_mask - 1;
+            let s = _mm256_set1_ps(*hsp.add(h));
+            let rp = CF_V_W2_PLUS_PACK.0.get_unchecked(h).as_ptr();
+            for c in 0..VEC_H2 {
+                a2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), s, a2_v[c]);
+            }
+        }
+        let mut b2_v = [zero; VEC_H2];
+        while hd_mask != 0 {
+            let h = hd_mask.trailing_zeros() as usize;
+            hd_mask &= hd_mask - 1;
+            let d = _mm256_set1_ps(*hdp.add(h));
+            let rp = CF_V_W2_MINUS_PACK.0.get_unchecked(h).as_ptr();
+            for c in 0..VEC_H2 {
+                b2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), d, b2_v[c]);
+            }
+        }
+        let mut acc = zero;
+        let wo_ptr = CF_V_W_OUT_PACK.0.as_ptr();
+        for c in 0..VEC_H2 {
+            let d = _mm256_sub_ps(
+                _mm256_max_ps(_mm256_add_ps(a2_v[c], b2_v[c]), zero),
+                _mm256_max_ps(_mm256_sub_ps(a2_v[c], b2_v[c]), zero),
+            );
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo_ptr.add(c * 8)), d, acc);
+        }
+        let tot = _mm256_add_ps(z_lin_v, acc);
+        let hi = _mm256_extractf128_ps::<1>(tot);
+        let lo = _mm256_castps256_ps128(tot);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
+        _mm_cvtss_f32(s1)
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+    eval_cf_full_scalar(x0, x1)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[allow(dead_code)]
+#[inline]
+fn eval_cf_full_scalar(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+    use core::mem::MaybeUninit;
     let mut z_lin = 0.0f32;
-    let mut a1 = CF_V_B1;
-    let mut b1 = [0.0f32; CF_VALUE_H1];
-    for k in 0..CF_VALUE_SIDE_DIM {
-        let xs = x0[k] + x1[k];
-        if xs != 0.0 {
-            let row = &CF_V_W1_PLUS_T[k];
-            for h in 0..CF_VALUE_H1 {
-                a1[h] += xs * row[h];
+    let mut xs_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+    let mut xd_buf = MaybeUninit::<[f32; CF_VALUE_SIDE_DIM]>::uninit();
+    let mut xs_mask = [0u64; 3];
+    let mut xd_mask = [0u64; 3];
+    let xsp = xs_buf.as_mut_ptr() as *mut f32;
+    let xdp = xd_buf.as_mut_ptr() as *mut f32;
+    unsafe {
+        for k in 0..CF_VALUE_SIDE_DIM {
+            let a = x0[k];
+            let b = x1[k];
+            let xs = a + b;
+            let xd = a - b;
+            *xsp.add(k) = xs;
+            *xdp.add(k) = xd;
+            if xs != 0.0 {
+                xs_mask[k >> 6] |= 1u64 << (k & 63);
+            }
+            if xd != 0.0 {
+                z_lin += CF_V_W_LIN_PACK.0[k] * xd;
+                xd_mask[k >> 6] |= 1u64 << (k & 63);
             }
         }
-        let xd = x0[k] - x1[k];
-        if xd != 0.0 {
-            z_lin += CF_V_W_LIN[k] * xd;
-            let row = &CF_V_W1_MINUS_T[k];
-            for h in 0..CF_VALUE_H1 {
-                b1[h] += xd * row[h];
+        let mut a1 = CF_V_B1_PACK.0;
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xs_mask[g] & CF_V_W1_PLUS_MASK[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = *xsp.add(k);
+                let row = &CF_V_W1_PLUS_PACK.0[k];
+                for h in 0..CF_V_LIVE_H1_PAD {
+                    a1[h] += s * row[h];
+                }
             }
         }
+        let mut b1 = [0.0f32; CF_V_LIVE_H1_PAD];
+        for g in 0..3usize {
+            let base = g * 64;
+            let mut m = xd_mask[g] & CF_V_W1_MINUS_MASK[g];
+            while m != 0 {
+                let k = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let d = *xdp.add(k);
+                let row = &CF_V_W1_MINUS_PACK.0[k];
+                for h in 0..CF_V_LIVE_H1_PAD {
+                    b1[h] += d * row[h];
+                }
+            }
+        }
+        let mut a2 = CF_V_B2_PACK.0;
+        let mut b2 = [0.0f32; CF_VALUE_H2];
+        for h in 0..CF_V_LIVE_H1 {
+            let h0 = relu(a1[h] + b1[h]);
+            let h1 = relu(a1[h] - b1[h]);
+            let hs = h0 + h1;
+            if hs != 0.0 {
+                let row = &CF_V_W2_PLUS_PACK.0[h];
+                for j in 0..CF_VALUE_H2 {
+                    a2[j] += hs * row[j];
+                }
+            }
+            let hd = h0 - h1;
+            if hd != 0.0 {
+                let row = &CF_V_W2_MINUS_PACK.0[h];
+                for j in 0..CF_VALUE_H2 {
+                    b2[j] += hd * row[j];
+                }
+            }
+        }
+        let mut z_res = 0.0f32;
+        for j in 0..CF_VALUE_H2 {
+            let d = relu(a2[j] + b2[j]) - relu(a2[j] - b2[j]);
+            z_res += CF_V_W_OUT_PACK.0[j] * d;
+        }
+        z_lin + z_res
     }
-
-    let mut a2 = CF_V_B2;
-    let mut b2 = [0.0f32; CF_VALUE_H2];
-    for h in 0..CF_VALUE_H1 {
-        let h0 = relu(a1[h] + b1[h]);
-        let h1 = relu(a1[h] - b1[h]);
-        let hs = h0 + h1;
-        if hs != 0.0 {
-            let row = &CF_V_W2_PLUS_T[h];
-            for j in 0..CF_VALUE_H2 {
-                a2[j] += hs * row[j];
-            }
-        }
-        let hd = h0 - h1;
-        if hd != 0.0 {
-            let row = &CF_V_W2_MINUS_T[h];
-            for j in 0..CF_VALUE_H2 {
-                b2[j] += hd * row[j];
-            }
-        }
-    }
-
-    let mut z_res = 0.0f32;
-    for j in 0..CF_VALUE_H2 {
-        let d = relu(a2[j] + b2[j]) - relu(a2[j] - b2[j]);
-        z_res += CF_V_W_OUT[j] * d;
-    }
-    z_lin + z_res
 }
 
 #[inline]
@@ -1751,6 +2471,9 @@ pub fn evaluate_cf_value_resolving_switches(
     cache: Option<&TempoMatchCache>,
     leaf_temp: f64,
 ) -> f64 {
+    if cb.sides[0].request != 2 && cb.sides[1].request != 2 {
+        return evaluate_cf_value(cb, table, cache, leaf_temp);
+    }
     evaluate_cf_value_resolving_switches_depth(cb, table, cache, leaf_temp, 0)
 }
 
