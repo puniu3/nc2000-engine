@@ -2232,6 +2232,16 @@ pub fn policy_priors_both(
     (r0, r1)
 }
 
+#[cfg(feature = "eval-ablation")]
+std::thread_local! {
+    static POLICY_ABLATION: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((false, 0.0)) };
+}
+
+#[cfg(feature = "eval-ablation")]
+pub fn set_policy_ablation(disable_s32: bool, inv_temp_override: f32) {
+    POLICY_ABLATION.with(|c| c.set((disable_s32, inv_temp_override)));
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn policy_priors_inner(
@@ -2266,7 +2276,20 @@ fn policy_priors_inner(
     let (ctx, af) =
         extract_rich_features_inner(cb, table, cview, scratch, side, acts, n, noop_mask);
     let rule_z = eval_r5_rule_logits(&ctx, &af, n, noop_mask);
+    #[cfg(feature = "eval-ablation")]
+    let (disable_s32, inv_temp_ov) = POLICY_ABLATION.with(|c| c.get());
+    #[cfg(feature = "eval-ablation")]
+    let delta = if disable_s32 {
+        [0.0f32; 7]
+    } else {
+        eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f)
+    };
+    #[cfg(not(feature = "eval-ablation"))]
     let delta = eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f);
+    #[cfg(feature = "eval-ablation")]
+    let inv_temp = if inv_temp_ov > 0.0 { inv_temp_ov } else { POLICY_INV_TEMP };
+    #[cfg(not(feature = "eval-ablation"))]
+    let inv_temp = POLICY_INV_TEMP;
 
     let mut logits = [f32::NEG_INFINITY; 7];
     let mut max_l = f32::NEG_INFINITY;
@@ -2274,7 +2297,7 @@ fn policy_priors_inner(
     while bits != 0 {
         let i = bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        let l = (rule_z[i] + delta[i]) * POLICY_INV_TEMP;
+        let l = (rule_z[i] + delta[i]) * inv_temp;
         logits[i] = l;
         if l > max_l {
             max_l = l;

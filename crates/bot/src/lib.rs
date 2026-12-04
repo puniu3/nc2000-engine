@@ -18,6 +18,8 @@ pub mod blind;
 pub mod bounds;
 pub mod compact_az;
 pub mod compact_cf_weights;
+#[cfg(feature = "eval-ablation")]
+pub(crate) mod v6_i8_weights;
 pub mod compiled_preview;
 pub mod decision;
 pub mod eval;
