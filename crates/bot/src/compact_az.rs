@@ -1753,6 +1753,9 @@ pub fn eval_cf_value_logit_from_features(
             2 => return v6_i8::eval_v6_32(x0, x1),
             3 => return v6_i8::eval_v7_clean(x0, x1),
             4 => return v6_i8::eval_v7_bal(x0, x1),
+            5 => return v6_i8::eval_v8_qsym(x0, x1),
+            6 => return v6_i8::eval_v8_tight(x0, x1),
+            7 => return v6_i8::eval_v8_slim(x0, x1),
             _ => {}
         }
     }
@@ -1844,6 +1847,94 @@ mod v6_i8 {
             &V7_BAL_S1P_SH, &V7_BAL_S1M_SH, &V7_BAL_B1_SH, &V7_BAL_W2P_Q, &V7_BAL_W2M_Q,
             &V7_BAL_S2P, &V7_BAL_S2M, &V7_BAL_B2, &V7_BAL_W_OUT,
         )
+    }
+
+    #[inline]
+    pub fn eval_v8_slim(x0: &[f32; 192], x1: &[f32; 192]) -> f32 {
+        eval_dispatch::<V8_SLIM_H1, V8_SLIM_H1_PAD16, V8_SLIM_H2>(
+            x0, x1, &V8_SLIM_W_LIN, &V8_SLIM_W_RUL, &V8_SLIM_W1P_Q, &V8_SLIM_W1M_Q,
+            &V8_SLIM_S1P_SH, &V8_SLIM_S1M_SH, &V8_SLIM_B1_SH, &V8_SLIM_W2P_Q, &V8_SLIM_W2M_Q,
+            &V8_SLIM_S2P, &V8_SLIM_S2M, &V8_SLIM_B2, &V8_SLIM_W_OUT,
+        )
+    }
+
+    #[inline]
+    pub fn eval_v8_qsym(x0: &[f32; 192], x1: &[f32; 192]) -> f32 {
+        eval_48_f32(
+            x0, x1, &V8_QSYM_W_LIN, &V8_QSYM_W1P_T, &V8_QSYM_W1M_T, &V8_QSYM_B1,
+            &V8_QSYM_W2P_T, &V8_QSYM_W2M_T, &V8_QSYM_B2, &V8_QSYM_W_OUT,
+        )
+    }
+
+    #[inline]
+    pub fn eval_v8_tight(x0: &[f32; 192], x1: &[f32; 192]) -> f32 {
+        eval_48_f32(
+            x0, x1, &V8_TIGHT_W_LIN, &V8_TIGHT_W1P_T, &V8_TIGHT_W1M_T, &V8_TIGHT_B1,
+            &V8_TIGHT_W2P_T, &V8_TIGHT_W2M_T, &V8_TIGHT_B2, &V8_TIGHT_W_OUT,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_48_f32(
+        x0: &[f32; 192],
+        x1: &[f32; 192],
+        w_lin: &[f32; 192],
+        w1p: &[[f32; 48]; 192],
+        w1m: &[[f32; 48]; 192],
+        b1: &[f32; 48],
+        w2p: &[[f32; 24]; 48],
+        w2m: &[[f32; 24]; 48],
+        b2: &[f32; 24],
+        wo: &[f32; 24],
+    ) -> f32 {
+        let mut a1 = *b1;
+        let mut b1v = [0.0f32; 48];
+        let mut z_lin = 0.0f32;
+        for k in 0..192 {
+            let xs = x0[k] + x1[k];
+            let xd = x0[k] - x1[k];
+            if xs != 0.0 {
+                let row = &w1p[k];
+                for h in 0..48 {
+                    a1[h] += xs * row[h];
+                }
+            }
+            if xd != 0.0 {
+                z_lin += xd * w_lin[k];
+                let row = &w1m[k];
+                for h in 0..48 {
+                    b1v[h] += xd * row[h];
+                }
+            }
+        }
+        let mut a2 = *b2;
+        let mut b2v = [0.0f32; 24];
+        for h in 0..48 {
+            let h0 = (a1[h] + b1v[h]).max(0.0);
+            let h1 = (a1[h] - b1v[h]).max(0.0);
+            let hs = h0 + h1;
+            let hd = h0 - h1;
+            if hs != 0.0 {
+                let row = &w2p[h];
+                for j in 0..24 {
+                    a2[j] += hs * row[j];
+                }
+            }
+            if hd != 0.0 {
+                let row = &w2m[h];
+                for j in 0..24 {
+                    b2v[j] += hd * row[j];
+                }
+            }
+        }
+        let mut z_mlp = 0.0f32;
+        for j in 0..24 {
+            let d2 = (a2[j] + b2v[j]).max(0.0) - (a2[j] - b2v[j]).max(0.0);
+            z_mlp += wo[j] * d2;
+        }
+        let res = z_lin + z_mlp;
+        if res == 0.0 { 0.0 } else { res }
     }
 
     #[inline(always)]
@@ -4015,7 +4106,7 @@ mod tests {
     #[test]
     fn v6_i8_l1l2_antisymmetry_and_trapped_dominance() {
         let mut state = 31u32;
-        for mode in [1u8, 2u8, 3u8, 4u8] {
+        for mode in [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8] {
             set_value_ablation(mode);
             for _ in 0..64 {
                 let mut x = [0.0; CF_VALUE_SIDE_DIM];
@@ -4050,7 +4141,7 @@ mod tests {
         let mut free = trapped;
         free.mons[0].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
         let cache = TempoMatchCache::build(&free, &table);
-        for mode in [1u8, 2u8, 3u8, 4u8] {
+        for mode in [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8] {
             set_value_ablation(mode);
             let restricted = evaluate_cf_value(&trapped, &table, Some(&cache), 1.0);
             let unrestricted = evaluate_cf_value(&free, &table, Some(&cache), 1.0);

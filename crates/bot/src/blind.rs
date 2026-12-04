@@ -107,6 +107,19 @@ pub struct PonderStatus {
     pub is_preview: bool,
 }
 
+/// Snapshot of the most recent searched blind root (opt-in `eval-ablation` telemetry for
+/// blind counterfactual self-play collection).
+#[cfg(feature = "eval-ablation")]
+#[derive(Clone, Debug)]
+pub struct LastBlindRoot {
+    pub q_val: f64,
+    pub iters: u32,
+    pub actions: Vec<SearchChoice>,
+    pub visits: Vec<u32>,
+    pub means: Vec<f64>,
+    pub is_preview: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct DecisionKey {
     ruleset: nc2000_engine::rules::Ruleset,
@@ -273,6 +286,8 @@ struct ImperfectInfoCore {
     adaptive_battle_budget: bool,
     #[cfg(feature = "eval-ablation")]
     unclamped_adaptive_budget: bool,
+    #[cfg(feature = "eval-ablation")]
+    last_blind_root: Option<LastBlindRoot>,
     decision_policy: Option<Vec<f64>>,
     root_stats: RootSearchStats,
     pending: Option<PendingDecision>,
@@ -301,6 +316,8 @@ impl ImperfectInfoCore {
             adaptive_battle_budget: false,
             #[cfg(feature = "eval-ablation")]
             unclamped_adaptive_budget: false,
+            #[cfg(feature = "eval-ablation")]
+            last_blind_root: None,
             decision_policy: None,
             root_stats: RootSearchStats::default(),
             pending: None,
@@ -752,6 +769,10 @@ impl ImperfectInfoCore {
     ) -> SearchChoice {
         let is_preview = matches!(choices[0], SearchChoice::Team(_));
         self.decision_policy = None;
+        #[cfg(feature = "eval-ablation")]
+        {
+            self.last_blind_root = None;
+        }
         if !is_preview && self.adaptive_mixture.is_some() {
             self.cancel_pending();
             self.sync_game(battle, dex, side, false);
@@ -797,6 +818,33 @@ impl ImperfectInfoCore {
                     }
                 }
                 let (choice, policy) = Self::extract_search_outcome(&search, choices);
+                #[cfg(feature = "eval-ablation")]
+                {
+                    let iters = search.iterations();
+                    if iters > 0 {
+                        let q_val = if let Some(res) = search.root_do_result() {
+                            res.eq_val
+                        } else if let Some(eq) = search.bayesian_equilibrium() {
+                            eq.override_value
+                        } else {
+                            let m = search.means();
+                            search
+                                .actions()
+                                .iter()
+                                .position(|&a| a == choice)
+                                .and_then(|i| m.get(i).copied())
+                                .unwrap_or(0.5)
+                        };
+                        self.last_blind_root = Some(LastBlindRoot {
+                            q_val,
+                            iters,
+                            actions: search.actions().to_vec(),
+                            visits: search.visits().to_vec(),
+                            means: search.means(),
+                            is_preview,
+                        });
+                    }
+                }
                 self.rng = search.rng.clone();
                 self.decision_policy = policy;
                 if counted_search {
@@ -1001,6 +1049,11 @@ impl BlindAgent {
 
     pub fn observer(&self) -> Option<&Observer> {
         self.core.game.as_ref().map(|g| &g.observer)
+    }
+
+    #[cfg(feature = "eval-ablation")]
+    pub fn last_blind_root(&self) -> Option<&LastBlindRoot> {
+        self.core.last_blind_root.as_ref()
     }
 }
 
