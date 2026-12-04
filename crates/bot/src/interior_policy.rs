@@ -1,8 +1,8 @@
-//! Production `policy-v9` Interior Policy Prior (`depth >= 1`) natively on `CompactBattle`.
+//! Production Interior Policy Prior (`depth >= 1`) natively on `CompactBattle`.
 //!
-//! Architecture: Distilled 196-rule mechanical Gen-2 base (`R5`, 0 hidden layers) +
-//! SIMD-aligned sparse DeepSets residual MLP (`32 -> 16`, 4,096 params, soft-threshold `tau = 0.10`),
+//! Architecture: Distilled 196-rule mechanical Gen-2 base (`R5_pure`, 0 hidden layers),
 //! scaled by entropy-matched inverse temperature `POLICY_INV_TEMP = 0.60` for PUCT & `TrajCalib`.
+//! (Retired `S32` residual MLP and experimental `Lin44`/`S16x12` heads live strictly under `eval-ablation`.)
 //!
 //! Invariants: 100% species-ID-free, zero heap allocations, 0-ULP side-swap symmetric,
 //! WASM32-safe pure `f32`, and gated by the untouched `compact_interior_noop_mask`.
@@ -13,10 +13,12 @@ use nc2000_engine::compact::{
 use nc2000_engine::state::Status;
 
 use crate::compact_az::compact_interior_noop_mask;
+use crate::interior_policy_weights::{POLICY_INV_TEMP, POLICY_R5_DIM, POLICY_R5_W};
+#[cfg(feature = "eval-ablation")]
 use crate::interior_policy_weights::{
-    POLICY_INV_TEMP, POLICY_R5_DIM, POLICY_R5_W, POLICY_RES_B1, POLICY_RES_B2, POLICY_RES_H1,
-    POLICY_RES_H2, POLICY_RES_TAU_ST, POLICY_RES_W2_MEAN_T, POLICY_RES_W2_SELF_T,
-    POLICY_RES_W_ACT_T, POLICY_RES_W_CTX_T, POLICY_RES_W_OUT,
+    POLICY_RES_B1, POLICY_RES_B2, POLICY_RES_H1, POLICY_RES_H2, POLICY_RES_TAU_ST,
+    POLICY_RES_W2_MEAN_T, POLICY_RES_W2_SELF_T, POLICY_RES_W_ACT_T, POLICY_RES_W_CTX_T,
+    POLICY_RES_W_OUT,
 };
 use crate::tempo::{
     effective_speed, entry_hp, expected_sleep_turns, fast_ko_prob, scale_cached_move,
@@ -1569,6 +1571,10 @@ fn eval_r5_rule_logits(
 }
 
 
+#[cfg(feature = "eval-ablation")]
+mod legacy_s32 {
+use super::*;
+
 #[repr(C, align(64))]
 struct AlignedPol<T>(T);
 
@@ -1610,7 +1616,7 @@ fn nz_mask_44(v: &[f32; POLICY_ACT_DIM]) -> u64 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn eval_sparse_delta(
+pub(super) fn eval_sparse_delta(
     ctx: &[f32; POLICY_CTX_DIM],
     af: &[[f32; POLICY_ACT_DIM]; 7],
     n: usize,
@@ -1823,7 +1829,7 @@ fn eval_sparse_delta(
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn eval_sparse_delta(
+pub(super) fn eval_sparse_delta(
     ctx: &[f32; POLICY_CTX_DIM],
     af: &[[f32; POLICY_ACT_DIM]; 7],
     n: usize,
@@ -2094,7 +2100,7 @@ unsafe fn eval_sparse_delta_avx2(
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
-fn eval_sparse_delta(
+pub(super) fn eval_sparse_delta(
     ctx: &[f32; POLICY_CTX_DIM],
     af: &[[f32; POLICY_ACT_DIM]; 7],
     n: usize,
@@ -2201,8 +2207,9 @@ fn eval_sparse_delta_scalar(
     }
     delta
 }
+} // mod legacy_s32
 
-/// Evaluate production `policy-v9` interior priors (`R5` 196-rule base + sparse `32->16` Δ)
+/// Evaluate production interior priors (`R5_pure` 196-rule mechanical base, `inv_temp = 0.60`)
 /// for BOTH sides at an interior `CompactBattle` node, sharing `TempoMatchCache::view_for`,
 /// speeds, move traits, and pair/move damage queries across sides.
 #[inline]
@@ -2234,13 +2241,14 @@ pub fn policy_priors_both(
 
 #[cfg(feature = "eval-ablation")]
 std::thread_local! {
-    // mode: 0 = prod R5+S32, 1 = R5_pure, 2 = R5+Lin44, 3 = R5+Lin44+S16x12 (i8-quantized, tau=0.08)
+    // mode: 0/1 = prod R5_pure, 2 = R5+Lin44, 3 = R5+Lin44+S16x12 (i8-quantized, tau=0.08), 4 = legacy R5+S32
     static POLICY_ABLATION: std::cell::Cell<(u8, f32)> = const { std::cell::Cell::new((0, 0.0)) };
 }
 
 #[cfg(feature = "eval-ablation")]
 pub fn set_policy_ablation(disable_s32: bool, inv_temp_override: f32) {
-    POLICY_ABLATION.with(|c| c.set((u8::from(disable_s32), inv_temp_override)));
+    let mode = if disable_s32 { 0 } else { 4 };
+    POLICY_ABLATION.with(|c| c.set((mode, inv_temp_override)));
 }
 
 #[cfg(feature = "eval-ablation")]
@@ -2540,7 +2548,6 @@ fn policy_priors_inner(
     let (pol_mode, inv_temp_ov) = POLICY_ABLATION.with(|c| c.get());
     #[cfg(feature = "eval-ablation")]
     let (alpha_r5, delta, default_inv_temp) = match pol_mode {
-        1 => (1.0f32, [0.0f32; 7], POLICY_INV_TEMP),
         2 => {
             use crate::v6_i8_weights::{POL_L44_ALPHA_R5, POL_L44_INV_TEMP, POL_L44_W};
             let mut lz = [0.0f32; 7];
@@ -2566,22 +2573,15 @@ fn policy_priors_inner(
             }
             (POL_S16_ALPHA_R5, comb, POL_S16_INV_TEMP)
         }
-        _ => (
+        4 => (
             1.0f32,
-            eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f),
+            legacy_s32::eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f),
             POLICY_INV_TEMP,
         ),
+        _ => (1.0f32, [0.0f32; 7], POLICY_INV_TEMP),
     };
-    #[cfg(not(feature = "eval-ablation"))]
-    let (alpha_r5, delta, default_inv_temp) = (
-        1.0f32,
-        eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f),
-        POLICY_INV_TEMP,
-    );
     #[cfg(feature = "eval-ablation")]
     let inv_temp = if inv_temp_ov > 0.0 { inv_temp_ov } else { default_inv_temp };
-    #[cfg(not(feature = "eval-ablation"))]
-    let inv_temp = default_inv_temp;
 
     let mut logits = [f32::NEG_INFINITY; 7];
     let mut max_l = f32::NEG_INFINITY;
@@ -2589,7 +2589,10 @@ fn policy_priors_inner(
     while bits != 0 {
         let i = bits.trailing_zeros() as usize;
         bits &= bits - 1;
+        #[cfg(feature = "eval-ablation")]
         let l = (alpha_r5 * rule_z[i] + delta[i]) * inv_temp;
+        #[cfg(not(feature = "eval-ablation"))]
+        let l = rule_z[i] * POLICY_INV_TEMP;
         logits[i] = l;
         if l > max_l {
             max_l = l;

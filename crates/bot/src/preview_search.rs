@@ -6383,9 +6383,9 @@ mod tests {
             s.cfg.do_iters = 16;
             s.cfg.polish_chunk = 32;
             if let Some(ref mut cal) = s.calib {
-                cal.calib_iters = 1600;
-                cal.explore_iters = 800;
-                cal.traj_cfg.total_iters = 1600;
+                cal.calib_iters = 2048;
+                cal.explore_iters = 1024;
+                cal.traj_cfg.total_iters = 2048;
             }
             (s, rng)
         };
@@ -6443,7 +6443,7 @@ mod tests {
         {
             let (pos_t, bel_t, obs_t) = make_env(0, &t_b1, Ruleset::castle_tournament());
             let (mut s_t, mut r_t) = mk_calib(pos_t.model(), &bel_t, &obs_t, 0);
-            for _ in 0..2048 {
+            for _ in 0..2560 {
                 s_t.step_one(&mut r_t);
             }
             assert!(!s_t.cells.is_empty());
