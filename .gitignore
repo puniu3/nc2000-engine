@@ -47,4 +47,5 @@ data/pbs-castle-logs.zip
 .claude/settings.local.json
 .gemini/settings.local.json
 /engine-manifest.json
-
+# local raw RL / counterfactual training datasets (never tracked in git)
+/datasets/

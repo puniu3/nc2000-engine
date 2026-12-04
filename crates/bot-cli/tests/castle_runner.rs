@@ -30,6 +30,7 @@ struct Exchange {
     required_fields: &'static [(&'static str, &'static str)],
     reply: HttpWire,
     shutdown_on_reply: bool,
+    echo_check_select: bool,
 }
 
 fn exchange(method: &'static str, url: &'static str, reply: HttpWire) -> Exchange {
@@ -39,7 +40,40 @@ fn exchange(method: &'static str, url: &'static str, reply: HttpWire) -> Exchang
         required_fields: &[],
         reply,
         shutdown_on_reply: false,
+        echo_check_select: false,
     }
+}
+
+fn echo_select_confirmation(template: &str, fields: &[(&str, &str)]) -> String {
+    let sente = fields
+        .iter()
+        .find(|(k, _)| *k == "SENTE")
+        .map(|(_, v)| *v)
+        .unwrap_or("3");
+    let mut bench: Vec<&str> = fields
+        .iter()
+        .filter(|(k, v)| k.starts_with('P') && *v == "1")
+        .map(|(k, _)| *k)
+        .collect();
+    bench.sort();
+    let hidden = std::iter::once(format!(
+        r#"<INPUT TYPE="hidden" NAME="ACTION" VALUE="SELECT"><input Type="hidden" Name="SENTE" Value="{sente}">"#
+    ))
+    .chain(
+        bench
+            .into_iter()
+            .map(|p| format!(r#"<input Type="hidden" Name="{p}" Value="1">"#)),
+    )
+    .collect::<Vec<_>>()
+    .join("\n");
+    let start = template
+        .find(r#"<INPUT TYPE="hidden" NAME="ACTION" VALUE="SELECT">"#)
+        .expect("select fixture start");
+    let end = template[start..]
+        .find(r#"<input Type="submit""#)
+        .expect("select fixture submit")
+        + start;
+    format!("{}{}\n{}", &template[..start], hidden, &template[end..])
 }
 
 fn html(body: &str) -> HttpWire {
@@ -96,7 +130,11 @@ impl ScriptedClient {
             if step.shutdown_on_reply {
                 STOP.set(true);
             }
-            Ok(step.reply)
+            let mut reply = step.reply;
+            if step.echo_check_select {
+                reply.html = echo_select_confirmation(&reply.html, fields);
+            }
+            Ok(reply)
         })
     }
 }
@@ -574,6 +612,7 @@ fn one_game_steps_as_p2(preview_check: &str) -> Vec<Exchange> {
         exchange("GET", ROOM, html(preview_check)),
         Exchange {
             required_fields: &[("ACTION", "CHECK")],
+            echo_check_select: true,
             ..exchange(
                 "POST",
                 ROOM,
@@ -765,6 +804,7 @@ fn rematch_e2e_refutes_mid_battle_when_opponent_contradicts_last_match() {
         exchange("GET", ROOM, html(preview_check)),
         Exchange {
             required_fields: &[("ACTION", "CHECK")],
+            echo_check_select: true,
             ..exchange(
                 "POST",
                 ROOM,
@@ -1068,6 +1108,7 @@ fn rematch_e2e_survives_midgame_protocol_rebuild() {
         exchange("GET", ROOM, html(preview_check)),
         Exchange {
             required_fields: &[("ACTION", "CHECK")],
+            echo_check_select: true,
             ..exchange(
                 "POST",
                 ROOM,
