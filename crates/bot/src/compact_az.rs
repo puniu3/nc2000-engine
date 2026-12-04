@@ -1751,6 +1751,8 @@ pub fn eval_cf_value_logit_from_features(
         match VALUE_ABLATION.with(|c| c.get()) {
             1 => return v6_i8::eval_v6_40(x0, x1),
             2 => return v6_i8::eval_v6_32(x0, x1),
+            3 => return v6_i8::eval_v7_clean(x0, x1),
+            4 => return v6_i8::eval_v7_bal(x0, x1),
             _ => {}
         }
     }
@@ -1823,6 +1825,24 @@ mod v6_i8 {
             x0, x1, &V6_32_W_LIN, &V6_32_W_RUL, &V6_32_W1P_Q, &V6_32_W1M_Q, &V6_32_S1P_SH,
             &V6_32_S1M_SH, &V6_32_B1_SH, &V6_32_W2P_Q, &V6_32_W2M_Q, &V6_32_S2P, &V6_32_S2M,
             &V6_32_B2, &V6_32_W_OUT,
+        )
+    }
+
+    #[inline]
+    pub fn eval_v7_clean(x0: &[f32; 192], x1: &[f32; 192]) -> f32 {
+        eval_dispatch::<V7_CLEAN_H1, V7_CLEAN_H1_PAD16, V7_CLEAN_H2>(
+            x0, x1, &V7_CLEAN_W_LIN, &V7_CLEAN_W_RUL, &V7_CLEAN_W1P_Q, &V7_CLEAN_W1M_Q,
+            &V7_CLEAN_S1P_SH, &V7_CLEAN_S1M_SH, &V7_CLEAN_B1_SH, &V7_CLEAN_W2P_Q,
+            &V7_CLEAN_W2M_Q, &V7_CLEAN_S2P, &V7_CLEAN_S2M, &V7_CLEAN_B2, &V7_CLEAN_W_OUT,
+        )
+    }
+
+    #[inline]
+    pub fn eval_v7_bal(x0: &[f32; 192], x1: &[f32; 192]) -> f32 {
+        eval_dispatch::<V7_BAL_H1, V7_BAL_H1_PAD16, V7_BAL_H2>(
+            x0, x1, &V7_BAL_W_LIN, &V7_BAL_W_RUL, &V7_BAL_W1P_Q, &V7_BAL_W1M_Q,
+            &V7_BAL_S1P_SH, &V7_BAL_S1M_SH, &V7_BAL_B1_SH, &V7_BAL_W2P_Q, &V7_BAL_W2M_Q,
+            &V7_BAL_S2P, &V7_BAL_S2M, &V7_BAL_B2, &V7_BAL_W_OUT,
         )
     }
 
@@ -3995,7 +4015,7 @@ mod tests {
     #[test]
     fn v6_i8_l1l2_antisymmetry_and_trapped_dominance() {
         let mut state = 31u32;
-        for mode in [1u8, 2u8] {
+        for mode in [1u8, 2u8, 3u8, 4u8] {
             set_value_ablation(mode);
             for _ in 0..64 {
                 let mut x = [0.0; CF_VALUE_SIDE_DIM];
@@ -4030,7 +4050,7 @@ mod tests {
         let mut free = trapped;
         free.mons[0].vol_flags &= !vol_bit::TRAPPED_OR_LOCKED;
         let cache = TempoMatchCache::build(&free, &table);
-        for mode in [1u8, 2u8] {
+        for mode in [1u8, 2u8, 3u8, 4u8] {
             set_value_ablation(mode);
             let restricted = evaluate_cf_value(&trapped, &table, Some(&cache), 1.0);
             let unrestricted = evaluate_cf_value(&free, &table, Some(&cache), 1.0);

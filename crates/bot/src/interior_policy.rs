@@ -2234,12 +2234,272 @@ pub fn policy_priors_both(
 
 #[cfg(feature = "eval-ablation")]
 std::thread_local! {
-    static POLICY_ABLATION: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((false, 0.0)) };
+    // mode: 0 = prod R5+S32, 1 = R5_pure, 2 = R5+Lin44, 3 = R5+Lin44+S16x12 (i8-quantized, tau=0.08)
+    static POLICY_ABLATION: std::cell::Cell<(u8, f32)> = const { std::cell::Cell::new((0, 0.0)) };
 }
 
 #[cfg(feature = "eval-ablation")]
 pub fn set_policy_ablation(disable_s32: bool, inv_temp_override: f32) {
-    POLICY_ABLATION.with(|c| c.set((disable_s32, inv_temp_override)));
+    POLICY_ABLATION.with(|c| c.set((u8::from(disable_s32), inv_temp_override)));
+}
+
+#[cfg(feature = "eval-ablation")]
+pub fn set_policy_ablation_mode(mode: u8, inv_temp_override: f32) {
+    POLICY_ABLATION.with(|c| c.set((mode, inv_temp_override)));
+}
+
+#[cfg(feature = "eval-ablation")]
+#[inline]
+fn eval_s16x12_delta(
+    ctx: &[f32; POLICY_CTX_DIM],
+    af: &[[f32; POLICY_ACT_DIM]; 7],
+    n: usize,
+    noop_mask: u8,
+    safe_cnt_f: f32,
+) -> ([f32; 7], [f32; 7]) {
+    use crate::v6_i8_weights::{
+        POL_S16_B1, POL_S16_B2, POL_S16_H1, POL_S16_TAU, POL_S16_W2_MEAN, POL_S16_W2_SELF,
+        POL_S16_W_ACT, POL_S16_W_CTX, POL_S16_W_LIN, POL_S16_W_OUT,
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    use crate::v6_i8_weights::POL_S16_H2;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let zero = vdupq_n_f32(0.0);
+        let b1p = POL_S16_B1.as_ptr();
+        let mut c0 = vld1q_f32(b1p);
+        let mut c1 = vld1q_f32(b1p.add(4));
+        let mut c2 = vld1q_f32(b1p.add(8));
+        let mut c3 = vld1q_f32(b1p.add(12));
+        for k in 0..POLICY_CTX_DIM {
+            let v = *ctx.get_unchecked(k);
+            if v != 0.0 {
+                let s = vdupq_n_f32(v);
+                let rp = POL_S16_W_CTX.get_unchecked(k).as_ptr();
+                c0 = vfmaq_f32(c0, vld1q_f32(rp), s);
+                c1 = vfmaq_f32(c1, vld1q_f32(rp.add(4)), s);
+                c2 = vfmaq_f32(c2, vld1q_f32(rp.add(8)), s);
+                c3 = vfmaq_f32(c3, vld1q_f32(rp.add(12)), s);
+            }
+        }
+        let mut h1 = [[0.0f32; POL_S16_H1]; 7];
+        let mut h1_nz = [0u16; 7];
+        let mut hm0 = zero;
+        let mut hm1 = zero;
+        let mut hm2 = zero;
+        let mut hm3 = zero;
+        let mut lin_z = [0.0f32; 7];
+        let mut safe_bits = ((1u8 << n.min(7)) - 1) & !noop_mask;
+        let mut iter_bits = safe_bits;
+        while iter_bits != 0 {
+            let i = iter_bits.trailing_zeros() as usize;
+            iter_bits &= iter_bits - 1;
+            let (mut a0, mut a1, mut a2, mut a3) = (c0, c1, c2, c3);
+            let mut lz = 0.0f32;
+            let act_v = af.get_unchecked(i);
+            for k in 0..POLICY_ACT_DIM {
+                let v = *act_v.get_unchecked(k);
+                if v != 0.0 {
+                    lz += v * *POL_S16_W_LIN.get_unchecked(k);
+                    let s = vdupq_n_f32(v);
+                    let rp = POL_S16_W_ACT.get_unchecked(k).as_ptr();
+                    a0 = vfmaq_f32(a0, vld1q_f32(rp), s);
+                    a1 = vfmaq_f32(a1, vld1q_f32(rp.add(4)), s);
+                    a2 = vfmaq_f32(a2, vld1q_f32(rp.add(8)), s);
+                    a3 = vfmaq_f32(a3, vld1q_f32(rp.add(12)), s);
+                }
+            }
+            *lin_z.get_unchecked_mut(i) = lz;
+            a0 = vmaxq_f32(a0, zero);
+            a1 = vmaxq_f32(a1, zero);
+            a2 = vmaxq_f32(a2, zero);
+            a3 = vmaxq_f32(a3, zero);
+            hm0 = vaddq_f32(hm0, a0);
+            hm1 = vaddq_f32(hm1, a1);
+            hm2 = vaddq_f32(hm2, a2);
+            hm3 = vaddq_f32(hm3, a3);
+            let dp = h1.get_unchecked_mut(i).as_mut_ptr();
+            vst1q_f32(dp, a0);
+            vst1q_f32(dp.add(4), a1);
+            vst1q_f32(dp.add(8), a2);
+            vst1q_f32(dp.add(12), a3);
+            let mut nz = 0u16;
+            for h in 0..POL_S16_H1 {
+                if *h1.get_unchecked(i).get_unchecked(h) > 0.0 {
+                    nz |= 1u16 << h;
+                }
+            }
+            *h1_nz.get_unchecked_mut(i) = nz;
+        }
+        let inv_s = vdupq_n_f32(1.0 / safe_cnt_f);
+        let mut h1_mean = [0.0f32; POL_S16_H1];
+        vst1q_f32(h1_mean.as_mut_ptr(), vmulq_f32(hm0, inv_s));
+        vst1q_f32(h1_mean.as_mut_ptr().add(4), vmulq_f32(hm1, inv_s));
+        vst1q_f32(h1_mean.as_mut_ptr().add(8), vmulq_f32(hm2, inv_s));
+        vst1q_f32(h1_mean.as_mut_ptr().add(12), vmulq_f32(hm3, inv_s));
+
+        let b2p = POL_S16_B2.as_ptr();
+        let mut mp0 = vld1q_f32(b2p);
+        let mut mp1 = vld1q_f32(b2p.add(4));
+        let mut mp2 = vld1q_f32(b2p.add(8));
+        for h in 0..POL_S16_H1 {
+            let m = *h1_mean.get_unchecked(h);
+            if m != 0.0 {
+                let s = vdupq_n_f32(m);
+                let rp = POL_S16_W2_MEAN.get_unchecked(h).as_ptr();
+                mp0 = vfmaq_f32(mp0, vld1q_f32(rp), s);
+                mp1 = vfmaq_f32(mp1, vld1q_f32(rp.add(4)), s);
+                mp2 = vfmaq_f32(mp2, vld1q_f32(rp.add(8)), s);
+            }
+        }
+        let wop = POL_S16_W_OUT.as_ptr();
+        let wo0 = vld1q_f32(wop);
+        let wo1 = vld1q_f32(wop.add(4));
+        let wo2 = vld1q_f32(wop.add(8));
+        let tau = POL_S16_TAU;
+        let mut delta = [0.0f32; 7];
+        while safe_bits != 0 {
+            let i = safe_bits.trailing_zeros() as usize;
+            safe_bits &= safe_bits - 1;
+            let (mut q0, mut q1, mut q2) = (mp0, mp1, mp2);
+            let h1_i = h1.get_unchecked(i);
+            let mut hm = *h1_nz.get_unchecked(i);
+            while hm != 0 {
+                let h = hm.trailing_zeros() as usize;
+                hm &= hm - 1;
+                let s = vdupq_n_f32(*h1_i.get_unchecked(h));
+                let rp = POL_S16_W2_SELF.get_unchecked(h).as_ptr();
+                q0 = vfmaq_f32(q0, vld1q_f32(rp), s);
+                q1 = vfmaq_f32(q1, vld1q_f32(rp.add(4)), s);
+                q2 = vfmaq_f32(q2, vld1q_f32(rp.add(8)), s);
+            }
+            let acc = vfmaq_f32(
+                vfmaq_f32(vmulq_f32(wo0, vmaxq_f32(q0, zero)), wo1, vmaxq_f32(q1, zero)),
+                wo2,
+                vmaxq_f32(q2, zero),
+            );
+            let raw = vaddvq_f32(acc);
+            *delta.get_unchecked_mut(i) = if tau > 0.0 {
+                let a = raw.abs();
+                if a <= tau { 0.0 } else { raw.signum() * (a - tau) }
+            } else {
+                raw
+            };
+        }
+        return (lin_z, delta);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut ctx_proj = POL_S16_B1;
+        for k in 0..POLICY_CTX_DIM {
+            let c = ctx[k];
+            if c != 0.0 {
+                let row = &POL_S16_W_CTX[k];
+                for h in 0..POL_S16_H1 {
+                    ctx_proj[h] += c * row[h];
+                }
+            }
+        }
+        let mut h1 = [[0.0f32; POL_S16_H1]; 7];
+        let mut h1_nz = [0u16; 7];
+        let mut h1_mean = [0.0f32; POL_S16_H1];
+        let mut h1_mean_nz = 0u16;
+        let mut lin_z = [0.0f32; 7];
+        let mut safe_bits = ((1u8 << n.min(7)) - 1) & !noop_mask;
+        let mut iter_bits = safe_bits;
+        while iter_bits != 0 {
+            let i = iter_bits.trailing_zeros() as usize;
+            iter_bits &= iter_bits - 1;
+            let mut acc = ctx_proj;
+            let mut lz = 0.0f32;
+            let act_v = &af[i];
+            for k in 0..POLICY_ACT_DIM {
+                let v = act_v[k];
+                if v != 0.0 {
+                    lz += v * POL_S16_W_LIN[k];
+                    let row = &POL_S16_W_ACT[k];
+                    for h in 0..POL_S16_H1 {
+                        acc[h] += v * row[h];
+                    }
+                }
+            }
+            lin_z[i] = lz;
+            let dst = &mut h1[i];
+            let mut nz = 0u16;
+            for h in 0..POL_S16_H1 {
+                let r = relu(acc[h]);
+                dst[h] = r;
+                if r > 0.0 {
+                    h1_mean[h] += r;
+                    nz |= 1u16 << h;
+                }
+            }
+            h1_nz[i] = nz;
+            h1_mean_nz |= nz;
+        }
+        let inv_safe = 1.0 / safe_cnt_f;
+        let mut mean_proj = POL_S16_B2;
+        let mut mm = h1_mean_nz;
+        while mm != 0 {
+            let h = mm.trailing_zeros() as usize;
+            mm &= mm - 1;
+            let m = h1_mean[h] * inv_safe;
+            let row = &POL_S16_W2_MEAN[h];
+            for j in 0..POL_S16_H2 {
+                mean_proj[j] += m * row[j];
+            }
+        }
+        let tau = POL_S16_TAU;
+        let mut delta = [0.0f32; 7];
+        while safe_bits != 0 {
+            let i = safe_bits.trailing_zeros() as usize;
+            safe_bits &= safe_bits - 1;
+            let mut acc = mean_proj;
+            let h1_i = &h1[i];
+            let mut hm = h1_nz[i];
+            while hm != 0 {
+                let h = hm.trailing_zeros() as usize;
+                hm &= hm - 1;
+                let v = h1_i[h];
+                let row = &POL_S16_W2_SELF[h];
+                for j in 0..POL_S16_H2 {
+                    acc[j] += v * row[j];
+                }
+            }
+            let mut raw = 0.0f32;
+            for j in 0..POL_S16_H2 {
+                raw += POL_S16_W_OUT[j] * relu(acc[j]);
+            }
+            delta[i] = if tau > 0.0 {
+                let a = raw.abs();
+                if a <= tau { 0.0 } else { raw.signum() * (a - tau) }
+            } else {
+                raw
+            };
+        }
+        (lin_z, delta)
+    }
+}
+
+#[cfg(feature = "eval-ablation")]
+pub fn dump_policy_features(
+    cb: &CompactBattle,
+    table: &MatchTable,
+    cache: Option<&TempoMatchCache>,
+    side: usize,
+    acts: &[u8],
+    n_acts: usize,
+) -> ([f32; POLICY_CTX_DIM], [[f32; POLICY_ACT_DIM]; 7], [f32; 7], u8) {
+    let view_opt = cache.and_then(|c| c.view_for(cb));
+    let cview = view_opt.as_ref();
+    let mut scratch = RichScratch::new(cb, table, cview);
+    let n = n_acts.min(7);
+    let noop_mask = compact_interior_noop_mask(cb, table, side, acts, n);
+    let (ctx, af) =
+        extract_rich_features_inner(cb, table, cview, &mut scratch, side, acts, n, noop_mask);
+    let r5_z = eval_r5_rule_logits(&ctx, &af, n, noop_mask);
+    (ctx, af, r5_z, noop_mask)
 }
 
 #[inline]
@@ -2277,19 +2537,51 @@ fn policy_priors_inner(
         extract_rich_features_inner(cb, table, cview, scratch, side, acts, n, noop_mask);
     let rule_z = eval_r5_rule_logits(&ctx, &af, n, noop_mask);
     #[cfg(feature = "eval-ablation")]
-    let (disable_s32, inv_temp_ov) = POLICY_ABLATION.with(|c| c.get());
+    let (pol_mode, inv_temp_ov) = POLICY_ABLATION.with(|c| c.get());
     #[cfg(feature = "eval-ablation")]
-    let delta = if disable_s32 {
-        [0.0f32; 7]
-    } else {
-        eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f)
+    let (alpha_r5, delta, default_inv_temp) = match pol_mode {
+        1 => (1.0f32, [0.0f32; 7], POLICY_INV_TEMP),
+        2 => {
+            use crate::v6_i8_weights::{POL_L44_ALPHA_R5, POL_L44_INV_TEMP, POL_L44_W};
+            let mut lz = [0.0f32; 7];
+            let mut b = safe_bits;
+            while b != 0 {
+                let i = b.trailing_zeros() as usize;
+                b &= b - 1;
+                let mut s = 0.0f32;
+                let av = &af[i];
+                for k in 0..POLICY_ACT_DIM {
+                    s += av[k] * POL_L44_W[k];
+                }
+                lz[i] = s;
+            }
+            (POL_L44_ALPHA_R5, lz, POL_L44_INV_TEMP)
+        }
+        3 => {
+            use crate::v6_i8_weights::{POL_S16_ALPHA_R5, POL_S16_INV_TEMP};
+            let (lz, d16) = eval_s16x12_delta(&ctx, &af, n, noop_mask, safe_cnt_f);
+            let mut comb = [0.0f32; 7];
+            for i in 0..7 {
+                comb[i] = lz[i] + d16[i];
+            }
+            (POL_S16_ALPHA_R5, comb, POL_S16_INV_TEMP)
+        }
+        _ => (
+            1.0f32,
+            eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f),
+            POLICY_INV_TEMP,
+        ),
     };
     #[cfg(not(feature = "eval-ablation"))]
-    let delta = eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f);
+    let (alpha_r5, delta, default_inv_temp) = (
+        1.0f32,
+        eval_sparse_delta(&ctx, &af, n, noop_mask, safe_cnt_f),
+        POLICY_INV_TEMP,
+    );
     #[cfg(feature = "eval-ablation")]
-    let inv_temp = if inv_temp_ov > 0.0 { inv_temp_ov } else { POLICY_INV_TEMP };
+    let inv_temp = if inv_temp_ov > 0.0 { inv_temp_ov } else { default_inv_temp };
     #[cfg(not(feature = "eval-ablation"))]
-    let inv_temp = POLICY_INV_TEMP;
+    let inv_temp = default_inv_temp;
 
     let mut logits = [f32::NEG_INFINITY; 7];
     let mut max_l = f32::NEG_INFINITY;
@@ -2297,7 +2589,7 @@ fn policy_priors_inner(
     while bits != 0 {
         let i = bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        let l = (rule_z[i] + delta[i]) * inv_temp;
+        let l = (alpha_r5 * rule_z[i] + delta[i]) * inv_temp;
         logits[i] = l;
         if l > max_l {
             max_l = l;
