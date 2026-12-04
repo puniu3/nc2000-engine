@@ -1950,6 +1950,37 @@ impl SteppedCfPreview {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_budget(
+        base: &Battle,
+        dex: &Dex,
+        belief: &Belief,
+        obs: &crate::observe::Observer,
+        side: usize,
+        my_acts: &[SearchChoice],
+        my_mask: Option<&[bool]>,
+        c_ucb: f64,
+        total_iters: u32,
+        calib_cfg: Option<TrajCalibConfig>,
+        use_opp_prior: bool,
+        rng: &mut SplitMix64,
+    ) -> Option<Self> {
+        Self::try_new_with_calib_and_prior(
+            base,
+            dex,
+            belief,
+            obs,
+            side,
+            my_acts,
+            my_mask,
+            c_ucb,
+            Some(total_iters),
+            calib_cfg,
+            use_opp_prior,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_new_with_calib_and_prior(
         base: &Battle,
         dex: &Dex,

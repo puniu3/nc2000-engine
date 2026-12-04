@@ -1277,6 +1277,7 @@ pub struct BlindSearch {
     /// Two-Stage Persistent-Tree Double-Oracle preview search (`CfValuePuct` default).
     cf_preview: Option<Box<crate::preview_search::SteppedCfPreview>>,
     cf_preview_disabled: bool,
+    preview_total_iters: Option<u32>,
     /// Per-determinization roots + full-state interior nodes.
     nodes: Vec<Node>,
     table: FxHashMap<u64, usize>,
@@ -1514,6 +1515,7 @@ impl BlindSearch {
             opponent_preview_prior: false,
             cf_preview: None,
             cf_preview_disabled: false,
+            preview_total_iters: None,
             my_acts,
             nodes: Vec::new(),
             table: FxHashMap::default(),
@@ -1532,6 +1534,11 @@ impl BlindSearch {
             endgame,
             root_do_result: None,
         }
+    }
+
+    /// Override the total preview iteration budget for Two-Stage CF Preview search.
+    pub fn set_preview_total_iters(&mut self, total_iters: u32) {
+        self.preview_total_iters = Some(total_iters);
     }
 
     /// One iteration: fresh determinization, global-UCB own root pick
@@ -2361,19 +2368,37 @@ impl BlindSearch {
         {
             if self.cf_preview.is_none() {
                 if self.done == 0 {
-                    self.cf_preview = crate::preview_search::SteppedCfPreview::try_new_calibrated(
-                        &self.base,
-                        dex,
-                        belief,
-                        obs,
-                        self.side,
-                        &self.my_acts,
-                        self.my_mask.as_deref(),
-                        self.cfg.c,
-                        self.opponent_preview_prior,
-                        &mut self.rng,
-                    )
-                    .map(Box::new);
+                    self.cf_preview = if let Some(total_iters) = self.preview_total_iters {
+                        crate::preview_search::SteppedCfPreview::try_new_with_budget(
+                            &self.base,
+                            dex,
+                            belief,
+                            obs,
+                            self.side,
+                            &self.my_acts,
+                            self.my_mask.as_deref(),
+                            self.cfg.c,
+                            total_iters,
+                            Some(crate::preview_search::TrajCalibConfig::default()),
+                            self.opponent_preview_prior,
+                            &mut self.rng,
+                        )
+                        .map(Box::new)
+                    } else {
+                        crate::preview_search::SteppedCfPreview::try_new_calibrated(
+                            &self.base,
+                            dex,
+                            belief,
+                            obs,
+                            self.side,
+                            &self.my_acts,
+                            self.my_mask.as_deref(),
+                            self.cfg.c,
+                            self.opponent_preview_prior,
+                            &mut self.rng,
+                        )
+                        .map(Box::new)
+                    };
                 }
                 if self.cf_preview.is_none() {
                     self.cf_preview_disabled = true;

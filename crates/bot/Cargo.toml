@@ -21,6 +21,7 @@ mimalloc = { version = "0.1.52", optional = true }
 [features]
 default = ["mi"]
 mi = ["dep:mimalloc"]
+quant-i8 = []
 
 [dev-dependencies]
 conformance = { path = "../conformance" }

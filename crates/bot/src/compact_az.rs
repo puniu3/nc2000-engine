@@ -1636,11 +1636,14 @@ const CF_V_LIVE_H1: usize = CF_V_LIVE_META.0;
 const CF_V_LIVE_MAP: [usize; CF_VALUE_H1] = CF_V_LIVE_META.1;
 // Pad live H1 count up to next multiple of 16 on x86_64 (supports AVX-512, AVX2, and SSE2
 // runtime dispatch with one 64B-aligned table) and multiple of 4 on NEON/WASM/scalar.
+#[cfg(not(feature = "quant-i8"))]
 #[cfg(target_arch = "x86_64")]
 const CF_V_LIVE_H1_PAD: usize = (CF_V_LIVE_H1 + 15) & !15;
+#[cfg(not(feature = "quant-i8"))]
 #[cfg(not(target_arch = "x86_64"))]
 const CF_V_LIVE_H1_PAD: usize = (CF_V_LIVE_H1 + 3) & !3;
 
+#[cfg(not(feature = "quant-i8"))]
 const fn cf_v_pack_b1() -> [f32; CF_V_LIVE_H1_PAD] {
     let mut out = [0.0f32; CF_V_LIVE_H1_PAD];
     let mut i = 0;
@@ -1651,6 +1654,7 @@ const fn cf_v_pack_b1() -> [f32; CF_V_LIVE_H1_PAD] {
     out
 }
 
+#[cfg(not(feature = "quant-i8"))]
 const fn cf_v_pack_w1(src: &[[f32; CF_VALUE_H1]; CF_VALUE_SIDE_DIM]) -> [[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM] {
     let mut out = [[0.0f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM];
     let mut k = 0;
@@ -1665,6 +1669,7 @@ const fn cf_v_pack_w1(src: &[[f32; CF_VALUE_H1]; CF_VALUE_SIDE_DIM]) -> [[f32; C
     out
 }
 
+#[cfg(not(feature = "quant-i8"))]
 const fn cf_v_pack_w2(src: &[[f32; CF_VALUE_H2]; CF_VALUE_H1]) -> [[f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD] {
     let mut out = [[0.0f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD];
     let mut i = 0;
@@ -1680,6 +1685,7 @@ const fn cf_v_pack_w2(src: &[[f32; CF_VALUE_H2]; CF_VALUE_H1]) -> [[f32; CF_VALU
     out
 }
 
+#[cfg(not(feature = "quant-i8"))]
 const fn cf_v_row_nz_mask(src: &[[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM]) -> [u64; 3] {
     let mut out = [0u64; 3];
     let mut k = 0;
@@ -1697,22 +1703,29 @@ const fn cf_v_row_nz_mask(src: &[[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM]) ->
     out
 }
 
+#[cfg(not(feature = "quant-i8"))]
 static CF_V_B1_PACK: AlignedBuf<[f32; CF_V_LIVE_H1_PAD]> = AlignedBuf(cf_v_pack_b1());
+#[cfg(not(feature = "quant-i8"))]
 static CF_V_W1_PLUS_PACK: AlignedBuf<[[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM]> =
     AlignedBuf(cf_v_pack_w1(&CF_V_W1_PLUS_T));
+#[cfg(not(feature = "quant-i8"))]
 static CF_V_W1_MINUS_PACK: AlignedBuf<[[f32; CF_V_LIVE_H1_PAD]; CF_VALUE_SIDE_DIM]> =
     AlignedBuf(cf_v_pack_w1(&CF_V_W1_MINUS_T));
+#[cfg(not(feature = "quant-i8"))]
 static CF_V_W2_PLUS_PACK: AlignedBuf<[[f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD]> =
     AlignedBuf(cf_v_pack_w2(&CF_V_W2_PLUS_T));
+#[cfg(not(feature = "quant-i8"))]
 static CF_V_W2_MINUS_PACK: AlignedBuf<[[f32; CF_VALUE_H2]; CF_V_LIVE_H1_PAD]> =
     AlignedBuf(cf_v_pack_w2(&CF_V_W2_MINUS_T));
 static CF_V_B2_PACK: AlignedBuf<[f32; CF_VALUE_H2]> = AlignedBuf(CF_V_B2);
 static CF_V_W_OUT_PACK: AlignedBuf<[f32; CF_VALUE_H2]> = AlignedBuf(CF_V_W_OUT);
 static CF_V_W_LIN_PACK: AlignedBuf<[f32; CF_VALUE_SIDE_DIM]> = AlignedBuf(CF_V_W_LIN);
+#[cfg(not(feature = "quant-i8"))]
 const CF_V_W1_PLUS_MASK: [u64; 3] = cf_v_row_nz_mask(&CF_V_W1_PLUS_PACK.0);
+#[cfg(not(feature = "quant-i8"))]
 const CF_V_W1_MINUS_MASK: [u64; 3] = cf_v_row_nz_mask(&CF_V_W1_MINUS_PACK.0);
 
-/// Pure forward logit of the embedded Direct Raw-Board `CF-V_net v4`:
+/// Pure forward logit of the embedded Direct Raw-Board `CF-V_net v5`:
 /// 192-dim linear rule base (`CF_V_W_LIN`) + compact 0-ULP antisymmetric Siamese residual MLP
 /// (`192 -> 48 -> 24 -> 1`, exact 0-ULP antisymmetry: `f(x0, x1) == -f(x1, x0)`).
 #[inline]
@@ -1720,10 +1733,460 @@ pub fn eval_cf_value_logit_from_features(
     x0: &[f32; CF_VALUE_SIDE_DIM],
     x1: &[f32; CF_VALUE_SIDE_DIM],
 ) -> f32 {
+    #[cfg(feature = "quant-i8")]
+    {
+        return quant_i8::eval_cf_quant_i8(x0, x1);
+    }
+    #[cfg(not(feature = "quant-i8"))]
     eval_cf_full_simd(x0, x1)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(feature = "quant-i8")]
+mod quant_i8 {
+    use super::*;
+
+    const SX: f32 = 42.0;
+    const Q8_H1_PAD4: usize = (CF_V_LIVE_H1 + 3) & !3;
+
+    const fn round_i32(x: f32) -> i32 {
+        if x >= 0.0 {
+            (x + 0.5) as i32
+        } else {
+            (x - 0.5) as i32
+        }
+    }
+
+    const fn clamp_i8_127(v: i32) -> i8 {
+        if v > 127 {
+            127
+        } else if v < -127 {
+            -127
+        } else {
+            v as i8
+        }
+    }
+
+    const fn abs_f32(x: f32) -> f32 {
+        if x < 0.0 { -x } else { x }
+    }
+
+    const fn chan_sw1(i: usize) -> f32 {
+        if i >= CF_V_LIVE_H1 {
+            return 1.0;
+        }
+        let h = CF_V_LIVE_MAP[i];
+        let mut mw = 1e-6f32;
+        let mut k = 0;
+        while k < CF_VALUE_SIDE_DIM {
+            let ap = abs_f32(CF_V_W1_PLUS_T[k][h]);
+            let am = abs_f32(CF_V_W1_MINUS_T[k][h]);
+            if ap > mw { mw = ap; }
+            if am > mw { mw = am; }
+            k += 1;
+        }
+        127.0 / mw
+    }
+
+    const fn pack_w1_q8(is_plus: bool) -> [[i8; CF_VALUE_SIDE_DIM]; Q8_H1_PAD4] {
+        let mut out = [[0i8; CF_VALUE_SIDE_DIM]; Q8_H1_PAD4];
+        let mut i = 0;
+        while i < CF_V_LIVE_H1 {
+            let h = CF_V_LIVE_MAP[i];
+            let sw = chan_sw1(i);
+            let mut k = 0;
+            while k < CF_VALUE_SIDE_DIM {
+                let w = if is_plus { CF_V_W1_PLUS_T[k][h] } else { CF_V_W1_MINUS_T[k][h] };
+                out[i][k] = clamp_i8_127(round_i32(w * sw));
+                k += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    const fn pack_b1_q32() -> [i32; Q8_H1_PAD4] {
+        let mut out = [0i32; Q8_H1_PAD4];
+        let mut i = 0;
+        while i < CF_V_LIVE_H1 {
+            let h = CF_V_LIVE_MAP[i];
+            let sw = chan_sw1(i);
+            out[i] = round_i32(CF_V_B1[h] * SX * sw);
+            i += 1;
+        }
+        out
+    }
+
+    const fn pack_w2_deq(is_plus: bool) -> [[f32; CF_VALUE_H2]; Q8_H1_PAD4] {
+        let mut out = [[0.0f32; CF_VALUE_H2]; Q8_H1_PAD4];
+        let mut i = 0;
+        while i < CF_V_LIVE_H1 {
+            let h = CF_V_LIVE_MAP[i];
+            let deq = 1.0 / (SX * chan_sw1(i));
+            let mut j = 0;
+            while j < CF_VALUE_H2 {
+                let w = if is_plus { CF_V_W2_PLUS_T[h][j] } else { CF_V_W2_MINUS_T[h][j] };
+                out[i][j] = w * deq;
+                j += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    static Q8_W1P: AlignedBuf<[[i8; CF_VALUE_SIDE_DIM]; Q8_H1_PAD4]> = AlignedBuf(pack_w1_q8(true));
+    static Q8_W1M: AlignedBuf<[[i8; CF_VALUE_SIDE_DIM]; Q8_H1_PAD4]> = AlignedBuf(pack_w1_q8(false));
+    static Q8_B1: AlignedBuf<[i32; Q8_H1_PAD4]> = AlignedBuf(pack_b1_q32());
+    static Q8_W2P: AlignedBuf<[[f32; CF_VALUE_H2]; Q8_H1_PAD4]> = AlignedBuf(pack_w2_deq(true));
+    static Q8_W2M: AlignedBuf<[[f32; CF_VALUE_H2]; Q8_H1_PAD4]> = AlignedBuf(pack_w2_deq(false));
+
+    #[inline]
+    pub fn eval_cf_quant_i8(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                return unsafe { eval_neon_sdot(x0, x1) };
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        {
+            return unsafe { eval_avx2_i8(x0, x1) };
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                return unsafe { eval_avx2_i8(x0, x1) };
+            }
+            eval_scalar_i8(x0, x1)
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn eval_neon_sdot(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+        use core::arch::aarch64::*;
+        unsafe {
+            let sx_v = vdupq_n_f32(SX);
+            let zero_f = vdupq_n_f32(0.0);
+            let zero32 = vdupq_n_s32(0);
+            let lo63 = vdupq_n_s32(-63);
+            let hi63 = vdupq_n_s32(63);
+            let bit_w = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+
+            let mut qxs = AlignedBuf([0i8; CF_VALUE_SIDE_DIM]);
+            let mut qxd = AlignedBuf([0i8; CF_VALUE_SIDE_DIM]);
+            let mut z_lin_v = zero_f;
+            let p0 = x0.as_ptr();
+            let p1 = x1.as_ptr();
+            let wl = CF_V_W_LIN_PACK.0.as_ptr();
+
+            for c in 0..24usize {
+                let k = c * 8;
+                let fa0 = vld1q_f32(p0.add(k));
+                let fb0 = vld1q_f32(p1.add(k));
+                let fa1 = vld1q_f32(p0.add(k + 4));
+                let fb1 = vld1q_f32(p1.add(k + 4));
+                z_lin_v = vfmaq_f32(z_lin_v, vld1q_f32(wl.add(k)), vsubq_f32(fa0, fb0));
+                z_lin_v = vfmaq_f32(z_lin_v, vld1q_f32(wl.add(k + 4)), vsubq_f32(fa1, fb1));
+
+                let a0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(fa0, sx_v)), lo63), hi63);
+                let b0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(fb0, sx_v)), lo63), hi63);
+                let a1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(fa1, sx_v)), lo63), hi63);
+                let b1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(fb1, sx_v)), lo63), hi63);
+                let s0_16 = vmovn_s32(vaddq_s32(a0, b0));
+                let d0_16 = vmovn_s32(vsubq_s32(a0, b0));
+                let s1_16 = vmovn_s32(vaddq_s32(a1, b1));
+                let d1_16 = vmovn_s32(vsubq_s32(a1, b1));
+                vst1_s8(qxs.0.as_mut_ptr().add(k), vmovn_s16(vcombine_s16(s0_16, s1_16)));
+                vst1_s8(qxd.0.as_mut_ptr().add(k), vmovn_s16(vcombine_s16(d0_16, d1_16)));
+            }
+
+            let mut hs_f = AlignedBuf([0.0f32; Q8_H1_PAD4]);
+            let mut hd_f = AlignedBuf([0.0f32; Q8_H1_PAD4]);
+            let mut hs_mask = 0u64;
+            let mut hd_mask = 0u64;
+            let sp = qxs.0.as_ptr();
+            let dp = qxd.0.as_ptr();
+
+            let mut h = 0usize;
+            while h < Q8_H1_PAD4 {
+                let mut a0 = zero32;
+                let mut a1 = zero32;
+                let mut a2 = zero32;
+                let mut a3 = zero32;
+                let mut b0 = zero32;
+                let mut b1 = zero32;
+                let mut b2 = zero32;
+                let mut b3 = zero32;
+                let wp0 = Q8_W1P.0.get_unchecked(h).as_ptr();
+                let wp1 = Q8_W1P.0.get_unchecked(h + 1).as_ptr();
+                let wp2 = Q8_W1P.0.get_unchecked(h + 2).as_ptr();
+                let wp3 = Q8_W1P.0.get_unchecked(h + 3).as_ptr();
+                let wm0 = Q8_W1M.0.get_unchecked(h).as_ptr();
+                let wm1 = Q8_W1M.0.get_unchecked(h + 1).as_ptr();
+                let wm2 = Q8_W1M.0.get_unchecked(h + 2).as_ptr();
+                let wm3 = Q8_W1M.0.get_unchecked(h + 3).as_ptr();
+                for c in 0..12usize {
+                    let off = c * 16;
+                    let sv = vld1q_s8(sp.add(off));
+                    let dv = vld1q_s8(dp.add(off));
+                    a0 = vdotq_s32(a0, sv, vld1q_s8(wp0.add(off)));
+                    a1 = vdotq_s32(a1, sv, vld1q_s8(wp1.add(off)));
+                    a2 = vdotq_s32(a2, sv, vld1q_s8(wp2.add(off)));
+                    a3 = vdotq_s32(a3, sv, vld1q_s8(wp3.add(off)));
+                    b0 = vdotq_s32(b0, dv, vld1q_s8(wm0.add(off)));
+                    b1 = vdotq_s32(b1, dv, vld1q_s8(wm1.add(off)));
+                    b2 = vdotq_s32(b2, dv, vld1q_s8(wm2.add(off)));
+                    b3 = vdotq_s32(b3, dv, vld1q_s8(wm3.add(off)));
+                }
+                let pa = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+                let pb = vpaddq_s32(vpaddq_s32(b0, b1), vpaddq_s32(b2, b3));
+                let a = vaddq_s32(pa, vld1q_s32(Q8_B1.0.as_ptr().add(h)));
+                let h0 = vmaxq_s32(vaddq_s32(a, pb), zero32);
+                let h1 = vmaxq_s32(vsubq_s32(a, pb), zero32);
+                let hs = vcvtq_f32_s32(vaddq_s32(h0, h1));
+                let hd = vcvtq_f32_s32(vsubq_s32(h0, h1));
+                vst1q_f32(hs_f.0.as_mut_ptr().add(h), hs);
+                vst1q_f32(hd_f.0.as_mut_ptr().add(h), hd);
+                let sb = vaddvq_u32(vandq_u32(vmvnq_u32(vceqq_f32(hs, zero_f)), bit_w)) as u64;
+                let db = vaddvq_u32(vandq_u32(vmvnq_u32(vceqq_f32(hd, zero_f)), bit_w)) as u64;
+                hs_mask |= sb << h;
+                hd_mask |= db << h;
+                h += 4;
+            }
+            let live_clip = if CF_V_LIVE_H1 >= 64 { u64::MAX } else { (1u64 << CF_V_LIVE_H1) - 1 };
+            hs_mask &= live_clip;
+            hd_mask &= live_clip;
+
+            let mut a2 = [zero_f; CF_VALUE_H2 / 4];
+            let b2_ptr = CF_V_B2_PACK.0.as_ptr();
+            for c in 0..(CF_VALUE_H2 / 4) {
+                a2[c] = vld1q_f32(b2_ptr.add(c * 4));
+            }
+            let mut b2 = [zero_f; CF_VALUE_H2 / 4];
+            while hs_mask != 0 {
+                let hh = hs_mask.trailing_zeros() as usize;
+                hs_mask &= hs_mask - 1;
+                let s = vdupq_n_f32(*hs_f.0.get_unchecked(hh));
+                let rp = Q8_W2P.0.get_unchecked(hh).as_ptr();
+                for c in 0..(CF_VALUE_H2 / 4) {
+                    a2[c] = vfmaq_f32(a2[c], vld1q_f32(rp.add(c * 4)), s);
+                }
+            }
+            while hd_mask != 0 {
+                let hh = hd_mask.trailing_zeros() as usize;
+                hd_mask &= hd_mask - 1;
+                let d = vdupq_n_f32(*hd_f.0.get_unchecked(hh));
+                let rp = Q8_W2M.0.get_unchecked(hh).as_ptr();
+                for c in 0..(CF_VALUE_H2 / 4) {
+                    b2[c] = vfmaq_f32(b2[c], vld1q_f32(rp.add(c * 4)), d);
+                }
+            }
+
+            let mut acc = zero_f;
+            let wo_ptr = CF_V_W_OUT_PACK.0.as_ptr();
+            for c in 0..(CF_VALUE_H2 / 4) {
+                let d = vsubq_f32(
+                    vmaxq_f32(vaddq_f32(a2[c], b2[c]), zero_f),
+                    vmaxq_f32(vsubq_f32(a2[c], b2[c]), zero_f),
+                );
+                acc = vfmaq_f32(acc, vld1q_f32(wo_ptr.add(c * 4)), d);
+            }
+            let tot = vaddq_f32(z_lin_v, acc);
+            let sum2 = vadd_f32(vget_low_f32(tot), vget_high_f32(tot));
+            let res = vget_lane_f32::<0>(sum2) + vget_lane_f32::<1>(sum2);
+            if res == 0.0 { 0.0 } else { res }
+        }
+    }
+
+    /// Exact 0-ULP antisymmetric AVX2 `vpmaddubsw + vpmaddwd` i8 Layer-1 kernel (32 MACs/op!).
+    /// Proven zero i16 overflow: |qxs|, |qxd| <= 126, |w| <= 127 => 2*126*127 = 32004 < 32767!
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn eval_avx2_i8(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+        use core::arch::x86_64::*;
+        unsafe {
+            let sx_v = _mm256_set1_ps(SX);
+            let zero_f = _mm256_setzero_ps();
+            let zero_i = _mm256_setzero_si256();
+            let ones16 = _mm256_set1_epi16(1);
+            let lo63 = _mm256_set1_epi32(-63);
+            let hi63 = _mm256_set1_epi32(63);
+
+            let mut qxs = AlignedBuf([0i8; CF_VALUE_SIDE_DIM]);
+            let mut qxd = AlignedBuf([0i8; CF_VALUE_SIDE_DIM]);
+            let mut z_lin_v = zero_f;
+            let p0 = x0.as_ptr();
+            let p1 = x1.as_ptr();
+            let wl = CF_V_W_LIN_PACK.0.as_ptr();
+
+            for c in 0..24usize {
+                let k = c * 8;
+                let fa = _mm256_loadu_ps(p0.add(k));
+                let fb = _mm256_loadu_ps(p1.add(k));
+                z_lin_v = _mm256_fmadd_ps(_mm256_load_ps(wl.add(k)), _mm256_sub_ps(fa, fb), z_lin_v);
+
+                let a = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(fa, sx_v)), lo63), hi63);
+                let b = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(fb, sx_v)), lo63), hi63);
+                let s32 = _mm256_add_epi32(a, b);
+                let d32 = _mm256_sub_epi32(a, b);
+                // Pack 8 i32 -> 8 i8 (exact, since in [-126, 126])
+                let s_lo = _mm256_castsi256_si128(s32);
+                let s_hi = _mm256_extracti128_si256::<1>(s32);
+                let s16 = _mm_packs_epi32(s_lo, s_hi);
+                let s8 = _mm_packs_epi16(s16, s16);
+                let d_lo = _mm256_castsi256_si128(d32);
+                let d_hi = _mm256_extracti128_si256::<1>(d32);
+                let d16 = _mm_packs_epi32(d_lo, d_hi);
+                let d8 = _mm_packs_epi16(d16, d16);
+                *(qxs.0.as_mut_ptr().add(k) as *mut i64) = _mm_cvtsi128_si64(s8);
+                *(qxd.0.as_mut_ptr().add(k) as *mut i64) = _mm_cvtsi128_si64(d8);
+            }
+
+            // Precompute 6 AVX2 chunks of abs(qxs) and abs(qxd) (each chunk = 32 bytes!)
+            let sp = qxs.0.as_ptr();
+            let dp = qxd.0.as_ptr();
+            let mut s_raw = [zero_i; 6];
+            let mut s_abs = [zero_i; 6];
+            let mut d_raw = [zero_i; 6];
+            let mut d_abs = [zero_i; 6];
+            for c in 0..6usize {
+                let sv = _mm256_load_si256(sp.add(c * 32) as *const __m256i);
+                let dv = _mm256_load_si256(dp.add(c * 32) as *const __m256i);
+                s_raw[c] = sv;
+                s_abs[c] = _mm256_abs_epi8(sv);
+                d_raw[c] = dv;
+                d_abs[c] = _mm256_abs_epi8(dv);
+            }
+
+            let hsum8 = |v: __m256i| -> i32 {
+                let hi = _mm256_extracti128_si256::<1>(v);
+                let lo = _mm256_castsi256_si128(v);
+                let s4 = _mm_add_epi32(lo, hi);
+                let s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+                let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0x55>(s2));
+                _mm_cvtsi128_si32(s1)
+            };
+
+            let mut hs_f = AlignedBuf([0.0f32; Q8_H1_PAD4]);
+            let mut hd_f = AlignedBuf([0.0f32; Q8_H1_PAD4]);
+            let mut hs_mask = 0u64;
+            let mut hd_mask = 0u64;
+
+            for h in 0..CF_V_LIVE_H1 {
+                let mut acc_a = zero_i;
+                let mut acc_b = zero_i;
+                let wp = Q8_W1P.0.get_unchecked(h).as_ptr();
+                let wm = Q8_W1M.0.get_unchecked(h).as_ptr();
+                for c in 0..6usize {
+                    let wvp = _mm256_load_si256(wp.add(c * 32) as *const __m256i);
+                    let wvm = _mm256_load_si256(wm.add(c * 32) as *const __m256i);
+                    let pp = _mm256_maddubs_epi16(s_abs[c], _mm256_sign_epi8(wvp, s_raw[c]));
+                    let pm = _mm256_maddubs_epi16(d_abs[c], _mm256_sign_epi8(wvm, d_raw[c]));
+                    acc_a = _mm256_add_epi32(acc_a, _mm256_madd_epi16(pp, ones16));
+                    acc_b = _mm256_add_epi32(acc_b, _mm256_madd_epi16(pm, ones16));
+                }
+                let a = Q8_B1.0[h] + hsum8(acc_a);
+                let b = hsum8(acc_b);
+                let h0 = (a + b).max(0);
+                let h1 = (a - b).max(0);
+                let hs = (h0 + h1) as f32;
+                let hd = (h0 - h1) as f32;
+                *hs_f.0.get_unchecked_mut(h) = hs;
+                *hd_f.0.get_unchecked_mut(h) = hd;
+                if hs != 0.0 { hs_mask |= 1u64 << h; }
+                if hd != 0.0 { hd_mask |= 1u64 << h; }
+            }
+
+            let mut a2 = [zero_f; CF_VALUE_H2 / 8];
+            let b2_ptr = CF_V_B2_PACK.0.as_ptr();
+            for c in 0..(CF_VALUE_H2 / 8) {
+                a2[c] = _mm256_loadu_ps(b2_ptr.add(c * 8));
+            }
+            let mut b2 = [zero_f; CF_VALUE_H2 / 8];
+            while hs_mask != 0 {
+                let hh = hs_mask.trailing_zeros() as usize;
+                hs_mask &= hs_mask - 1;
+                let s = _mm256_set1_ps(*hs_f.0.get_unchecked(hh));
+                let rp = Q8_W2P.0.get_unchecked(hh).as_ptr();
+                for c in 0..(CF_VALUE_H2 / 8) {
+                    a2[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), s, a2[c]);
+                }
+            }
+            while hd_mask != 0 {
+                let hh = hd_mask.trailing_zeros() as usize;
+                hd_mask &= hd_mask - 1;
+                let d = _mm256_set1_ps(*hd_f.0.get_unchecked(hh));
+                let rp = Q8_W2M.0.get_unchecked(hh).as_ptr();
+                for c in 0..(CF_VALUE_H2 / 8) {
+                    b2[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), d, b2[c]);
+                }
+            }
+            let mut acc = zero_f;
+            let wo_ptr = CF_V_W_OUT_PACK.0.as_ptr();
+            for c in 0..(CF_VALUE_H2 / 8) {
+                let d = _mm256_sub_ps(
+                    _mm256_max_ps(_mm256_add_ps(a2[c], b2[c]), zero_f),
+                    _mm256_max_ps(_mm256_sub_ps(a2[c], b2[c]), zero_f),
+                );
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo_ptr.add(c * 8)), d, acc);
+            }
+            let tot = _mm256_add_ps(z_lin_v, acc);
+            let hi = _mm256_extractf128_ps::<1>(tot);
+            let lo = _mm256_castps256_ps128(tot);
+            let s4 = _mm_add_ps(lo, hi);
+            let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
+            let res = _mm_cvtss_f32(s1);
+            if res == 0.0 { 0.0 } else { res }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn eval_scalar_i8(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
+        let mut qxs = [0i32; CF_VALUE_SIDE_DIM];
+        let mut qxd = [0i32; CF_VALUE_SIDE_DIM];
+        let mut z_lin = 0.0f32;
+        for k in 0..CF_VALUE_SIDE_DIM {
+            z_lin += CF_V_W_LIN_PACK.0[k] * (x0[k] - x1[k]);
+            let a = (x0[k] * SX).round().clamp(-63.0, 63.0) as i32;
+            let b = (x1[k] * SX).round().clamp(-63.0, 63.0) as i32;
+            qxs[k] = a + b;
+            qxd[k] = a - b;
+        }
+        let mut a2 = CF_V_B2_PACK.0;
+        let mut b2 = [0.0f32; CF_VALUE_H2];
+        for h in 0..CF_V_LIVE_H1 {
+            let mut a = Q8_B1.0[h];
+            let mut b = 0i32;
+            for k in 0..CF_VALUE_SIDE_DIM {
+                a += qxs[k] * (Q8_W1P.0[h][k] as i32);
+                b += qxd[k] * (Q8_W1M.0[h][k] as i32);
+            }
+            let h0 = (a + b).max(0);
+            let h1 = (a - b).max(0);
+            let hs = (h0 + h1) as f32;
+            let hd = (h0 - h1) as f32;
+            if hs != 0.0 {
+                for j in 0..CF_VALUE_H2 { a2[j] += hs * Q8_W2P.0[h][j]; }
+            }
+            if hd != 0.0 {
+                for j in 0..CF_VALUE_H2 { b2[j] += hd * Q8_W2M.0[h][j]; }
+            }
+        }
+        let mut z_res = 0.0f32;
+        for j in 0..CF_VALUE_H2 {
+            let d = relu(a2[j] + b2[j]) - relu(a2[j] - b2[j]);
+            z_res += CF_V_W_OUT_PACK.0[j] * d;
+        }
+        let res = z_lin + z_res;
+        if res == 0.0 { 0.0 } else { res }
+    }
+}
+
+#[cfg(all(not(feature = "quant-i8"), target_arch = "aarch64"))]
 #[inline]
 fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
     use core::arch::aarch64::*;
@@ -1878,7 +2341,7 @@ fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(feature = "quant-i8"), target_arch = "x86_64"))]
 #[inline]
 fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx2", target_feature = "fma"))]
@@ -1907,7 +2370,7 @@ fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(feature = "quant-i8"), target_arch = "x86_64"))]
 #[allow(dead_code)]
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn eval_cf_full_avx512(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
@@ -2046,7 +2509,7 @@ unsafe fn eval_cf_full_avx512(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(feature = "quant-i8"), target_arch = "x86_64"))]
 #[allow(dead_code)]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn eval_cf_full_avx2(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
@@ -2190,13 +2653,13 @@ unsafe fn eval_cf_full_avx2(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_S
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(all(not(feature = "quant-i8"), not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[inline]
 fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
     eval_cf_full_scalar(x0, x1)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(not(feature = "quant-i8"), not(target_arch = "aarch64")))]
 #[allow(dead_code)]
 #[inline]
 fn eval_cf_full_scalar(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
