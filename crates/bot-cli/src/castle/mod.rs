@@ -204,7 +204,7 @@ where
 /// (e.g. `"WIN"`, `"LOSE"`, `"DRAW"`, `"END"`, `"TIMEOUT"`, `"OCCUPIED"`,
 /// `"FAILED"`, `"ERROR"`, `"ABORTED"`) if at least one game ran.
 pub fn run_with_outcome_hooks<S, F>(
-    mut args: CastleArgs,
+    args: CastleArgs,
     is_shutdown: S,
     on_entry: F,
 ) -> Result<Option<String>, String>
@@ -212,12 +212,43 @@ where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
 {
+    run_with_match_hooks(args, is_shutdown, on_entry, || {})
+}
+
+/// Like [`run_with_outcome_hooks`], additionally invoking `on_match_start`
+/// once per game after entry succeeds and the opponent has joined (`InMatch`).
+pub fn run_with_match_hooks<S, F, M>(
+    mut args: CastleArgs,
+    is_shutdown: S,
+    on_entry: F,
+    on_match_start: M,
+) -> Result<Option<String>, String>
+where
+    S: Fn() -> bool,
+    F: FnMut(&str, Option<&str>, &str),
+    M: FnMut(),
+{
     // Always enforce polite >=500ms polling floor on real network transport.
     args.poll_ms = args.poll_ms.max(500);
-    run_loop(args, is_shutdown, on_entry, |ctx, game_idx, team, pd0, session, on_entry| {
-        let mut transport = PbsTcpTransport::new();
-        play_one_game(ctx, &mut transport, game_idx, team, pd0, session, on_entry)
-    })
+    run_loop(
+        args,
+        is_shutdown,
+        on_entry,
+        on_match_start,
+        |ctx, game_idx, team, pd0, session, on_entry, on_match_start| {
+            let mut transport = PbsTcpTransport::new();
+            play_one_game(
+                ctx,
+                &mut transport,
+                game_idx,
+                team,
+                pd0,
+                session,
+                on_entry,
+                on_match_start,
+            )
+        },
+    )
 }
 
 /// Run the production Castle polling loop against an injected [`CastleTransport`].
@@ -247,20 +278,55 @@ where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
 {
-    run_loop(args, is_shutdown, on_entry, |ctx, game_idx, team, pd0, session, on_entry| {
-        play_one_game(ctx, transport, game_idx, team, pd0, session, on_entry)
-    })
+    run_with_transport_match_hooks(args, transport, is_shutdown, on_entry, || {})
 }
 
-fn run_loop<S, F, P>(
+/// Like [`run_with_transport_outcome`], additionally invoking `on_match_start`
+/// once per game after entry succeeds and the opponent has joined (`InMatch`).
+pub fn run_with_transport_match_hooks<T, S, F, M>(
+    args: CastleArgs,
+    transport: &mut T,
+    is_shutdown: S,
+    on_entry: F,
+    on_match_start: M,
+) -> Result<Option<String>, String>
+where
+    T: CastleTransport,
+    S: Fn() -> bool,
+    F: FnMut(&str, Option<&str>, &str),
+    M: FnMut(),
+{
+    run_loop(
+        args,
+        is_shutdown,
+        on_entry,
+        on_match_start,
+        |ctx, game_idx, team, pd0, session, on_entry, on_match_start| {
+            play_one_game(
+                ctx,
+                transport,
+                game_idx,
+                team,
+                pd0,
+                session,
+                on_entry,
+                on_match_start,
+            )
+        },
+    )
+}
+
+fn run_loop<S, F, M, P>(
     args: CastleArgs,
     is_shutdown: S,
     mut on_entry: F,
+    mut on_match_start: M,
     mut play_game: P,
 ) -> Result<Option<String>, String>
 where
     S: Fn() -> bool,
     F: FnMut(&str, Option<&str>, &str),
+    M: FnMut(),
     P: FnMut(
         &GameCtx,
         u64,
@@ -268,6 +334,7 @@ where
         &str,
         CastleSession,
         &mut F,
+        &mut M,
     ) -> Result<GameSummary, String>,
 {
     let entry_mode = match args.mode.as_str() {
@@ -408,6 +475,7 @@ where
                 game_idx,
             ),
             &mut on_entry,
+            &mut on_match_start,
         )?;
 
         match summary.outcome.as_str() {
@@ -491,7 +559,8 @@ fn outcome_str(outcome: MatchOutcome) -> &'static str {
     }
 }
 
-fn play_one_game<T, F>(
+#[allow(clippy::too_many_arguments)]
+fn play_one_game<T, F, M>(
     ctx: &GameCtx,
     transport: &mut T,
     game_idx: u64,
@@ -499,10 +568,12 @@ fn play_one_game<T, F>(
     pd0_cookie: &str,
     mut session: CastleSession,
     on_entry: &mut F,
+    on_match_start: &mut M,
 ) -> Result<GameSummary, String>
 where
     T: CastleTransport,
     F: FnMut(&str, Option<&str>, &str),
+    M: FnMut(),
 {
     let room_url_str = ctx.room_url.as_str();
     let room_tag = ctx.room_url.room_tag();
@@ -529,6 +600,7 @@ where
 
     let mut fsm = RunnerFsm::new();
     let mut entry_emitted = false;
+    let mut match_start_emitted = false;
     let mut waiting_since: Option<Instant> = None;
     let mut decisions = 0u32;
     let mut last_turn = 0u16;
@@ -551,6 +623,14 @@ where
             ev["reason"] = json!(r);
         }
         emit_event(ctx.args.events_stdout, &ev);
+    };
+
+    let mut emit_match_start = || {
+        if match_start_emitted {
+            return;
+        }
+        match_start_emitted = true;
+        on_match_start();
     };
 
     let finish_game = |outcome: &str,
@@ -1036,6 +1116,7 @@ where
                     let dec = session.decide_preview_roster(ctx.dex, preview_roster)?;
                     if !fsm.is_in_match() {
                         fsm.mark_match_started();
+                        emit_match_start();
                         emit_event(
                             ctx.args.events_stdout,
                             &json!({
@@ -1147,6 +1228,7 @@ where
                         if newly_entered {
                             emit_entry("success", None);
                         }
+                        emit_match_start();
                         if !sleep_ctrl(ctx.control, poll_dur) {
                             continue;
                         }
@@ -1160,6 +1242,7 @@ where
                         if newly_entered {
                             emit_entry("success", None);
                         }
+                        emit_match_start();
                         let op = match commit_action(
                             &page,
                             &ActionCommit::ConfirmPreview {
@@ -1238,6 +1321,7 @@ where
                 if fsm.on_waiting_match() {
                     emit_entry("success", None);
                 }
+                emit_match_start();
                 if !sleep_ctrl(ctx.control, poll_dur) {
                     continue;
                 }
@@ -1256,6 +1340,7 @@ where
                         if newly_entered {
                             emit_entry("success", None);
                         }
+                        emit_match_start();
                         if !sleep_ctrl(ctx.control, poll_dur) {
                             continue;
                         }
@@ -1293,6 +1378,7 @@ where
                         if newly_entered {
                             emit_entry("success", None);
                         }
+                        emit_match_start();
                         diag(
                             ctx.args,
                             &format!(
@@ -1356,6 +1442,7 @@ where
                         if newly_entered {
                             emit_entry("success", None);
                         }
+                        emit_match_start();
                     }
                 }
 

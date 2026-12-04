@@ -4,11 +4,12 @@
 //! zero `npm install ws`, zero subprocess NDJSON contract drift.
 
 use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -23,19 +24,42 @@ use crate::logger::safe_eprintln;
 use crate::runtime::ServiceControl;
 
 const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg";
+const DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
 /// Non-privileged intents: `GUILDS` (1 << 0) for managed bot role discovery via
 /// `GUILD_CREATE` / `GUILD_ROLE_*` and `GUILD_MESSAGES` (1 << 9) for `MESSAGE_CREATE`.
 pub const DISCORD_GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 9);
+/// Discord message flag `SUPPRESS_NOTIFICATIONS` (1 << 12) for silent channel notices.
+pub const DISCORD_MSG_FLAG_SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 const DISCORD_REST_TIMEOUT_SECS: u64 = 10;
 const DISCORD_REST_ROLES_TIMEOUT_SECS: u64 = 5;
 const DISCORD_REST_ROLES_RETRY_COOLDOWN_SECS: u64 = 60;
 const DISCORD_REST_MAX_ATTEMPTS: usize = 3;
+const DISCORD_NOTICE_TIMEOUT_SECS: u64 = 5;
+const DISCORD_NOTICE_MAX_ATTEMPTS: usize = 2;
+const DISCORD_NOTICE_POST_RETRY_CAP_MS: u64 = 5_000;
+const DISCORD_NOTICE_DELETE_RETRY_CAP_MS: u64 = 3_000;
 const RECONNECT_BASE_MS: u64 = 5_000;
 const RECONNECT_MAX_MS: u64 = 60_000;
 const MAX_INFLIGHT_REPLIES: usize = 4;
+const MAX_INFLIGHT_NOTICES: usize = 4;
+const MAX_INFLIGHT_NOTICE_CLEANUPS: usize = 4;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn discord_api_base() -> String {
+    std::env::var("NC2000_DISCORD_API_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
+}
+
+/// Validate a Discord Snowflake ID (1..=25 ASCII digits) before interpolating it
+/// into REST API paths.
+pub fn is_valid_discord_snowflake(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 25 && id.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// Discord Gateway close codes that indicate unrecoverable auth/config errors.
 pub fn is_fatal_close_code(code: u16) -> bool {
@@ -115,6 +139,18 @@ pub fn format_refuge_fallback(kind: RefugeFallbackKind, refuge_url: &str) -> Str
     } else {
         format!("{lead}\n{url}")
     }
+}
+
+/// Format the temporary silent in-match Refuge notice posted once the opponent
+/// has joined the Castle room. Returns `None` when `refuge_url` is blank.
+pub fn format_refuge_busy_notice(refuge_url: &str) -> Option<String> {
+    let url = refuge_url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "現在対戦中です。別卓で対戦したい方は避難所をご利用ください。\n{url}"
+    ))
 }
 
 /// Decide whether a post-run fallback reply should be posted after
@@ -373,10 +409,10 @@ fn send_ws_json(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, payload: &Value) 
 }
 
 fn fetch_guild_roles(token: &str, guild_id: &str) -> Option<Vec<Value>> {
-    if token.is_empty() || guild_id.is_empty() {
+    if token.is_empty() || !is_valid_discord_snowflake(guild_id) {
         return None;
     }
-    let url = format!("https://discord.com/api/v10/guilds/{guild_id}/roles");
+    let url = format!("{}/guilds/{guild_id}/roles", discord_api_base());
     let ua = format!("nc2000-bot (https://github.com/puniu3/nc2000-engine, {BINARY_VERSION})");
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(DISCORD_REST_ROLES_TIMEOUT_SECS))
@@ -424,7 +460,7 @@ pub fn send_channel_message(
         });
     }
     let payload = body.to_string();
-    let url = format!("https://discord.com/api/v10/channels/{channel_id}/messages");
+    let url = format!("{}/channels/{channel_id}/messages", discord_api_base());
     let ua = format!("nc2000-bot (https://github.com/puniu3/nc2000-engine, {BINARY_VERSION})");
 
     let agent = ureq::AgentBuilder::new()
@@ -501,6 +537,427 @@ pub fn send_channel_message(
     false
 }
 
+fn parse_bounded_retry_after_ms(text: &str, hdr_retry: Option<&str>, cap_ms: u64) -> Option<u64> {
+    let mut parsed_sec: Option<f64> = None;
+    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+        if let Some(sec) = parsed.get("retry_after").and_then(Value::as_f64) {
+            if sec.is_finite() && sec >= 0.0 {
+                parsed_sec = Some(sec);
+            }
+        }
+    }
+    if parsed_sec.is_none() {
+        if let Some(sec) = hdr_retry.and_then(|s| s.trim().parse::<f64>().ok()) {
+            if sec.is_finite() && sec >= 0.0 {
+                parsed_sec = Some(sec);
+            }
+        }
+    }
+    let retry_ms = match parsed_sec {
+        Some(sec) => {
+            let ms_f = (sec * 1000.0).ceil();
+            if !ms_f.is_finite() || ms_f > cap_ms as f64 {
+                return None;
+            }
+            (ms_f as u64).max(100)
+        }
+        None => 1_000u64.min(cap_ms),
+    };
+    Some(retry_ms)
+}
+
+/// Post a silent (`SUPPRESS_NOTIFICATIONS`, no mentions, no reply reference) channel
+/// notice to `api_base` and return its validated Discord Snowflake `message_id`.
+/// Best-effort: returns `None` on any error or rate-limit above cap.
+pub fn send_silent_notice_at(
+    api_base: &str,
+    token: &str,
+    channel_id: &str,
+    content: &str,
+    control: &ServiceControl,
+) -> Option<String> {
+    if token.is_empty() || content.is_empty() || !is_valid_discord_snowflake(channel_id) {
+        return None;
+    }
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    // Stable per-notice nonce so Discord deduplicates retries if a response is lost
+    // after the server already created the message.
+    let nonce = os_entropy_u64().to_string();
+    let body = json!({
+        "content": content,
+        "flags": DISCORD_MSG_FLAG_SUPPRESS_NOTIFICATIONS,
+        "allowed_mentions": { "parse": [] },
+        "nonce": nonce,
+        "enforce_nonce": true,
+    });
+    let payload = body.to_string();
+    let url = format!("{base}/channels/{channel_id}/messages");
+    let ua = format!("nc2000-bot (https://github.com/puniu3/nc2000-engine, {BINARY_VERSION})");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(DISCORD_NOTICE_TIMEOUT_SECS))
+        .build();
+
+    for attempt in 1..=DISCORD_NOTICE_MAX_ATTEMPTS {
+        if control.is_shutdown() {
+            return None;
+        }
+        let req = agent
+            .post(&url)
+            .set("Authorization", &format!("Bot {token}"))
+            .set("Content-Type", "application/json")
+            .set("User-Agent", &ua);
+
+        match req.send_string(&payload) {
+            Ok(resp) => {
+                let status = resp.status();
+                if !(200..300).contains(&status) {
+                    log_line(&format!("busy_notice POST unexpected status {status}"));
+                    return None;
+                }
+                let text = resp.into_string().unwrap_or_default();
+                let id = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string));
+                match id {
+                    Some(msg_id) if is_valid_discord_snowflake(&msg_id) => return Some(msg_id),
+                    _ => {
+                        log_line("busy_notice POST succeeded without valid message id");
+                        return None;
+                    }
+                }
+            }
+            Err(ureq::Error::Status(status, resp)) => {
+                let hdr_retry = resp.header("retry-after").map(str::to_string);
+                let text = resp.into_string().unwrap_or_default();
+                if status == 429 && attempt < DISCORD_NOTICE_MAX_ATTEMPTS {
+                    if let Some(retry_ms) = parse_bounded_retry_after_ms(
+                        &text,
+                        hdr_retry.as_deref(),
+                        DISCORD_NOTICE_POST_RETRY_CAP_MS,
+                    ) {
+                        log_line(&format!(
+                            "busy_notice POST 429; retrying in {retry_ms}ms (attempt {attempt}/{DISCORD_NOTICE_MAX_ATTEMPTS})"
+                        ));
+                        if control.sleep_interruptible(Duration::from_millis(retry_ms)) {
+                            continue;
+                        }
+                    } else {
+                        log_line("busy_notice POST 429 exceeded retry cap; skipping");
+                    }
+                    return None;
+                }
+                if status >= 500 && attempt < DISCORD_NOTICE_MAX_ATTEMPTS {
+                    log_line(&format!(
+                        "busy_notice POST {status}; retrying (attempt {attempt}/{DISCORD_NOTICE_MAX_ATTEMPTS})"
+                    ));
+                    if control.sleep_interruptible(Duration::from_millis(500)) {
+                        continue;
+                    }
+                    return None;
+                }
+                let snippet: String = text.chars().take(160).collect();
+                log_line(&format!("busy_notice POST failed ({status}): {snippet}"));
+                return None;
+            }
+            Err(ureq::Error::Transport(err)) => {
+                log_line(&format!(
+                    "busy_notice POST transport error (attempt {attempt}/{DISCORD_NOTICE_MAX_ATTEMPTS}): {err}"
+                ));
+                if attempt < DISCORD_NOTICE_MAX_ATTEMPTS
+                    && control.sleep_interruptible(Duration::from_millis(500))
+                {
+                    continue;
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort delete of a bot-authored Discord message. Returns `true` on `2xx`
+/// or `404` (already deleted). Intentionally ignores `control.is_shutdown()` so
+/// graceful shutdown still attempts cleanup within its short timeout.
+pub fn delete_channel_message_at(
+    api_base: &str,
+    token: &str,
+    channel_id: &str,
+    message_id: &str,
+) -> bool {
+    if token.is_empty()
+        || !is_valid_discord_snowflake(channel_id)
+        || !is_valid_discord_snowflake(message_id)
+    {
+        return false;
+    }
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return false;
+    }
+    let url = format!("{base}/channels/{channel_id}/messages/{message_id}");
+    let ua = format!("nc2000-bot (https://github.com/puniu3/nc2000-engine, {BINARY_VERSION})");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(DISCORD_NOTICE_TIMEOUT_SECS))
+        .build();
+
+    for attempt in 1..=DISCORD_NOTICE_MAX_ATTEMPTS {
+        let req = agent
+            .delete(&url)
+            .set("Authorization", &format!("Bot {token}"))
+            .set("User-Agent", &ua);
+
+        match req.call() {
+            Ok(resp) => {
+                let status = resp.status();
+                if (200..300).contains(&status) {
+                    return true;
+                }
+                log_line(&format!("busy_notice DELETE unexpected status {status}"));
+                return false;
+            }
+            Err(ureq::Error::Status(404, _)) => {
+                return true;
+            }
+            Err(ureq::Error::Status(status, resp)) => {
+                let hdr_retry = resp.header("retry-after").map(str::to_string);
+                let text = resp.into_string().unwrap_or_default();
+                if status == 429 && attempt < DISCORD_NOTICE_MAX_ATTEMPTS {
+                    if let Some(retry_ms) = parse_bounded_retry_after_ms(
+                        &text,
+                        hdr_retry.as_deref(),
+                        DISCORD_NOTICE_DELETE_RETRY_CAP_MS,
+                    ) {
+                        log_line(&format!(
+                            "busy_notice DELETE 429; retrying in {retry_ms}ms (attempt {attempt}/{DISCORD_NOTICE_MAX_ATTEMPTS})"
+                        ));
+                        std::thread::sleep(Duration::from_millis(retry_ms));
+                        continue;
+                    }
+                    log_line("busy_notice DELETE 429 exceeded retry cap; leaving message");
+                    return false;
+                }
+                if status >= 500 && attempt < DISCORD_NOTICE_MAX_ATTEMPTS {
+                    log_line(&format!(
+                        "busy_notice DELETE {status}; retrying (attempt {attempt}/{DISCORD_NOTICE_MAX_ATTEMPTS})"
+                    ));
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                let snippet: String = text.chars().take(160).collect();
+                log_line(&format!("busy_notice DELETE failed ({status}): {snippet}"));
+                return false;
+            }
+            Err(ureq::Error::Transport(err)) => {
+                log_line(&format!(
+                    "busy_notice DELETE transport error (attempt {attempt}/{DISCORD_NOTICE_MAX_ATTEMPTS}): {err}"
+                ));
+                if attempt < DISCORD_NOTICE_MAX_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BusyNoticeState {
+    Idle,
+    Posting,
+    Posted(String),
+    Finished,
+}
+
+/// Non-blocking, per-match lifecycle controller for the temporary in-match Refuge
+/// notice. All network I/O runs on detached, bounded, panic-isolated threads so
+/// notice posting or deletion errors can never delay or disrupt Castle gameplay,
+/// normal entry replies, or subsequent matches.
+pub struct BusyNoticeTracker {
+    api_base: String,
+    token: String,
+    channel_id: String,
+    refuge_url: String,
+    control: ServiceControl,
+    inflight: Arc<AtomicUsize>,
+    state: Arc<Mutex<BusyNoticeState>>,
+}
+
+impl BusyNoticeTracker {
+    pub fn new(
+        token: String,
+        channel_id: String,
+        refuge_url: String,
+        control: ServiceControl,
+        inflight: Arc<AtomicUsize>,
+    ) -> Self {
+        Self::with_api_base(
+            discord_api_base(),
+            token,
+            channel_id,
+            refuge_url,
+            control,
+            inflight,
+        )
+    }
+
+    pub fn with_api_base(
+        api_base: String,
+        token: String,
+        channel_id: String,
+        refuge_url: String,
+        control: ServiceControl,
+        inflight: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            api_base,
+            token,
+            channel_id,
+            refuge_url,
+            control,
+            inflight,
+            state: Arc::new(Mutex::new(BusyNoticeState::Idle)),
+        }
+    }
+
+    /// Fire-and-forget post of the silent Refuge busy notice once an opponent has
+    /// entered the match. Idempotent (at most once per tracker).
+    pub fn on_match_start(&self) {
+        let Some(text) = format_refuge_busy_notice(&self.refuge_url) else {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if *st == BusyNoticeState::Idle {
+                *st = BusyNoticeState::Finished;
+            }
+            return;
+        };
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if *st != BusyNoticeState::Idle {
+                return;
+            }
+            if self.control.is_shutdown() {
+                *st = BusyNoticeState::Finished;
+                return;
+            }
+            let prev = self.inflight.fetch_add(1, Ordering::SeqCst);
+            if prev >= MAX_INFLIGHT_NOTICES {
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                log_line("busy_notice POST skipped (inflight limit reached)");
+                *st = BusyNoticeState::Finished;
+                return;
+            }
+            *st = BusyNoticeState::Posting;
+        }
+
+        let api_base = self.api_base.clone();
+        let token = self.token.clone();
+        let channel_id = self.channel_id.clone();
+        let control = self.control.clone();
+        let inflight = Arc::clone(&self.inflight);
+        let state = Arc::clone(&self.state);
+
+        let spawned = std::thread::Builder::new()
+            .name("discord-busy-notice".to_string())
+            .spawn(move || {
+                struct InflightGuard(Arc<AtomicUsize>);
+                impl Drop for InflightGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _inflight_guard = InflightGuard(inflight);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let posted_id =
+                        send_silent_notice_at(&api_base, &token, &channel_id, &text, &control);
+                    let delete_now = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        match (&*st, posted_id) {
+                            (BusyNoticeState::Posting, Some(id)) => {
+                                *st = BusyNoticeState::Posted(id);
+                                None
+                            }
+                            (BusyNoticeState::Posting, None) => {
+                                *st = BusyNoticeState::Finished;
+                                None
+                            }
+                            (BusyNoticeState::Finished, Some(id)) => Some(id),
+                            _ => None,
+                        }
+                    };
+                    if let Some(msg_id) = delete_now {
+                        let _ = delete_channel_message_at(&api_base, &token, &channel_id, &msg_id);
+                    }
+                }));
+            });
+
+        if spawned.is_err() {
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if *st == BusyNoticeState::Posting {
+                *st = BusyNoticeState::Finished;
+            }
+            log_line("busy_notice POST thread spawn failed; continuing match");
+        }
+    }
+
+    /// Non-blocking cleanup triggered when the match finishes (or on unwind).
+    /// Idempotent. If the notice POST is still in flight, marks state `Finished`
+    /// so the POST thread deletes the message immediately upon receiving its ID.
+    pub fn finish(&self) {
+        let to_delete = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::mem::replace(&mut *st, BusyNoticeState::Finished);
+            match prev {
+                BusyNoticeState::Posted(id) => Some(id),
+                BusyNoticeState::Idle | BusyNoticeState::Posting | BusyNoticeState::Finished => {
+                    None
+                }
+            }
+        };
+
+        let Some(msg_id) = to_delete else {
+            return;
+        };
+
+        let prev = self.inflight.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_INFLIGHT_NOTICES + MAX_INFLIGHT_NOTICE_CLEANUPS {
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            log_line("busy_notice DELETE skipped (inflight cleanup limit reached)");
+            return;
+        }
+
+        let api_base = self.api_base.clone();
+        let token = self.token.clone();
+        let channel_id = self.channel_id.clone();
+        let inflight = Arc::clone(&self.inflight);
+
+        let spawned = std::thread::Builder::new()
+            .name("discord-busy-cleanup".to_string())
+            .spawn(move || {
+                struct InflightGuard(Arc<AtomicUsize>);
+                impl Drop for InflightGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _inflight_guard = InflightGuard(inflight);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = delete_channel_message_at(&api_base, &token, &channel_id, &msg_id);
+                }));
+            });
+
+        if spawned.is_err() {
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            log_line("busy_notice DELETE thread spawn failed; leaving message");
+        }
+    }
+}
+
 fn spawn_bounded_reply(
     inflight: &Arc<AtomicUsize>,
     token: String,
@@ -547,6 +1004,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
 
     let match_busy = Arc::new(AtomicBool::new(false));
     let inflight_replies = Arc::new(AtomicUsize::new(0));
+    let inflight_notices = Arc::new(AtomicUsize::new(0));
     let mut match_thread: Option<std::thread::JoinHandle<()>> = None;
     let env_gateway_url = std::env::var("NC2000_DISCORD_GATEWAY_URL")
         .ok()
@@ -835,6 +1293,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                         &control,
                                         &match_busy,
                                         &inflight_replies,
+                                        &inflight_notices,
                                         &mut match_thread,
                                     );
                                 }
@@ -927,6 +1386,7 @@ fn handle_message_create(
     control: &ServiceControl,
     match_busy: &Arc<AtomicBool>,
     inflight_replies: &Arc<AtomicUsize>,
+    inflight_notices: &Arc<AtomicUsize>,
     match_thread: &mut Option<std::thread::JoinHandle<()>>,
 ) {
     let ch = msg.get("channel_id").and_then(Value::as_str).unwrap_or("");
@@ -1025,6 +1485,7 @@ fn handle_message_create(
     }
 
     let busy_flag = Arc::clone(match_busy);
+    let inflight_notices_clone = Arc::clone(inflight_notices);
     let cfg_clone = cfg.clone();
     let log_dir_clone = log_dir.clone();
     let ctrl_clone = control.clone();
@@ -1073,10 +1534,25 @@ fn handle_message_create(
             };
 
             let mut replied = false;
-            let mut entry_succeeded = false;
+            let entry_succeeded = Cell::new(false);
+            let busy_notice = BusyNoticeTracker::new(
+                cfg_clone.token.clone(),
+                cfg_clone.channel_id.clone(),
+                cfg_clone.refuge_url.clone(),
+                ctrl_clone.clone(),
+                inflight_notices_clone,
+            );
+            struct BusyNoticeGuard<'a>(&'a BusyNoticeTracker);
+            impl Drop for BusyNoticeGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.finish();
+                }
+            }
+            let _busy_notice_guard = BusyNoticeGuard(&busy_notice);
+
             let shutdown_ctrl = ctrl_clone.clone();
             let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                castle::run_with_outcome_hooks(
+                castle::run_with_match_hooks(
                     args,
                     move || shutdown_ctrl.is_shutdown(),
                     |status, reason, room_url| {
@@ -1085,7 +1561,7 @@ fn handle_message_create(
                         }
                         replied = true;
                         let text = if status == "success" {
-                            entry_succeeded = true;
+                            entry_succeeded.set(true);
                             log_line(&format!(
                                 "Castle entry_status={status} reason={}",
                                 reason.unwrap_or("none")
@@ -1109,8 +1585,15 @@ fn handle_message_create(
                             &ctrl_clone,
                         );
                     },
+                    || {
+                        if entry_succeeded.get() {
+                            busy_notice.on_match_start();
+                        }
+                    },
                 )
             }));
+
+            busy_notice.finish();
 
             let (post_outcome, trigger) = match &run_outcome {
                 Ok(Ok(outcome)) => (
@@ -1129,7 +1612,7 @@ fn handle_message_create(
 
             if let Some(kind) = post_run_fallback_kind(
                 replied,
-                entry_succeeded,
+                entry_succeeded.get(),
                 ctrl_clone.is_shutdown(),
                 post_outcome,
             ) {
@@ -1198,6 +1681,7 @@ mod role_lookup_tests {
                 &ServiceControl::new(),
                 &Arc::new(AtomicBool::new(true)),
                 &Arc::new(AtomicUsize::new(MAX_INFLIGHT_REPLIES)),
+                &Arc::new(AtomicUsize::new(0)),
                 &mut None,
             );
             cooldowns.remove("51").is_some()

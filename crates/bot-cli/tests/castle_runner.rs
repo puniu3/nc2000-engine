@@ -4,7 +4,7 @@ mod support;
 
 use castle_wire::HttpWire;
 use nc2000_bot_cli::castle::{
-    run_with_transport, transport::CastleTransport, CastleArgs,
+    run_with_transport, run_with_transport_match_hooks, transport::CastleTransport, CastleArgs,
 };
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -202,6 +202,32 @@ fn waiting_host_withdraws_once_when_entry_callback_requests_shutdown() {
     })
     .unwrap();
     assert_eq!(entries, [("success".to_owned(), None, ROOM.to_owned())]);
+}
+
+#[test]
+fn match_hook_does_not_fire_for_a_host_that_withdraws_before_an_opponent_joins() {
+    let steps = vec![
+        exchange("GET", ROOM, html("エントリー完了しました")),
+        withdrawal(),
+    ];
+    STOP.set(false);
+    let mut entries = Vec::new();
+    play_using(steps, |args| {
+        let outcome = run_with_transport_match_hooks(
+            args,
+            &mut ScriptedClient,
+            || STOP.get(),
+            |status, _, _| {
+                entries.push(status.to_owned());
+                STOP.set(true);
+            },
+            || panic!("Castle signaled match start while waiting for an opponent"),
+        )?;
+        assert_eq!(outcome.as_deref(), Some("ABORTED"));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(entries, ["success"]);
 }
 
 #[test]
@@ -570,6 +596,73 @@ fn one_game_steps_as_p2(preview_check: &str) -> Vec<Exchange> {
         },
         exchange("GET", LLOG, html(FINAL_LOG)),
     ]
+}
+
+#[test]
+fn match_hook_fires_once_per_game_after_entry_across_preview_and_battle_pages() {
+    let team_dir = TempDir::new();
+    let team = write_smoke2_team(&team_dir);
+    let mut steps = vec![exchange("GET", ROOM, html("エントリー完了しました"))];
+    steps.extend(one_game_steps_as_p2(include_str!(
+        "fixtures/castle_live_v1/05_preview_check.html"
+    )));
+    steps.extend([
+        exchange(
+            "GET",
+            ROOM,
+            html(include_str!("fixtures/castle_live_v1/06_preview_select.html")),
+        ),
+        Exchange {
+            required_fields: &[("ACTION", "SELECT")],
+            ..exchange("POST", ROOM, html("入力終了、相手の入力を待って下さい"))
+        },
+        exchange("GET", ROOM, html("入力終了、相手の入力を待って下さい")),
+        exchange(
+            "GET",
+            ROOM,
+            html(include_str!("fixtures/castle_live_v1/15_game_over_win.html")),
+        ),
+        exchange("GET", LLOG, html(FINAL_LOG)),
+    ]);
+
+    let callbacks = RefCell::new(Vec::new());
+    play_using(steps, |mut args| {
+        args.team = team.display().to_string();
+        args.name = "nc2smoke2".into();
+        args.games = 2;
+        args.iters = Some(1);
+        args.preview_iters = Some(1);
+        let outcome = run_with_transport_match_hooks(
+            args,
+            &mut ScriptedClient,
+            || false,
+            |status, _, _| {
+                assert_eq!(status, "success");
+                callbacks.borrow_mut().push("entry");
+            },
+            || {
+                SCRIPT.with(|script| {
+                    let steps = script.borrow();
+                    let next = steps
+                        .front()
+                        .expect("match start before preview submission");
+                    assert_eq!(next.method, "POST");
+                    assert!(matches!(
+                        next.required_fields,
+                        [("ACTION", "CHECK")] | [("ACTION", "SELECT")]
+                    ));
+                });
+                callbacks.borrow_mut().push("match_start");
+            },
+        )?;
+        assert_eq!(outcome.as_deref(), Some("LOSE"));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        callbacks.into_inner(),
+        ["entry", "match_start", "entry", "match_start"]
+    );
 }
 
 #[test]
