@@ -1738,7 +1738,7 @@ pub fn set_value_ablation(mode: u8) {
     VALUE_ABLATION.with(|c| c.set(mode));
 }
 
-/// Pure forward logit of the embedded Direct Raw-Board `CF-V_net v5`:
+/// Pure forward logit of the embedded Direct Raw-Board `CF-V_net v8`:
 /// 192-dim linear rule base (`CF_V_W_LIN`) + compact 0-ULP antisymmetric Siamese residual MLP
 /// (`192 -> 48 -> 24 -> 1`, exact 0-ULP antisymmetry: `f(x0, x1) == -f(x1, x0)`).
 #[inline]
@@ -3537,7 +3537,7 @@ pub fn eval_cf_perish_patch_logit(
     z
 }
 
-/// Evaluate embedded Direct Raw-Board `CF-V_net v4` (`Lin192 + 48 -> 24` Siamese residual
+/// Evaluate embedded Direct Raw-Board `CF-V_net v8` (`Lin192 + 48 -> 24` Siamese residual
 /// + 15-rule `V_perish`, exact 0-ULP antisymmetry).
 /// Preserves exact terminals, `n0 + n1 <= 3` `EvalBlindspot + linear.rs`, and outer `relay.rs` lift.
 #[inline]
@@ -4121,6 +4121,15 @@ mod tests {
                 let yx = eval_cf_value_logit_from_features(&y, &x);
                 assert_eq!(xy.to_bits(), (-yx).to_bits(), "mode {mode} antisymmetry");
                 assert_eq!(eval_cf_value_logit_from_features(&x, &x), 0.0, "mode {mode} diag");
+                if mode == 5 {
+                    set_value_ablation(0);
+                    let prod_xy = eval_cf_value_logit_from_features(&x, &y);
+                    assert!(
+                        (xy - prod_xy).abs() < 1e-4,
+                        "prod v8 must match V8_QSYM ablation: {prod_xy} vs {xy}"
+                    );
+                    set_value_ablation(mode);
+                }
             }
         }
         // Check trapped-dominance invariance under v6_40x24_i8 and v6_32x24_i8
