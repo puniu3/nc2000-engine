@@ -116,7 +116,7 @@ fn current_presence_state(match_busy: &AtomicBool, control: &ServiceControl) -> 
     }
 }
 
-/// Render the minimal 4-line Bot Profile ("About Me" / Application `description`) text.
+/// Render the minimal 3-line Bot Profile ("About Me" / Application `description`) text.
 pub fn format_bot_profile_description(stats: &RecentMatchStats, refuge_url: &str) -> String {
     format_bot_profile_description_with(
         compiled_preview::POLICY_EPOCH,
@@ -133,8 +133,9 @@ pub fn format_bot_profile_description_with(
     stats: &RecentMatchStats,
     refuge_url: &str,
 ) -> String {
+    let short_policy = policy_epoch.strip_prefix("policy-").unwrap_or(policy_epoch);
     let mut text = format!(
-        "{BOT_DISPLAY_NAME} (NC2000)\nバージョン: {policy_epoch} ({short_sha})\n直近7日間の対人成績: {}",
+        "{BOT_DISPLAY_NAME} {short_policy}({short_sha})\n直近7日の戦績: {}",
         stats.format_ja()
     );
     let url = refuge_url.trim();
