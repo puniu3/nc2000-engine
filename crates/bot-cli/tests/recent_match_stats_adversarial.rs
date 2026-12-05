@@ -35,26 +35,20 @@ fn append(dir: &TempDir, generation: &str, records: &[Value]) {
 }
 
 fn collect(path: &Path) -> RecentMatchStats {
-    collect_recent_human_stats_at(
-        path,
-        NOW,
-        "policy-current",
-        "castle-current",
-        Some("Alpha Red"),
-    )
+    collect_recent_human_stats_at(path, NOW, Some("Alpha Red"))
 }
 
 #[test]
-fn rolling_window_covers_rotations_offsets_policy_and_self_play() {
+fn rolling_window_covers_rotations_offsets_across_policies_and_excludes_self_play() {
     let dir = TempDir::new();
     let win = record("win", "2025-02-22T09:00:00+09:00", "WIN");
     let mut self_play = record("self", CURRENT, "WIN");
     self_play["foe"] = json!(" ＡＬＰＨＡ&nbsp;ＲＥＤ ");
-    let mut stale_castle = record("stale-castle", CURRENT, "LOSE");
-    stale_castle["provenance"]["castle_policy_epoch"] = json!("old");
+    let mut older_policy = record("older-policy", CURRENT, "LOSE");
+    older_policy["provenance"]["castle_policy_epoch"] = json!("old");
     let mut legacy = record("legacy", "2025-02-28T18:00:00-05:00", "LOSE");
     legacy["provenance"] = json!({"policy_epoch": "policy-current"});
-    append(&dir, "", &[win.clone(), self_play, stale_castle]);
+    append(&dir, "", &[win.clone(), self_play, older_policy]);
     append(
         &dir,
         ".1",
@@ -77,7 +71,7 @@ fn rolling_window_covers_rotations_offsets_policy_and_self_play() {
         collect(dir.path()),
         RecentMatchStats {
             wins: 1,
-            losses: 1,
+            losses: 2,
             draws: 1
         }
     );
@@ -88,15 +82,12 @@ fn rejected_copies_cannot_hide_eligible_records_in_a_rotation() {
     let eligible = record("copied-id", CURRENT, "WIN");
     let mut missing_time = eligible.clone();
     missing_time.as_object_mut().unwrap().remove("ts");
-    let mut bad_policy = eligible.clone();
-    bad_policy["provenance"]["castle_policy_epoch"] = json!("old");
     let mut incomplete = eligible.clone();
     incomplete["outcome"] = json!("ABORTED");
     let mut self_play = eligible.clone();
     self_play["foe"] = json!("Alpha Red");
     let rejected = [
         ("timestamp missing", missing_time),
-        ("policy mismatch", bad_policy),
         ("undecided outcome", incomplete),
         ("self-play", self_play),
     ];
@@ -114,10 +105,39 @@ fn rejected_copies_cannot_hide_eligible_records_in_a_rotation() {
         totals,
         [
             ("timestamp missing", 1),
-            ("policy mismatch", 1),
             ("undecided outcome", 1),
             ("self-play", 1),
         ]
+    );
+}
+
+#[test]
+fn legacy_rows_without_policy_metadata_count_once_across_rotations() {
+    let dir = TempDir::new();
+    let mut legacy = record("legacy-win", CURRENT, "WIN");
+    let fields = legacy.as_object_mut().unwrap();
+    fields.remove("type");
+    fields.remove("provenance");
+    let mut old_copy = record("legacy-win", CURRENT, "WIN");
+    old_copy["provenance"] = json!({"policy_epoch": "retired-policy"});
+    let mut old_loss = record("old-loss", CURRENT, "LOSE");
+    old_loss["provenance"] = json!({"castle_policy_epoch": "retired-castle-policy"});
+    let mut metadata_only = record("decision", CURRENT, "DRAW");
+    metadata_only["type"] = json!("decision");
+    append(&dir, "", &[legacy, metadata_only]);
+    append(&dir, ".1", &[old_copy, old_loss]);
+    append(&dir, ".2", &[record("current-draw", CURRENT, "DRAW")]);
+
+    assert_eq!(
+        collect(dir.path()).to_json(),
+        json!({
+            "window_days": 7,
+            "wins": 1,
+            "losses": 1,
+            "draws": 1,
+            "total": 3,
+            "label": "1勝1敗1分",
+        })
     );
 }
 

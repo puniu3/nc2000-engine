@@ -601,6 +601,7 @@ where
     let mut fsm = RunnerFsm::new();
     let mut entry_emitted = false;
     let mut match_start_emitted = false;
+    let mut battle_started = false;
     let mut waiting_since: Option<Instant> = None;
     let mut decisions = 0u32;
     let mut last_turn = 0u16;
@@ -767,20 +768,25 @@ where
                         }
                     }
                 }
-                let final_llog = fetch_llog_with_retry(
-                    transport,
-                    ctx.room_url,
-                    &session,
-                    None,
-                    !ctx.args.no_human_delay,
-                    ctx.control,
-                )
-                .or_else(|| last_llog_html.clone());
                 let mut outcome = resolve_outcome(
                     &wire.html,
                     &ctx.args.name,
                     session.foe_name.as_deref(),
                 );
+                let llog_freshness = if outcome == MatchOutcome::Undecided {
+                    LlogFreshness::TerminalOutcome
+                } else {
+                    LlogFreshness::AnyMatching
+                };
+                let final_llog = fetch_llog_with_retry(
+                    transport,
+                    ctx.room_url,
+                    &session,
+                    llog_freshness,
+                    !ctx.args.no_human_delay,
+                    ctx.control,
+                )
+                .or_else(|| last_llog_html.clone());
                 if outcome == MatchOutcome::Undecided {
                     if let Some(ref lh) = final_llog {
                         outcome =
@@ -887,13 +893,20 @@ where
             PageState::Entry(ref entry_form) => {
                 if fsm.is_entered() {
                     fsm.on_entry_wait();
+                    let (outcome, final_llog) = resolve_entry_reset_outcome(
+                        ctx,
+                        transport,
+                        &session,
+                        battle_started,
+                        last_llog_html.as_deref(),
+                    );
                     return Ok(finish_game(
-                        "END",
+                        outcome_str(outcome),
                         false,
                         decisions,
                         last_turn,
                         &session,
-                        last_llog_html.as_deref(),
+                        final_llog.as_deref(),
                     ));
                 }
                 let commit = ActionCommit::EnterRoom {
@@ -926,13 +939,20 @@ where
                     Ok(op) => {
                         match fsm.on_entry_page(entry_form.p1_waiting) {
                             EntryDecision::FinishAlreadyEntered => {
+                                let (outcome, final_llog) = resolve_entry_reset_outcome(
+                                    ctx,
+                                    transport,
+                                    &session,
+                                    battle_started,
+                                    last_llog_html.as_deref(),
+                                );
                                 return Ok(finish_game(
-                                    "END",
+                                    outcome_str(outcome),
                                     false,
                                     decisions,
                                     last_turn,
                                     &session,
-                                    last_llog_html.as_deref(),
+                                    final_llog.as_deref(),
                                 ));
                             }
                             EntryDecision::FailEntryRejected => {
@@ -1332,6 +1352,7 @@ where
                 continue;
             }
             PageState::BattleTurn(ref form) => {
+                battle_started = true;
                 let action_type = form.phase.action_name();
                 let submit_key = form.submit_key();
 
@@ -1464,7 +1485,7 @@ where
                     transport,
                     ctx.room_url,
                     &session,
-                    Some(form),
+                    LlogFreshness::Turn(form),
                     !ctx.args.no_human_delay,
                     ctx.control,
                 );
@@ -1717,11 +1738,49 @@ fn recover_select_hidden_pick(
     (lv_sum <= 155).then_some(picked)
 }
 
+enum LlogFreshness<'a> {
+    Turn(&'a castle_wire::TurnForm),
+    AnyMatching,
+    TerminalOutcome,
+}
+
+fn resolve_entry_reset_outcome<T: CastleTransport>(
+    ctx: &GameCtx,
+    transport: &mut T,
+    session: &CastleSession,
+    battle_started: bool,
+    last_llog_html: Option<&str>,
+) -> (MatchOutcome, Option<String>) {
+    // Only fetch/resolve LLOG when this game actually reached battle AND
+    // `session.preview` verified both trainer names and 6-mon rosters.
+    // Otherwise:
+    // - A reset during rematch preview could read the previous match's LLOG.
+    // - A reconnect whose in-game LLOG failed identity verification could
+    //   resolve an unrelated cached LLOG.
+    if !battle_started || session.preview.is_none() {
+        return (MatchOutcome::Undecided, last_llog_html.map(str::to_string));
+    }
+    let final_llog = fetch_llog_with_retry(
+        transport,
+        ctx.room_url,
+        session,
+        LlogFreshness::TerminalOutcome,
+        !ctx.args.no_human_delay,
+        ctx.control,
+    )
+    .or_else(|| last_llog_html.map(str::to_string));
+    let outcome = final_llog
+        .as_deref()
+        .map(|lh| resolve_outcome(lh, &ctx.args.name, session.foe_name.as_deref()))
+        .unwrap_or(MatchOutcome::Undecided);
+    (outcome, final_llog)
+}
+
 fn fetch_llog_with_retry<T: CastleTransport>(
     transport: &mut T,
     room_url: &RoomUrl,
     session: &CastleSession,
-    target_form: Option<&castle_wire::TurnForm>,
+    freshness: LlogFreshness<'_>,
     retry_backoff: bool,
     is_shutdown: &dyn Fn() -> bool,
 ) -> Option<String> {
@@ -1763,8 +1822,8 @@ fn fetch_llog_with_retry<T: CastleTransport>(
                         } else {
                             detect_my_side(&parsed, &session.bot_name, &session.own_sets)
                         };
-                        let fresh_ok = match target_form {
-                            Some(form) => {
+                        let fresh_ok = match freshness {
+                            LlogFreshness::Turn(form) => {
                                 let req_turns = form.now_token.trim().parse::<u16>().unwrap_or(0)
                                     + u16::from(form.phase.is_force_switch());
                                 decode_llog(
@@ -1812,7 +1871,14 @@ fn fetch_llog_with_retry<T: CastleTransport>(
                                     }
                                 })
                             }
-                            None => true,
+                            LlogFreshness::AnyMatching => true,
+                            LlogFreshness::TerminalOutcome => {
+                                resolve_outcome(
+                                    &r.html,
+                                    &session.bot_name,
+                                    session.foe_name.as_deref(),
+                                ) != MatchOutcome::Undecided
+                            }
                         };
                         if fresh_ok {
                             return Some(r.html);

@@ -1337,14 +1337,70 @@ pub fn resolve_outcome(html: &str, bot_name: &str, foe_name: Option<&str>) -> Ma
         MatchOutcome::Win
     } else if foe_win && !bot_win {
         MatchOutcome::Lose
-    } else if text
-        .split_whitespace()
-        .any(|w| w.eq_ignore_ascii_case("DRAW") || w.eq_ignore_ascii_case("DRAW!"))
-    {
-        MatchOutcome::Draw
     } else {
-        MatchOutcome::Undecided
+        let mut raw_draw = String::new();
+        for t in &tokens {
+            match t {
+                Token::Text(s) => raw_draw.push_str(s),
+                Token::StartTag { .. } | Token::EndTag { .. } => raw_draw.push(' '),
+            }
+        }
+        let mut draw_text = norm_trainer_compare(&raw_draw);
+        for name in [Some(bot_norm.as_str()), foe_norm.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            draw_text = scrub_trainer_name_occurrences(&draw_text, name);
+        }
+        if draw_text
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("DRAW") || w.eq_ignore_ascii_case("DRAW!"))
+        {
+            MatchOutcome::Draw
+        } else {
+            MatchOutcome::Undecided
+        }
     }
+}
+
+/// Replace whole-word occurrences of `name` with spaces so trainer names
+/// containing `DRAW` (e.g., `Captain DRAW Club`) cannot falsely trigger the
+/// plain-text `DRAW` fallback without disturbing substrings of other words.
+fn scrub_trainer_name_occurrences(haystack: &str, name: &str) -> String {
+    if name.is_empty() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(name) {
+        let abs = cursor + rel;
+        let end = abs + name.len();
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '!');
+        if before_ok && after_ok {
+            out.push_str(&haystack[cursor..abs]);
+            out.push(' ');
+            cursor = end;
+        } else {
+            let next_char_len = haystack[abs..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            out.push_str(&haystack[cursor..abs + next_char_len]);
+            cursor = abs + next_char_len;
+        }
+    }
+    out.push_str(&haystack[cursor..]);
+    out
 }
 
 pub fn resolve_banner_outcome(

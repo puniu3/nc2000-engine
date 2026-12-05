@@ -6,6 +6,7 @@ use castle_wire::HttpWire;
 use nc2000_bot_cli::castle::{
     run_with_transport, run_with_transport_match_hooks, transport::CastleTransport, CastleArgs,
 };
+use nc2000_bot_cli::stats::{collect_recent_human_stats, RecentMatchStats};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -16,6 +17,7 @@ const ROOM: &str = "http://castle.invalid/PBS/_/K/PS.cgi";
 const PDINPUT: &str = "http://castle.invalid/_/PDINPUT.cgi";
 const PDAT: &str = "http://castle.invalid/PBS/_/K/PS.cgi?ACTION=PDAT";
 const LLOG: &str = "http://castle.invalid/PBS/_/K/PS.cgi?ACTION=LLOG";
+const PREVIEW_CHECK: &str = include_str!("fixtures/castle_live_v1/05_preview_check.html");
 const TURN_ZERO: &str = include_str!("fixtures/castle_live_v1/07_battle_turn0.html");
 const PARTY: &str = include_str!("fixtures/castle_live_v1/08_pdat_live.html");
 const OPENING: &str = include_str!("fixtures/castle_live_v1/09_llog_turn0_live.html");
@@ -31,6 +33,7 @@ struct Exchange {
     reply: HttpWire,
     shutdown_on_reply: bool,
     echo_check_select: bool,
+    optional: bool,
 }
 
 fn exchange(method: &'static str, url: &'static str, reply: HttpWire) -> Exchange {
@@ -41,6 +44,7 @@ fn exchange(method: &'static str, url: &'static str, reply: HttpWire) -> Exchang
         reply,
         shutdown_on_reply: false,
         echo_check_select: false,
+        optional: false,
     }
 }
 
@@ -193,13 +197,11 @@ fn play_using(
     };
     let result = run(args);
     SCRIPT.with(|script| {
+        let script = script.borrow();
         assert!(
-            script.borrow().is_empty(),
+            script.iter().all(|step| step.optional),
             "runner stopped early with {result:?}, next expected request: {:?}",
-            script
-                .borrow()
-                .front()
-                .map(|e| (e.method, e.url, e.required_fields))
+            script.front().map(|e| (e.method, e.url, e.required_fields))
         )
     });
     result
@@ -607,7 +609,7 @@ fn read_decision_files(log_dir: &TempDir) -> Vec<(String, Vec<Value>)> {
         .collect()
 }
 
-fn one_game_steps_as_p2(preview_check: &str) -> Vec<Exchange> {
+fn reach_turn_zero_as_p2(preview_check: &str) -> Vec<Exchange> {
     vec![
         exchange("GET", ROOM, html(preview_check)),
         Exchange {
@@ -623,6 +625,12 @@ fn one_game_steps_as_p2(preview_check: &str) -> Vec<Exchange> {
             required_fields: &[("ACTION", "SELECT")],
             ..exchange("POST", ROOM, html(TURN_ZERO))
         },
+    ]
+}
+
+fn one_game_steps_as_p2(preview_check: &str) -> Vec<Exchange> {
+    let mut steps = reach_turn_zero_as_p2(preview_check);
+    steps.extend([
         exchange("GET", PDAT, html(PARTY)),
         exchange("GET", LLOG, html(OPENING)),
         Exchange {
@@ -634,7 +642,234 @@ fn one_game_steps_as_p2(preview_check: &str) -> Vec<Exchange> {
             )
         },
         exchange("GET", LLOG, html(FINAL_LOG)),
-    ]
+    ]);
+    steps
+}
+
+fn entry_reset_after_turn(preview: Option<&str>, opening: &str) -> Vec<Exchange> {
+    let mut steps = match preview {
+        Some(preview) => reach_turn_zero_as_p2(preview),
+        None => vec![exchange("GET", ROOM, html(TURN_ZERO))],
+    };
+    steps.extend([
+        exchange("GET", PDAT, html(PARTY)),
+        exchange("GET", LLOG, html(opening)),
+        Exchange {
+            required_fields: &[("ACTION", "INPUT"), ("NOW", "")],
+            ..exchange("POST", ROOM, html("相手の入力を待っています"))
+        },
+        exchange("GET", ROOM, html(ENTRY_FORM)),
+    ]);
+    steps
+}
+
+fn record_entry_reset(mut steps: Vec<Exchange>, reset_logs: &[HttpWire], games: u64) -> TempDir {
+    // The outcome must be correct regardless of how many of the available
+    // post-reset snapshots the runner ultimately needs to read.
+    steps.extend(reset_logs.iter().cloned().map(|wire| Exchange {
+        optional: true,
+        ..exchange("GET", LLOG, wire)
+    }));
+    let dir = TempDir::new();
+    let team_path = write_smoke2_team(&dir);
+    let mut returned_outcome = None;
+    play_using(steps, |mut args| {
+        args.team = team_path.display().to_string();
+        args.name = "nc2smoke2".into();
+        args.iters = Some(1);
+        args.preview_iters = Some(1);
+        args.poll_ms = 1;
+        args.games = games;
+        args.log_dir = Some(dir.path().display().to_string());
+        returned_outcome = run_with_transport_match_hooks(
+            args,
+            &mut ScriptedClient,
+            || false,
+            |_, _, _| {},
+            || {},
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let matches = entry_reset_match_rows(&dir);
+    assert_eq!(matches.len() as u64, games);
+    assert_eq!(
+        returned_outcome.as_deref(),
+        matches.last().unwrap()["outcome"].as_str()
+    );
+    dir
+}
+
+fn entry_reset_match_rows(dir: &TempDir) -> Vec<Value> {
+    fs::read_to_string(dir.path().join("castle/matches.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn assert_reset_match(dir: &TempDir, outcome: &str, saved_log: &str, stats: RecentMatchStats) {
+    let matches = entry_reset_match_rows(dir);
+    let row = matches.last().unwrap();
+    assert_eq!(row["outcome"], outcome);
+    assert_eq!(row["timed_out"], false);
+    let llog_path = row["llog_file"].as_str().expect("saved LLOG");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("castle").join(llog_path)).unwrap(),
+        saved_log
+    );
+    assert_eq!(
+        collect_recent_human_stats(dir.path(), Some("nc2smoke2")),
+        stats
+    );
+}
+
+#[test]
+fn entry_reset_records_verified_wins_losses_and_draws_in_recent_stats() {
+    let win = FINAL_LOG.replace("nc2smoke1　ＷＩＮ！", "nc2smoke2　ＷＩＮ！");
+    let draw = FINAL_LOG.replace("nc2smoke1　ＷＩＮ！", "ＤＲＡＷ！");
+    for (outcome, log, wins, losses, draws) in [
+        ("WIN", win.as_str(), 1, 0, 0),
+        ("LOSE", FINAL_LOG, 0, 1, 0),
+        ("DRAW", draw.as_str(), 0, 0, 1),
+    ] {
+        let dir = record_entry_reset(
+            entry_reset_after_turn(Some(PREVIEW_CHECK), OPENING),
+            &[html(log)],
+            1,
+        );
+        assert_reset_match(
+            &dir,
+            outcome,
+            log,
+            RecentMatchStats {
+                wins,
+                losses,
+                draws,
+            },
+        );
+    }
+}
+
+#[test]
+fn entry_reset_rejects_wrong_trainer_and_wrong_roster_before_accepting_final_log() {
+    let other_trainer = FINAL_LOG.replace("nc2smoke1", "OtherTrainer");
+    let other_roster = FINAL_LOG.replacen(" LV  55", " LV  54", 1);
+    let dir = record_entry_reset(
+        entry_reset_after_turn(Some(PREVIEW_CHECK), OPENING),
+        &[html(&other_trainer), html(&other_roster), html(FINAL_LOG)],
+        1,
+    );
+    assert_reset_match(
+        &dir,
+        "LOSE",
+        FINAL_LOG,
+        RecentMatchStats {
+            losses: 1,
+            ..RecentMatchStats::default()
+        },
+    );
+}
+
+#[test]
+fn entry_reset_preserves_last_in_game_log_when_final_retrieval_fails() {
+    let dir = record_entry_reset(
+        entry_reset_after_turn(Some(PREVIEW_CHECK), OPENING),
+        &[
+            HttpWire {
+                status_code: 503,
+                ..html(FINAL_LOG)
+            },
+            html(""),
+            html(&FINAL_LOG.replace("nc2smoke1", "OtherTrainer")),
+        ],
+        1,
+    );
+    assert_reset_match(&dir, "END", OPENING, RecentMatchStats::default());
+}
+
+#[test]
+fn entry_reset_retries_a_matching_nonterminal_log_until_the_result_appears() {
+    let dir = record_entry_reset(
+        entry_reset_after_turn(Some(PREVIEW_CHECK), OPENING),
+        &[html(OPENING), html(FINAL_LOG)],
+        1,
+    );
+    assert_reset_match(
+        &dir,
+        "LOSE",
+        FINAL_LOG,
+        RecentMatchStats {
+            losses: 1,
+            ..RecentMatchStats::default()
+        },
+    );
+}
+
+#[test]
+fn entry_reset_during_rematch_preview_does_not_reuse_the_previous_result() {
+    let mut steps = one_game_steps_as_p2(PREVIEW_CHECK);
+    steps.extend([
+        exchange("GET", ROOM, html(PREVIEW_CHECK)),
+        Exchange {
+            required_fields: &[("ACTION", "CHECK")],
+            ..exchange("POST", ROOM, html(ENTRY_FORM))
+        },
+    ]);
+    let dir = record_entry_reset(
+        steps,
+        &[html(FINAL_LOG), html(FINAL_LOG), html(FINAL_LOG)],
+        2,
+    );
+    let matches = entry_reset_match_rows(&dir);
+    assert_eq!(matches[0]["outcome"], "LOSE");
+    assert_eq!(matches[1]["outcome"], "END");
+    assert!(matches[1]["llog_file"].is_null());
+    assert_eq!(
+        collect_recent_human_stats(dir.path(), Some("nc2smoke2")).losses,
+        1
+    );
+}
+
+#[test]
+fn entry_reset_on_reconnect_does_not_use_an_unverified_cached_result() {
+    let unrelated = OPENING
+        .replace("nc2smoke1", "OtherTrainer")
+        .replace("nc2smoke2", "OtherOpponent")
+        .replace(
+            "</body>",
+            "<font color=GoldenRod>OtherTrainer WIN!</font></body>",
+        );
+    let dir = record_entry_reset(entry_reset_after_turn(None, &unrelated), &[], 1);
+    let matches = entry_reset_match_rows(&dir);
+    assert_eq!(matches[0]["outcome"], "END");
+    assert_eq!(collect_recent_human_stats(dir.path(), None).total(), 0);
+}
+
+#[test]
+fn entry_reset_on_reconnect_recovers_a_result_after_verifying_the_current_log() {
+    let dir = record_entry_reset(entry_reset_after_turn(None, OPENING), &[html(FINAL_LOG)], 1);
+    assert_reset_match(
+        &dir,
+        "LOSE",
+        FINAL_LOG,
+        RecentMatchStats {
+            losses: 1,
+            ..RecentMatchStats::default()
+        },
+    );
+}
+
+#[test]
+fn entry_reset_does_not_read_draw_in_a_trainer_name_as_a_result() {
+    let preview = PREVIEW_CHECK.replace("nc2smoke1", "Captain DRAW Club");
+    let opening = OPENING.replace("nc2smoke1", "Captain DRAW Club");
+    let dir = record_entry_reset(
+        entry_reset_after_turn(Some(&preview), &opening),
+        &[html(&opening), html(&opening), html(&opening)],
+        1,
+    );
+    assert_reset_match(&dir, "END", &opening, RecentMatchStats::default());
 }
 
 #[test]

@@ -298,6 +298,29 @@ fn worker_publishes_the_same_record_in_status_and_profile_and_updates_drain_pres
     let logs = dir.path().join("logs");
     record_match(&logs, "human", "Opponent", "WIN");
     record_match(&logs, "self", "ＡｌｐｈａＲｅｄ", "LOSE");
+    append_jsonl(
+        &logs.join("castle/matches.jsonl.1"),
+        &json!({
+            "type": "match",
+            "match_id": "previous-policy",
+            "ts": utc_now_iso(),
+            "foe": "PreviousOpponent",
+            "outcome": "LOSE",
+            "provenance": {"castle_policy_epoch": "retired-castle-policy"},
+        }),
+    )
+    .unwrap();
+    append_jsonl(
+        &logs.join("castle/matches.jsonl.2"),
+        &json!({
+            "type": "match",
+            "match_id": "legacy",
+            "ts": utc_now_iso(),
+            "foe": "LegacyOpponent",
+            "outcome": "DRAW",
+        }),
+    )
+    .unwrap();
     let config = dir.path().join("bot.json");
     fs::write(
         &config,
@@ -351,10 +374,17 @@ fn worker_publishes_the_same_record_in_status_and_profile_and_updates_drain_pres
         thread::sleep(Duration::from_millis(10));
     };
     let stats = &status["recent_7d_stats"];
-    assert_eq!(stats["window_days"], 7);
-    assert_eq!(stats["castle_policy_epoch"], CASTLE_POLICY_EPOCH);
-    assert_eq!(stats["total"], 1);
-    assert_eq!(stats["label"], "1勝0敗");
+    assert_eq!(
+        *stats,
+        json!({
+            "window_days": 7,
+            "wins": 1,
+            "losses": 1,
+            "draws": 1,
+            "total": 3,
+            "label": "1勝1敗1分",
+        })
+    );
     assert!(description.contains(stats["label"].as_str().unwrap()));
     assert!(description.ends_with(REFUGE));
 

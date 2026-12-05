@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use castle_wire::norm_trainer_compare;
-use nc2000_bot::compiled_preview;
 use serde_json::{json, Value};
 
 use crate::assets::{parse_utc_iso_unix, utc_now_unix};
@@ -45,8 +44,6 @@ impl RecentMatchStats {
     pub fn to_json(&self) -> Value {
         json!({
             "window_days": STATS_WINDOW_DAYS,
-            "policy_epoch": compiled_preview::POLICY_EPOCH,
-            "castle_policy_epoch": compiled_preview::CASTLE_POLICY_EPOCH,
             "wins": self.wins,
             "losses": self.losses,
             "draws": self.draws,
@@ -56,23 +53,15 @@ impl RecentMatchStats {
     }
 }
 
-/// Aggregate decided human matches over the trailing 7 days for the current policy epoch.
+/// Aggregate decided human matches over the trailing 7 days across all policy versions.
 pub fn collect_recent_human_stats(log_dir: &Path, self_name: Option<&str>) -> RecentMatchStats {
-    collect_recent_human_stats_at(
-        log_dir,
-        utc_now_unix(),
-        compiled_preview::POLICY_EPOCH,
-        compiled_preview::CASTLE_POLICY_EPOCH,
-        self_name,
-    )
+    collect_recent_human_stats_at(log_dir, utc_now_unix(), self_name)
 }
 
-/// Deterministic variant of [`collect_recent_human_stats`] with explicit clock & policy epochs.
+/// Deterministic variant of [`collect_recent_human_stats`] with an explicit clock.
 pub fn collect_recent_human_stats_at(
     log_dir: &Path,
     now_unix: i64,
-    policy_epoch: &str,
-    castle_policy_epoch: &str,
     self_name: Option<&str>,
 ) -> RecentMatchStats {
     let castle_dir = log_dir.join("castle");
@@ -130,10 +119,6 @@ pub fn collect_recent_human_stats_at(
                 continue;
             }
 
-            if !matches_policy_epoch(&val, policy_epoch, castle_policy_epoch) {
-                continue;
-            }
-
             if let (Some(me), Some(foe)) = (
                 normalized_self.as_deref(),
                 val.get("foe").and_then(Value::as_str),
@@ -171,27 +156,4 @@ pub fn collect_recent_human_stats_at(
     }
 
     stats
-}
-
-fn matches_policy_epoch(record: &Value, policy_epoch: &str, castle_policy_epoch: &str) -> bool {
-    let Some(prov) = record.get("provenance").and_then(Value::as_object) else {
-        return false;
-    };
-    if let Some(ce) = prov
-        .get("castle_policy_epoch")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ce == castle_policy_epoch;
-    }
-    if let Some(pe) = prov
-        .get("policy_epoch")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return pe == policy_epoch;
-    }
-    false
 }
