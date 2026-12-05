@@ -5,6 +5,7 @@ pub mod discord;
 pub mod logger;
 pub mod runtime;
 pub mod selftest;
+pub mod stats;
 pub mod supervisor;
 pub mod teams;
 pub mod updater;

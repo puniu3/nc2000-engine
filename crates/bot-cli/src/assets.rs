@@ -23,6 +23,7 @@ pub const EMBEDDED_BELIEF_POOL_V3_JSON: &str =
 pub const EMBEDDED_LIVE_SEARCH_JSON: &str = include_str!("../../../data/live-search.json");
 pub const EMBEDDED_SEARCH_PROFILES_JSON: &str = include_str!("../../../data/search-profiles.json");
 
+pub const BOT_DISPLAY_NAME: &str = "AlphaRed";
 pub const GIT_SHA: &str = env!("NC2000_GIT_SHA");
 pub const COMMIT_TS_STR: &str = env!("NC2000_COMMIT_TS");
 pub const BUILD_TARGET: &str = env!("NC2000_TARGET");
@@ -119,8 +120,14 @@ pub fn short_git_sha() -> &'static str {
     &GIT_SHA[..n]
 }
 
+pub fn short_policy_label() -> &'static str {
+    compiled_preview::POLICY_EPOCH
+        .strip_prefix("policy-")
+        .unwrap_or(compiled_preview::POLICY_EPOCH)
+}
+
 pub fn presence_label() -> String {
-    format!("NC2000 {} ({})", compiled_preview::POLICY_EPOCH, short_git_sha())
+    format!("{BOT_DISPLAY_NAME} {} | 待機中", short_policy_label())
 }
 
 pub fn provenance(client: &str, mode: &str, ruleset: &str) -> Value {
@@ -136,6 +143,14 @@ pub fn provenance(client: &str, mode: &str, ruleset: &str) -> Value {
     })
 }
 
+/// Current UTC Unix timestamp in seconds.
+pub fn utc_now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 /// Format current UTC time as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 pub fn utc_now_iso() -> String {
     let dur = SystemTime::now()
@@ -145,6 +160,113 @@ pub fn utc_now_iso() -> String {
     let millis = dur.subsec_millis();
     let (y, m, d, hh, mm, ss) = civil_from_unix(secs);
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
+}
+
+/// Parse an RFC 3339 / ISO-8601 UTC (or fixed-offset) timestamp into Unix seconds.
+/// Accepts `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`.
+pub fn parse_utc_iso_unix(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year = parse_ascii_u32(&b[0..4])? as i64;
+    let month = parse_ascii_u32(&b[5..7])?;
+    let day = parse_ascii_u32(&b[8..10])?;
+    let hour = parse_ascii_u32(&b[11..13])?;
+    let minute = parse_ascii_u32(&b[14..16])?;
+    let second = parse_ascii_u32(&b[17..19])?;
+
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let is_leap_second = second == 60;
+    let clamped_second = second.min(59);
+
+    let mut idx = 19usize;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+
+    let tz = &b[idx..];
+    let offset_secs: i64 = match tz {
+        [b'Z'] | [b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let tz_h = parse_ascii_u32(&[*h1, *h2])?;
+            let tz_m = parse_ascii_u32(&[*m1, *m2])?;
+            if tz_h > 23 || tz_m > 59 {
+                return None;
+            }
+            let mag = (tz_h as i64) * 3600 + (tz_m as i64) * 60;
+            if *sign == b'+' { mag } else { -mag }
+        }
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (clamped_second as i64))?;
+    let unix_secs = local_secs.checked_sub(offset_secs)?;
+    if is_leap_second {
+        let (_, utc_m, utc_d, utc_hh, utc_mm, _) = civil_from_unix(unix_secs);
+        let valid_leap_slot =
+            utc_hh == 23 && utc_mm == 59 && ((utc_m == 6 && utc_d == 30) || (utc_m == 12 && utc_d == 31));
+        if !valid_leap_slot {
+            return None;
+        }
+    }
+    Some(unix_secs)
+}
+
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &ch in bytes {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((ch - b'0') as u32)?;
+    }
+    Some(val)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's days-from-civil algorithm (UTC, inverse of `civil_from_unix`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
 }
 
 /// Format current UTC time safe for filenames (`YYYY-MM-DDTHH-MM-SS-mmmZ`).

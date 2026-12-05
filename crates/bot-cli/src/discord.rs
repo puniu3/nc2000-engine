@@ -12,16 +12,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nc2000_bot::compiled_preview;
 use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message, WebSocket};
 use url::Url;
 
-use crate::assets::{os_entropy_u64, presence_label, utc_now_iso, BINARY_VERSION};
+use crate::assets::{
+    os_entropy_u64, short_git_sha, short_policy_label, utc_now_iso, BINARY_VERSION,
+    BOT_DISPLAY_NAME,
+};
 use crate::castle::{self, resolve_room_url, url_with_action, CastleArgs};
 use crate::config::DiscordConfig;
 use crate::logger::safe_eprintln;
 use crate::runtime::ServiceControl;
+use crate::stats::{collect_recent_human_stats, RecentMatchStats};
 
 const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg";
 const DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
@@ -30,6 +35,8 @@ const DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
 pub const DISCORD_GATEWAY_INTENTS: u64 = (1 << 0) | (1 << 9);
 /// Discord message flag `SUPPRESS_NOTIFICATIONS` (1 << 12) for silent channel notices.
 pub const DISCORD_MSG_FLAG_SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
+/// Discord Application description ("About Me") maximum length.
+pub const DISCORD_APP_DESCRIPTION_MAX_CHARS: usize = 400;
 const DISCORD_REST_TIMEOUT_SECS: u64 = 10;
 const DISCORD_REST_ROLES_TIMEOUT_SECS: u64 = 5;
 const DISCORD_REST_ROLES_RETRY_COOLDOWN_SECS: u64 = 60;
@@ -38,6 +45,10 @@ const DISCORD_NOTICE_TIMEOUT_SECS: u64 = 5;
 const DISCORD_NOTICE_MAX_ATTEMPTS: usize = 2;
 const DISCORD_NOTICE_POST_RETRY_CAP_MS: u64 = 5_000;
 const DISCORD_NOTICE_DELETE_RETRY_CAP_MS: u64 = 3_000;
+const DISCORD_PROFILE_TIMEOUT_SECS: u64 = 5;
+const DISCORD_PROFILE_MAX_ATTEMPTS: usize = 2;
+const DISCORD_PROFILE_RETRY_CAP_MS: u64 = 5_000;
+const DEFAULT_PROFILE_REFRESH_SECS: u64 = 900; // 15 minutes
 const RECONNECT_BASE_MS: u64 = 5_000;
 const RECONNECT_MAX_MS: u64 = 60_000;
 const MAX_INFLIGHT_REPLIES: usize = 4;
@@ -46,6 +57,99 @@ const MAX_INFLIGHT_NOTICE_CLEANUPS: usize = 4;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn profile_refresh_interval() -> Duration {
+    let secs = std::env::var("NC2000_PROFILE_REFRESH_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.max(5))
+        .unwrap_or(DEFAULT_PROFILE_REFRESH_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Live bot availability state reflected via Discord Gateway Custom Status (`type: 4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresenceState {
+    Idle,
+    InMatch,
+    Draining,
+}
+
+/// Format the Custom Status text for a given [`PresenceState`].
+pub fn format_presence_state(state: PresenceState) -> String {
+    let policy = short_policy_label();
+    let suffix = match state {
+        PresenceState::Idle => "待機中",
+        PresenceState::InMatch => "対戦中",
+        PresenceState::Draining => "アップデート準備中",
+    };
+    format!("{BOT_DISPLAY_NAME} {policy} | {suffix}")
+}
+
+/// Build the Discord Gateway presence object (`IDENTIFY.d.presence` / `op 3 PRESENCE_UPDATE`).
+pub fn presence_payload(state: PresenceState) -> Value {
+    let status = match state {
+        PresenceState::Idle => "online",
+        PresenceState::InMatch => "dnd",
+        PresenceState::Draining => "idle",
+    };
+    let label = format_presence_state(state);
+    json!({
+        "since": Value::Null,
+        "activities": [{
+            "name": label,
+            "type": 4,
+            "state": label,
+        }],
+        "status": status,
+        "afk": false
+    })
+}
+
+fn current_presence_state(match_busy: &AtomicBool, control: &ServiceControl) -> PresenceState {
+    if match_busy.load(Ordering::SeqCst) {
+        PresenceState::InMatch
+    } else if control.is_draining() {
+        PresenceState::Draining
+    } else {
+        PresenceState::Idle
+    }
+}
+
+/// Render the minimal 4-line Bot Profile ("About Me" / Application `description`) text.
+pub fn format_bot_profile_description(stats: &RecentMatchStats, refuge_url: &str) -> String {
+    format_bot_profile_description_with(
+        compiled_preview::POLICY_EPOCH,
+        short_git_sha(),
+        stats,
+        refuge_url,
+    )
+}
+
+/// Deterministic variant of [`format_bot_profile_description`] with explicit metadata.
+pub fn format_bot_profile_description_with(
+    policy_epoch: &str,
+    short_sha: &str,
+    stats: &RecentMatchStats,
+    refuge_url: &str,
+) -> String {
+    let mut text = format!(
+        "{BOT_DISPLAY_NAME} (NC2000)\nバージョン: {policy_epoch} ({short_sha})\n直近7日間の対人成績: {}",
+        stats.format_ja()
+    );
+    let url = refuge_url.trim();
+    if !url.is_empty() {
+        let refuge_line = format!("\n避難所: {url}");
+        if text.chars().count() + refuge_line.chars().count() <= DISCORD_APP_DESCRIPTION_MAX_CHARS {
+            text.push_str(&refuge_line);
+        }
+    }
+    if text.chars().count() > DISCORD_APP_DESCRIPTION_MAX_CHARS {
+        text.chars().take(DISCORD_APP_DESCRIPTION_MAX_CHARS).collect()
+    } else {
+        text
+    }
+}
 
 fn discord_api_base() -> String {
     std::env::var("NC2000_DISCORD_API_BASE")
@@ -958,6 +1062,324 @@ impl BusyNoticeTracker {
     }
 }
 
+const DISCORD_PROFILE_COOLDOWN_MAX_MS: u64 = 300_000;
+
+fn parse_retry_after_ms_clamped(text: &str, hdr_retry: Option<&str>, max_ms: u64) -> u64 {
+    let mut parsed_sec: Option<f64> = None;
+    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+        if let Some(sec) = parsed.get("retry_after").and_then(Value::as_f64) {
+            if sec.is_finite() && sec >= 0.0 {
+                parsed_sec = Some(sec);
+            }
+        }
+    }
+    if parsed_sec.is_none() {
+        if let Some(sec) = hdr_retry.and_then(|s| s.trim().parse::<f64>().ok()) {
+            if sec.is_finite() && sec >= 0.0 {
+                parsed_sec = Some(sec);
+            }
+        }
+    }
+    match parsed_sec {
+        Some(sec) => {
+            let ms_f = (sec * 1000.0).ceil();
+            if !ms_f.is_finite() {
+                max_ms
+            } else {
+                (ms_f as u64).clamp(100, max_ms)
+            }
+        }
+        None => 1_000u64.min(max_ms),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfilePatchOutcome {
+    Ok,
+    RateLimited(Duration),
+    Failed,
+}
+
+fn patch_application_description_inner(
+    api_base: &str,
+    token: &str,
+    description: &str,
+    control: &ServiceControl,
+) -> ProfilePatchOutcome {
+    if token.is_empty() || description.is_empty() {
+        return ProfilePatchOutcome::Failed;
+    }
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return ProfilePatchOutcome::Failed;
+    }
+    let url = format!("{base}/applications/@me");
+    let ua = format!("nc2000-bot (https://github.com/puniu3/nc2000-engine, {BINARY_VERSION})");
+    let payload = json!({ "description": description }).to_string();
+    // Disable redirects so a 3xx redirect (e.g. 302 -> GET login page -> 200)
+    // can never falsely acknowledge a PATCH.
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(DISCORD_PROFILE_TIMEOUT_SECS))
+        .redirects(0)
+        .build();
+
+    for attempt in 1..=DISCORD_PROFILE_MAX_ATTEMPTS {
+        if control.is_shutdown() {
+            return ProfilePatchOutcome::Failed;
+        }
+        let req = agent
+            .request("PATCH", &url)
+            .set("Authorization", &format!("Bot {token}"))
+            .set("Content-Type", "application/json")
+            .set("User-Agent", &ua);
+
+        match req.send_string(&payload) {
+            Ok(resp) => {
+                let status = resp.status();
+                if (200..300).contains(&status) {
+                    return ProfilePatchOutcome::Ok;
+                }
+                log_line(&format!("profile PATCH unexpected status {status}"));
+                return ProfilePatchOutcome::Failed;
+            }
+            Err(ureq::Error::Status(status, resp)) => {
+                let hdr_retry = resp.header("retry-after").map(str::to_string);
+                let text = resp.into_string().unwrap_or_default();
+                if status == 429 {
+                    let wait_ms = parse_retry_after_ms_clamped(
+                        &text,
+                        hdr_retry.as_deref(),
+                        DISCORD_PROFILE_COOLDOWN_MAX_MS,
+                    );
+                    if attempt < DISCORD_PROFILE_MAX_ATTEMPTS
+                        && wait_ms <= DISCORD_PROFILE_RETRY_CAP_MS
+                    {
+                        log_line(&format!(
+                            "profile PATCH 429; retrying in {wait_ms}ms (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS})"
+                        ));
+                        if control.sleep_interruptible(Duration::from_millis(wait_ms)) {
+                            continue;
+                        }
+                        return ProfilePatchOutcome::Failed;
+                    }
+                    log_line(&format!(
+                        "profile PATCH 429; honoring cooldown of {wait_ms}ms"
+                    ));
+                    return ProfilePatchOutcome::RateLimited(Duration::from_millis(wait_ms));
+                }
+                if status >= 500 && attempt < DISCORD_PROFILE_MAX_ATTEMPTS {
+                    log_line(&format!(
+                        "profile PATCH {status}; retrying (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS})"
+                    ));
+                    if control.sleep_interruptible(Duration::from_millis(500)) {
+                        continue;
+                    }
+                    return ProfilePatchOutcome::Failed;
+                }
+                let snippet: String = text.chars().take(160).collect();
+                log_line(&format!("profile PATCH failed ({status}): {snippet}"));
+                return ProfilePatchOutcome::Failed;
+            }
+            Err(ureq::Error::Transport(err)) => {
+                log_line(&format!(
+                    "profile PATCH transport error (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS}): {err}"
+                ));
+                if attempt < DISCORD_PROFILE_MAX_ATTEMPTS
+                    && control.sleep_interruptible(Duration::from_millis(500))
+                {
+                    continue;
+                }
+                return ProfilePatchOutcome::Failed;
+            }
+        }
+    }
+    ProfilePatchOutcome::Failed
+}
+
+/// Best-effort `PATCH /applications/@me` to update the bot's Profile "About Me"
+/// (`description`). Never panics; respects shutdown, disables redirects, and
+/// bounds inline retries.
+pub fn patch_application_description_at(
+    api_base: &str,
+    token: &str,
+    description: &str,
+    control: &ServiceControl,
+) -> bool {
+    matches!(
+        patch_application_description_inner(api_base, token, description, control),
+        ProfilePatchOutcome::Ok
+    )
+}
+
+#[derive(Debug, Default)]
+struct ProfileSyncState {
+    last_synced: Option<String>,
+    cooldown_until: Option<Instant>,
+    in_flight: bool,
+    dirty: bool,
+}
+
+/// Non-blocking, single-flight, diff-guarded controller for syncing the bot's
+/// Discord Profile ("About Me") via `PATCH /applications/@me`.
+///
+/// Concurrent `trigger_sync` calls coalesce via a `dirty` flag so at most one
+/// PATCH is ever in flight (preventing out-of-order overwrites) while guaranteeing
+/// the latest stats/description are eventually pushed. Rate-limit `Retry-After`
+/// cooldowns are honored across queued triggers.
+#[derive(Clone)]
+pub struct ProfileSyncController {
+    api_base: String,
+    token: String,
+    log_dir: PathBuf,
+    pbs_name: String,
+    refuge_url: String,
+    control: ServiceControl,
+    state: Arc<Mutex<ProfileSyncState>>,
+}
+
+impl ProfileSyncController {
+    pub fn new(
+        token: String,
+        log_dir: PathBuf,
+        pbs_name: String,
+        refuge_url: String,
+        control: ServiceControl,
+    ) -> Self {
+        Self::with_api_base(
+            discord_api_base(),
+            token,
+            log_dir,
+            pbs_name,
+            refuge_url,
+            control,
+        )
+    }
+
+    pub fn with_api_base(
+        api_base: String,
+        token: String,
+        log_dir: PathBuf,
+        pbs_name: String,
+        refuge_url: String,
+        control: ServiceControl,
+    ) -> Self {
+        Self {
+            api_base,
+            token,
+            log_dir,
+            pbs_name,
+            refuge_url,
+            control,
+            state: Arc::new(Mutex::new(ProfileSyncState::default())),
+        }
+    }
+
+    /// Trigger an asynchronous best-effort sync of the bot's About Me description.
+    /// Does nothing if shutting down, within a rate-limit cooldown, or if the
+    /// freshly rendered text matches the last successfully synced description.
+    pub fn trigger_sync(&self) {
+        if self.token.is_empty() || self.control.is_shutdown() {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .cooldown_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return;
+            }
+            if st.in_flight {
+                st.dirty = true;
+                return;
+            }
+            st.in_flight = true;
+            st.dirty = false;
+        }
+
+        let this = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("discord-profile-sync".to_string())
+            .spawn(move || {
+                struct InFlightReset(Arc<Mutex<ProfileSyncState>>);
+                impl Drop for InFlightReset {
+                    fn drop(&mut self) {
+                        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = false;
+                    }
+                }
+                let _reset = InFlightReset(Arc::clone(&this.state));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.run_sync_loop();
+                }));
+            });
+
+        if spawned.is_err() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = false;
+            log_line("profile PATCH thread spawn failed; skipping");
+        }
+    }
+
+    fn run_sync_loop(&self) {
+        loop {
+            if self.control.is_shutdown() {
+                break;
+            }
+            let stats = collect_recent_human_stats(&self.log_dir, Some(&self.pbs_name));
+            let desc = format_bot_profile_description(&stats, &self.refuge_url);
+
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st
+                    .cooldown_until
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    st.dirty = false;
+                    st.in_flight = false;
+                    break;
+                }
+                if st.last_synced.as_deref() == Some(desc.as_str()) {
+                    if st.dirty {
+                        st.dirty = false;
+                        continue;
+                    }
+                    st.in_flight = false;
+                    break;
+                }
+            }
+
+            let outcome = patch_application_description_inner(
+                &self.api_base,
+                &self.token,
+                &desc,
+                &self.control,
+            );
+
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match outcome {
+                ProfilePatchOutcome::Ok => {
+                    st.last_synced = Some(desc);
+                    st.cooldown_until = None;
+                }
+                ProfilePatchOutcome::RateLimited(wait) => {
+                    st.cooldown_until = Some(Instant::now() + wait);
+                    st.dirty = false;
+                    st.in_flight = false;
+                    break;
+                }
+                ProfilePatchOutcome::Failed => {}
+            }
+            if st.dirty && !self.control.is_shutdown() {
+                st.dirty = false;
+                continue;
+            }
+            st.in_flight = false;
+            break;
+        }
+    }
+}
+
 fn spawn_bounded_reply(
     inflight: &Arc<AtomicUsize>,
     token: String,
@@ -1005,6 +1427,15 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
     let match_busy = Arc::new(AtomicBool::new(false));
     let inflight_replies = Arc::new(AtomicUsize::new(0));
     let inflight_notices = Arc::new(AtomicUsize::new(0));
+    let profile_sync = ProfileSyncController::new(
+        cfg.token.clone(),
+        log_dir.clone(),
+        cfg.pbs_name.clone(),
+        cfg.refuge_url.clone(),
+        control.clone(),
+    );
+    let profile_refresh = profile_refresh_interval();
+    let mut last_profile_refresh = Instant::now();
     let mut match_thread: Option<std::thread::JoinHandle<()>> = None;
     let env_gateway_url = std::env::var("NC2000_DISCORD_GATEWAY_URL")
         .ok()
@@ -1054,6 +1485,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
         let mut heartbeat_interval: Option<Duration> = None;
         let mut next_heartbeat_at: Option<Instant> = None;
         let mut heartbeat_acked = true;
+        let mut last_sent_presence: Option<PresenceState> = None;
         let mut fatal_close = false;
 
         'conn: loop {
@@ -1072,6 +1504,24 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                     reason: "shutdown".into(),
                 }));
                 break 'conn;
+            }
+
+            // Sync Presence immediately whenever match/drain state changes while ready.
+            if session_ready {
+                let desired_presence = current_presence_state(&match_busy, &control);
+                if last_sent_presence != Some(desired_presence) {
+                    if !send_ws_json(
+                        &mut ws,
+                        &json!({ "op": 3, "d": presence_payload(desired_presence) }),
+                    ) {
+                        break 'conn;
+                    }
+                    last_sent_presence = Some(desired_presence);
+                }
+                if last_profile_refresh.elapsed() >= profile_refresh {
+                    last_profile_refresh = Instant::now();
+                    profile_sync.trigger_sync();
+                }
             }
 
             if !hello_received && conn_started.elapsed() >= HELLO_TIMEOUT {
@@ -1149,6 +1599,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 // GUILDS (1 << 0) + GUILD_MESSAGES (1 << 9) delivers managed bot
                                 // role metadata plus `msg.mentions` / `msg.mention_roles` without
                                 // requiring privileged MESSAGE_CONTENT intent.
+                                let initial_presence = current_presence_state(&match_busy, &control);
                                 let identify_pkt = json!({
                                     "op": 2,
                                     "d": {
@@ -1159,20 +1610,13 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                             "browser": "nc2000-bot",
                                             "device": "nc2000-bot",
                                         },
-                                        "presence": {
-                                            "since": Value::Null,
-                                            "activities": [{
-                                                "name": presence_label(),
-                                                "type": 0
-                                            }],
-                                            "status": "online",
-                                            "afk": false
-                                        }
+                                        "presence": presence_payload(initial_presence)
                                     }
                                 });
                                 if !send_ws_json(&mut ws, &identify_pkt) {
                                     break 'conn;
                                 }
+                                last_sent_presence = Some(initial_presence);
                                 handshake_sent_at = Some(Instant::now());
                             }
                         }
@@ -1241,14 +1685,22 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                     bot_user_id.as_deref().unwrap_or("?"),
                                     cfg.channel_id,
                                     cfg.room,
-                                    presence_label()
+                                    format_presence_state(
+                                        last_sent_presence.unwrap_or(PresenceState::Idle)
+                                    )
                                 ));
+                                last_profile_refresh = Instant::now();
+                                profile_sync.trigger_sync();
                             } else if ev == "RESUMED" {
                                 session_ready = true;
                                 consecutive_resume_failures = 0;
                                 reconnect_delay_ms = RECONNECT_BASE_MS;
                                 control.set_discord_connected(true);
+                                // Force a fresh op 3 PRESENCE_UPDATE after RESUMED.
+                                last_sent_presence = None;
                                 log_line("gateway session RESUMED");
+                                last_profile_refresh = Instant::now();
+                                profile_sync.trigger_sync();
                             } else if ev == "GUILD_CREATE" {
                                 if let (Some(guild), Some(uid)) =
                                     (pkt.get("d"), bot_user_id.as_deref())
@@ -1294,6 +1746,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                         &match_busy,
                                         &inflight_replies,
                                         &inflight_notices,
+                                        &profile_sync,
                                         &mut match_thread,
                                     );
                                 }
@@ -1387,6 +1840,7 @@ fn handle_message_create(
     match_busy: &Arc<AtomicBool>,
     inflight_replies: &Arc<AtomicUsize>,
     inflight_notices: &Arc<AtomicUsize>,
+    profile_sync: &ProfileSyncController,
     match_thread: &mut Option<std::thread::JoinHandle<()>>,
 ) {
     let ch = msg.get("channel_id").and_then(Value::as_str).unwrap_or("");
@@ -1486,6 +1940,7 @@ fn handle_message_create(
 
     let busy_flag = Arc::clone(match_busy);
     let inflight_notices_clone = Arc::clone(inflight_notices);
+    let profile_sync_clone = profile_sync.clone();
     let cfg_clone = cfg.clone();
     let log_dir_clone = log_dir.clone();
     let ctrl_clone = control.clone();
@@ -1594,6 +2049,7 @@ fn handle_message_create(
             }));
 
             busy_notice.finish();
+            profile_sync_clone.trigger_sync();
 
             let (post_outcome, trigger) = match &run_outcome {
                 Ok(Ok(outcome)) => (
@@ -1669,6 +2125,13 @@ mod role_lookup_tests {
         });
         let mut cache = BotRoleCache::default();
         let mut cooldowns = HashMap::new();
+        let profile_sync = ProfileSyncController::new(
+            String::new(),
+            PathBuf::new(),
+            String::new(),
+            String::new(),
+            ServiceControl::new(),
+        );
         let mut dispatch = |msg: &Value| {
             // A busy match and a full reply queue suppress both outbound actions.
             handle_message_create(
@@ -1682,6 +2145,7 @@ mod role_lookup_tests {
                 &Arc::new(AtomicBool::new(true)),
                 &Arc::new(AtomicUsize::new(MAX_INFLIGHT_REPLIES)),
                 &Arc::new(AtomicUsize::new(0)),
+                &profile_sync,
                 &mut None,
             );
             cooldowns.remove("51").is_some()

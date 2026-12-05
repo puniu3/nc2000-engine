@@ -13,7 +13,7 @@ use crate::logger::create_unique_file;
 
 pub const DEFAULT_CHANNEL_ID: &str = "989231786288611388";
 pub const DEFAULT_ROOM: &str = "K";
-pub const DEFAULT_PBS_NAME: &str = "NC2000Bot";
+pub const DEFAULT_PBS_NAME: &str = "AlphaRed";
 pub const DEFAULT_PBS_PASS: &str = "nc2000pass";
 pub const DEFAULT_PBS_MSG: &str = "よろしくお願いします";
 pub const DEFAULT_GREET_TEXT: &str = "よろしくお願いします";
@@ -26,7 +26,7 @@ const DEFAULT_CONFIG_TEMPLATE: &str = r#"{
     "token": "",
     "channel_id": "989231786288611388",
     "room": "K",
-    "name": "NC2000Bot",
+    "name": "AlphaRed",
     "pass": "nc2000pass",
     "msg": "よろしくお願いします",
     "greet_text": "よろしくお願いします",

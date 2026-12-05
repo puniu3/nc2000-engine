@@ -40,7 +40,7 @@ Only host-local secrets, identities, and paths live in `nc2000-bot.json`. All se
     "token": "",
     "channel_id": "989231786288611388",
     "room": "K",
-    "name": "NC2000Bot",
+    "name": "AlphaRed",
     "pass": "nc2000pass",
     "msg": "よろしくお願いします",
     "greet_text": "よろしくお願いします",
@@ -66,7 +66,7 @@ Inside the single binary, a lightweight **Parent Supervisor** manages the **Chil
 4. **Match-safe drain**: Replies "アップデート準備中です..." to Discord `@mention`s until any active Castle match completes (never drops a live game).
 5. **Atomic swap + `execv`**: Backs up current binary to `nc2000-bot.prev`, writes pending-update state, atomically renames candidate in place, and `execv`s in place (same PID; works seamlessly under `systemd`, `tmux`, or bare shell).
 6. **Automatic rollback & quarantine**: If the new binary fails to stay healthy for 60 seconds after restart, the supervisor automatically restores `nc2000-bot.prev`, quarantines the bad SHA-256 in `.nc2000-bot.state.json`, and re-execs the known-good binary.
-7. **Live external observability**: Sets Discord Bot Presence to `NC2000 <policy_epoch> (<short_sha>)` so live deployed version is visible without host SSH access.
+7. **Live external observability**: Sets Discord Bot Custom Status (`type: 4`) to `AlphaRed <short_policy> | 待機中 / 対戦中 / アップデート準備中` (with `online` / `dnd` / `idle` status indicators) and diff-syncs the Bot Profile "About Me" (`PATCH /applications/@me`) with full version (`<policy_epoch> (<short_sha>)`), rolling 7-day human match record for the current policy, and clickable Refuge URL so live state is visible without host SSH access.
 
 ---
 
@@ -74,5 +74,5 @@ Inside the single binary, a lightweight **Parent Supervisor** manages the **Chil
 
 Logs are written in plaintext for full post-mortem reproducibility and automatically bounded so unattended operation never fills disk (30-day retention, 512 MiB cap, 20 MiB JSONL rotation):
 
-- `<log_dir>/status.json`: live version, git SHA, PID, Discord status, active matches (refreshed every 60s).
+- `<log_dir>/status.json`: live version, git SHA, PID, Discord status, active matches, rolling 7-day human match stats (`recent_7d_stats`, refreshed every 60s).
 - `<log_dir>/castle/decisions/<match_id>.jsonl`, `matches.jsonl`, `llog/<match_id>.html`, `anomalies.jsonl`, `html/*.html`.

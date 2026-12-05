@@ -31,6 +31,7 @@ use crate::logger::{create_unique_file, safe_eprintln, safe_println, write_text_
 use crate::runtime::{
     install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
 };
+use crate::stats::collect_recent_human_stats;
 use crate::teams::{embedded_v5_pool, load_team_dir};
 use crate::updater::{
     self, apply_staged_update, auto_update_disabled, check_and_stage_update,
@@ -862,11 +863,13 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
         let log_dir = cfg.log_dir.clone();
         let ctrl = control.clone();
         let disc_on = cfg.discord.is_some();
+        let self_name = cfg.discord.as_ref().map(|d| d.pbs_name.clone());
         let started_iso = utc_now_iso();
         threads.push(std::thread::spawn(move || {
             prune_logs(&log_dir);
             let mut last_prune = Instant::now();
             loop {
+                let recent_7d = collect_recent_human_stats(&log_dir, self_name.as_deref());
                 let status_val = json!({
                     "ts": utc_now_iso(),
                     "started_at": started_iso,
@@ -877,6 +880,7 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                     "discord_fatal": ctrl.is_discord_fatal(),
                     "active_matches": ctrl.active_matches(),
                     "draining": ctrl.is_draining(),
+                    "recent_7d_stats": recent_7d.to_json(),
                 });
                 let status_path = log_dir.join("status.json");
                 if let Ok(pretty) = serde_json::to_string_pretty(&status_val) {

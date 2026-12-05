@@ -697,6 +697,8 @@ def launch_supervisor(
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(exe.parent),
+        # Keep offline verification hermetic: never allow REST profile PATCHes to hit live Discord.
+        "NC2000_DISCORD_API_BASE": "http://127.0.0.1:1/api/v10",
     }
     env.update(env_extra)
     stderr_fp = open(stderr_path, "wb")
@@ -757,8 +759,23 @@ def check_supervisor_boot(bin_path: Path, ver: dict[str, Any], trace: TraceLog) 
                 raise RuntimeError(f"unexpected intents: {ident.get('intents')}")
             acts = (ident.get("presence") or {}).get("activities") or []
             presence_name = acts[0].get("name") if acts else ""
-            if not str(presence_name).startswith(f"NC2000 {ver.get('policy_epoch')}"):
-                raise RuntimeError(f"unexpected presence label: {presence_name!r}")
+            presence_state = acts[0].get("state") if acts else ""
+            presence_type = acts[0].get("type") if acts else None
+            policy_epoch = str(ver.get("policy_epoch") or "")
+            short_policy = (
+                policy_epoch[len("policy-") :]
+                if policy_epoch.startswith("policy-")
+                else policy_epoch
+            )
+            expected_presence = f"AlphaRed {short_policy} | 待機中"
+            if (
+                presence_type != 4
+                or presence_name != expected_presence
+                or presence_state != expected_presence
+            ):
+                raise RuntimeError(
+                    f"unexpected presence activity: type={presence_type!r} name={presence_name!r} state={presence_state!r}"
+                )
 
             # Verify single-instance flock rejects second concurrent launch
             dup_stderr = work / "dup.stderr"
