@@ -236,7 +236,7 @@
   function formatWorkerError(err) {
     const msg = err && err.message ? err.message : String(err || "不明なエラー");
     if (/out of memory|memory|allocation|oom/i.test(msg)) {
-      return "ブラウザのメモリが不足しました。同時計算数を 1 に下げて、ページを再読み込みしてください。";
+      return "ブラウザのメモリが不足しました。他のタブを閉じて、ページを再読み込みしてください。";
     }
     if (/failed to fetch|networkerror|import|script|load/i.test(msg)) {
       return "計測プログラムの読み込みに失敗しました。通信環境を確認のうえ、ページを再読み込みしてください。";
@@ -330,8 +330,7 @@
 
   // ---- Application State ----
   const hc = typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 2;
-  const maxWorkers = CORE.maxWorkerCount(hc);
-  const initialWorkers = CORE.defaultWorkerCount(hc);
+  const autoWorkerCount = CORE.defaultWorkerCount(hc);
 
   const state = {
     screen: "EVAL_MAIN",
@@ -361,7 +360,6 @@
 
     // Evaluation settings
     gamesInput: "32",
-    workerCount: initialWorkers,
 
     // Active / latest run
     running: false,
@@ -575,10 +573,7 @@
       return;
     }
 
-    const numWorkers = Math.min(
-      Math.max(1, Math.min(maxWorkers, state.workerCount)),
-      queue.length
-    );
+    const numWorkers = Math.min(Math.max(1, autoWorkerCount), queue.length);
     state.workerSlots = new Array(numWorkers).fill("準備中...");
     state.activeWorkers = [];
     render();
@@ -601,12 +596,11 @@
       const client = new EvalWorkerClient((prog) => {
         if (token !== state.runToken) return;
         const gameNo = prog.pairIndex * 2 + prog.playerSide + 1;
-        const sideText = prog.playerSide === 0 ? "先攻" : "後攻";
         const phaseText =
           prog.isPreview || prog.turn === 0
             ? "選出中"
             : `ターン${prog.turn} 思考中`;
-        state.workerSlots[slotIdx] = `第${gameNo}戦（${sideText}・${opponentDisplayLabel(
+        state.workerSlots[slotIdx] = `第${gameNo}戦（${opponentDisplayLabel(
           prog.opponentId
         )}）${phaseText}`;
         renderLiveArea();
@@ -619,8 +613,7 @@
           const job = queue.shift();
           if (!job) break;
           const gameNo = job.pairIndex * 2 + job.playerSide + 1;
-          const sideText = job.playerSide === 0 ? "先攻" : "後攻";
-          state.workerSlots[slotIdx] = `第${gameNo}戦（${sideText}・${opponentDisplayLabel(
+          state.workerSlots[slotIdx] = `第${gameNo}戦（${opponentDisplayLabel(
             job.opponentId
           )}）開始中...`;
           renderLiveArea();
@@ -873,13 +866,6 @@
       state.run && completedGameCount(state.run) < state.run.targetPairs * 2
     );
 
-    const workerOptions = [];
-    for (let i = 1; i <= maxWorkers; i++) {
-      workerOptions.push(
-        `<option value="${i}"${i === state.workerCount ? " selected" : ""}>${i}</option>`
-      );
-    }
-
     const startLabel = state.run ? "新しく計測開始" : "計測開始";
     let buttons =
       `<input type="button" id="btn-eval-start" value="${startLabel}"${canStart ? "" : " disabled"}> `;
@@ -908,11 +894,8 @@
       `<h2 style="color:Goldenrod">２．計測の設定・開始</h2>` +
       `<p>` +
       `対戦数：<input type="text" id="inp-eval-games" size="5" maxlength="5" value="${esc(state.gamesInput)}"${disabled}> 戦` +
-      `　（先攻・後攻を入れ替えた2戦1組で計測するため、偶数を指定してください）` +
+      `　（1P側・2P側を入れ替えた2戦1組で公平に計測するため、偶数を指定してください）` +
       gamesWarning +
-      `<br>` +
-      `同時計算数：<select id="sel-eval-workers"${disabled}>${workerOptions.join("")}</select> 並列` +
-      `　（数字を増やすと速くなりますが、パソコンが重くなる場合は 1〜2 に下げてください）` +
       `<br>` +
       `ルール・強さ：城フリー（本番と同じ強さの AlphaRed 同士で対戦します）` +
       `</p>` +
@@ -992,7 +975,7 @@
       `</table>` +
       `<p><input type="button" id="btn-eval-csv" value="結果をCSVファイルで保存"${csvDisabled}></p>` +
       `<p><font color="Gray">` +
-      `※先攻・後攻を入れ替えた2戦1組（ペア）が両方終わるごとに集計表へ反映されます。<br>` +
+      `※1P側・2P側を入れ替えた2戦1組（ペア）が両方終わるごとに集計表へ反映されます。<br>` +
       `※平均点は 勝＝1点・負＝0点・分／打切（500ターン）＝0.5点 です。95%信頼区間は4戦（2ペア）以上で表示されます。` +
       `</font></p>`
     );
@@ -1086,7 +1069,6 @@
     setTitle("パーティ強さ計測（AlphaRed）");
     root.innerHTML =
       `<h1 style="color:Goldenrod">パーティ強さ計測（AlphaRed）</h1>` +
-      `<p>【<a href="./">避難所（AlphaRedと対戦）へ戻る</a>】</p>` +
       `<p>自分のパーティを AlphaRed 同士の自動対戦で計測し、勝率と平均点（95%信頼区間）を調べます。</p>` +
       renderNoticeBanner() +
       (!state.ready
@@ -1193,15 +1175,6 @@
       });
       gamesInp.addEventListener("input", () => {
         state.gamesInput = gamesInp.value;
-      });
-    }
-    const workersSel = document.getElementById("sel-eval-workers");
-    if (workersSel) {
-      workersSel.addEventListener("change", () => {
-        const n = parseInt(workersSel.value, 10);
-        if (Number.isInteger(n) && n >= 1 && n <= maxWorkers) {
-          state.workerCount = n;
-        }
       });
     }
     const startBtn = document.getElementById("btn-eval-start");
@@ -1678,8 +1651,7 @@
         `<font color="Goldenrod" size="+3">パーティ強さ計測（AlphaRed）</font><br><br>` +
         `<p><font color="red"><b>ERROR! ${esc(state.bootError)}</b></font></p>` +
         urlBlock +
-        `<p><input type="button" id="btn-eval-reload" value="再読み込み"> ` +
-        `<a href="./">避難所へ戻る</a></p>`;
+        `<p><input type="button" id="btn-eval-reload" value="再読み込み"></p>`;
       const reloadBtn = document.getElementById("btn-eval-reload");
       if (reloadBtn) reloadBtn.addEventListener("click", () => location.reload());
       return;

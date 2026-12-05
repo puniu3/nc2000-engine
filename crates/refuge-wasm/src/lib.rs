@@ -2605,20 +2605,20 @@ impl EvalMatch {
         }
         let a = assets();
         let mut p1_sets: Vec<PokemonSet> = serde_json::from_str(p1_sets_json)
-            .map_err(|e| format!("先攻側パーティの読み込みに失敗しました: {e}"))?;
+            .map_err(|e| format!("1P側パーティの読み込みに失敗しました: {e}"))?;
         let mut p2_sets: Vec<PokemonSet> = serde_json::from_str(p2_sets_json)
-            .map_err(|e| format!("後攻側パーティの読み込みに失敗しました: {e}"))?;
+            .map_err(|e| format!("2P側パーティの読み込みに失敗しました: {e}"))?;
         let p1_ppups: Vec<Vec<u8>> = if p1_ppups_json.trim().is_empty() {
             Vec::new()
         } else {
             serde_json::from_str(p1_ppups_json)
-                .map_err(|e| format!("先攻側PPアップの読み込みに失敗しました: {e}"))?
+                .map_err(|e| format!("1P側PPアップの読み込みに失敗しました: {e}"))?
         };
         let p2_ppups: Vec<Vec<u8>> = if p2_ppups_json.trim().is_empty() {
             Vec::new()
         } else {
             serde_json::from_str(p2_ppups_json)
-                .map_err(|e| format!("後攻側PPアップの読み込みに失敗しました: {e}"))?
+                .map_err(|e| format!("2P側PPアップの読み込みに失敗しました: {e}"))?
         };
 
         disambiguate_duplicate_nicks(&a.dex, &mut p1_sets);
