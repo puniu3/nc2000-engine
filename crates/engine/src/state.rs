@@ -15,7 +15,6 @@ use crate::dex::{
     SpeciesId, TypeId, TypeList,
 };
 use crate::prng::BattleRng;
-use std::collections::BTreeMap;
 
 macro_rules! clone_reusing_fields {
     ($name:ident { $($field:ident),* $(,)? }) => {
@@ -1099,6 +1098,7 @@ impl Pokemon {
     }
 
     #[inline(always)]
+    #[cfg(debug_assertions)]
     pub(crate) fn hash_static_prefix_full<H: crate::fxhash::StateHasher>(&self, h: &mut H) {
         use std::hash::Hash;
         let (

@@ -659,19 +659,17 @@ impl CastleSession {
             },
         };
 
-        if self.agent.is_none() {
-            return Ok(fallback_turn_decision(
-                playable[0],
-                "no-agent",
-                t0,
-                protocol_delta,
-                protocol_rebuilt,
-                unrecognized_llog_lines,
-            ));
-        }
-
         let (req_json, table) = {
-            let agent = self.agent.as_ref().unwrap();
+            let Some(agent) = self.agent.as_ref() else {
+                return Ok(fallback_turn_decision(
+                    playable[0],
+                    "no-agent",
+                    t0,
+                    protocol_delta,
+                    protocol_rebuilt,
+                    unrecognized_llog_lines,
+                ));
+            };
             match build_battle_request(
                 dex,
                 self.my_side,
@@ -698,7 +696,19 @@ impl CastleSession {
         };
 
         // Install decision point; if incremental `on_request` fails, try one deterministic rebuild.
-        let mut owes = self.agent.as_mut().unwrap().on_request(dex, &req_json);
+        let mut owes = match self.agent.as_mut() {
+            Some(agent) => agent.on_request(dex, &req_json),
+            None => {
+                return Ok(fallback_turn_decision(
+                    playable[0],
+                    "no-agent",
+                    t0,
+                    protocol_delta,
+                    protocol_rebuilt,
+                    unrecognized_llog_lines,
+                ));
+            }
+        };
         if owes.is_err() && !protocol_rebuilt {
             if let Some(lines_snapshot) = self
                 .cursor
@@ -716,7 +726,16 @@ impl CastleSession {
             }
         }
 
-        let agent = self.agent.as_mut().unwrap();
+        let Some(agent) = self.agent.as_mut() else {
+            return Ok(fallback_turn_decision(
+                playable[0],
+                "no-agent",
+                t0,
+                protocol_delta,
+                protocol_rebuilt,
+                unrecognized_llog_lines,
+            ));
+        };
         match owes {
             Ok(true) => {}
             Ok(false) => {

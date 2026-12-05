@@ -282,14 +282,12 @@ pub fn build_battle_request(
             (0, mhp)
         } else if let Some(m) = pdat_mon {
             (m.hp, m.max_hp.max(1))
-        } else if is_active
-            && form.active_sides[my_side].hp.is_some()
-            && form.active_sides[my_side].max_hp.is_some()
-        {
-            (
-                form.active_sides[my_side].hp.unwrap(),
-                form.active_sides[my_side].max_hp.unwrap().max(1),
-            )
+        } else if let (true, Some(cur_hp), Some(cur_max)) = (
+            is_active,
+            form.active_sides[my_side].hp,
+            form.active_sides[my_side].max_hp,
+        ) {
+            (cur_hp, cur_max.max(1))
         } else if let Some(o) = sw_opt {
             (
                 o.hp.unwrap_or(fallback_max),

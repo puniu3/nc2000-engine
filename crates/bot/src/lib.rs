@@ -1,6 +1,6 @@
 //! nc2000-bot: imperfect-information search core for Gen 2 Stadium 2 & Gym
 //! Leader's Castle (`BlindSearch`, `ProtocolAgent`, `ProtocolTracker`,
-//! `Observer`, `Belief`, `SteppedCfPreview`, `SteppedRootDo`, `CF-V_net`/`P_net`,
+//! `Observer`, `Belief`, `SteppedCfPreview`, `SteppedRootDo`, `CF-V_net`/`R5_pure`,
 //! Setup-Relay Bellman, and exact/interval endgame solvers).
 
 // Allocator choice cannot affect decisions (PRNG + state only), so this is
@@ -18,8 +18,6 @@ pub mod blind;
 pub mod bounds;
 pub mod compact_az;
 pub mod compact_cf_weights;
-#[cfg(feature = "eval-ablation")]
-pub(crate) mod v6_i8_weights;
 pub mod compiled_preview;
 pub mod decision;
 pub mod eval;

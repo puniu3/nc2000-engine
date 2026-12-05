@@ -2,7 +2,7 @@
 //!
 //! Replaces decoupled UCB1 + `LegacyRollout` (`8r`, `rollout_switch = false`) pure-argmax
 //! preview with:
-//! 1. **Stage 1 (Full-Width Dense `CF-V_net` v2 Screening)**: Across all Turn-0 belief worlds
+//! 1. **Stage 1 (Full-Width Dense `CF-V_net` Screening)**: Across all Turn-0 belief worlds
 //!    (exact normalized weights over `belief.alive()` or `FallbackCandPool`, zero hidden-info
 //!    leakage), precomputes one `6×6` `PreviewTempoCache` per world (~8 μs) and evaluates the
 //!    entire legal `L_me × L_opp` (<= `60×60`, or up to `120×120` when `party_order_matters`)
@@ -15,36 +15,11 @@
 //!    (`<= 2`) so critical bench pieces cannot be crowded out.
 //! 3. **Stage 2 (Persistent-Tree Iterative Double-Oracle + Active-Support Deep Polish)**:
 //!    Refines `S_me × S_opp(w)` using persistent Turn-1 `cfv-0r@puct@lam0` trees (matching the
-//!    certified in-battle Champion: `P_net` PUCT + sound no-op mask + `evaluate_cf_value_resolving_switches`
+//!    certified in-battle Champion: `R5_pure` PUCT + sound no-op mask + `evaluate_cf_value_resolving_switches`
 //!    + `n0+n1 <= 3` `8r EvalBlindspot + linear.rs` Hybrid Endgame Guard + pure MC `lam = 0.0`),
 //!    verifies outside best-responses (`j' ∉ S_opp` vs `supp(p*)`, `i' ∉ S_me` vs `supp(q*)`),
 //!    polishes near-binding cells to low SE, and outputs an exact Bayesian Minimax / LCB-gated
 //!    Mixed Nash strategy.
-
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn start_timer() -> Instant {
-    Instant::now()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn elapsed_ms(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1000.0
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn start_timer() -> () {}
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn elapsed_ms(_t: ()) -> f64 {
-    0.0
-}
 
 use nc2000_engine::battle::SearchChoice;
 use nc2000_engine::compact::{
@@ -56,20 +31,21 @@ use nc2000_engine::fxhash::FxHashMap;
 use nc2000_engine::state::{Battle, RequestState};
 
 use crate::belief::Belief;
-use crate::blind::{party_order_matters, BlindSearch};
+use crate::blind::party_order_matters;
+#[cfg(test)]
+use crate::blind::BlindSearch;
 use crate::compact_az::{
     evaluate_cf_value, evaluate_cf_value_resolving_switches, policy_priors_both,
 };
 use crate::eval::{compact_eval_leaf_blindspot, compact_turn_limit_outcome, EvalWeights};
 use crate::mcts::Playout;
-use crate::player_state::ObservedPosition;
 use crate::rng::SplitMix64;
-use crate::smmcts::{RmConfig, SelRule};
+use crate::smmcts::RmConfig;
 use crate::tempo::{PreviewTempoCache, TempoMatchCache};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PreviewPolicyMode {
-    /// Use Stage-1 0-ply `CF-V_net` v2 Bayesian RM+ equilibrium directly (no Stage-2 search).
+    /// Use Stage-1 0-ply `CF-V_net` Bayesian RM+ equilibrium directly (no Stage-2 search).
     Stage1Only,
     /// Pure maximin on the Stage-2 refined matrix: `argmax_i sum_w w_k min_j V[w][i, j]`.
     PureMaximin,
@@ -1540,21 +1516,6 @@ impl CfPreviewCell {
         (val0, u32::from(depth))
     }
 
-    fn step(
-        &mut self,
-        iters: u32,
-        cfg: &PreviewSearchConfig,
-        rng: &mut SplitMix64,
-        eg_weights: &EvalWeights,
-        eg_playout: &Playout,
-        rollout_rules: crate::mcts::RolloutRules,
-        path: &mut Vec<(usize, usize, usize)>,
-    ) {
-        for _ in 0..iters {
-            self.step_one(cfg, rng, eg_weights, eg_playout, rollout_rules, path);
-        }
-    }
-
     /// Side-0 value readout for this Turn-1 cell.
     fn value0(&self, readout: PreviewCellReadout) -> f64 {
         if self.total_n == 0 {
@@ -2756,7 +2717,6 @@ impl SteppedCfPreview {
                 block_id: blk,
                 game_seed: shared_seed,
                 cell_visit_k: visit_k,
-                t1_only_iters: 0,
             });
         }
     }
@@ -5443,17 +5403,6 @@ fn extract_ridge_features(
 }
 
 /// Fast Cholesky SPD solver for `(A + diag(lambda)) w = b` (`dim <= MAX_RIDGE_DIM`).
-fn solve_spd_cholesky(
-    dim: usize,
-    ata: &[[f64; MAX_RIDGE_DIM]; MAX_RIDGE_DIM],
-    atb: &[f64; MAX_RIDGE_DIM],
-    lambda_int: f64,
-    lambda_main: f64,
-    lambda_inter: f64,
-) -> [f64; MAX_RIDGE_DIM] {
-    solve_spd_cholesky_split(dim, 25, ata, atb, lambda_int, lambda_main, lambda_inter)
-}
-
 fn solve_spd_cholesky_split(
     dim: usize,
     main_end: usize,
@@ -5516,7 +5465,6 @@ struct TrajTask {
     block_id: u32,
     game_seed: u64,
     cell_visit_k: u32,
-    t1_only_iters: u32,
 }
 
 struct ActiveTrajGame {

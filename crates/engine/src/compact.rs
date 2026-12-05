@@ -6009,6 +6009,7 @@ impl CompactBattle {
     }
 
     #[inline]
+    #[cfg(test)]
     fn exec_move(
         &mut self,
         table: &MatchTable,

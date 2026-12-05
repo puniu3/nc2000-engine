@@ -20,7 +20,7 @@
     - [`crates/bot/src/eval.rs`](../crates/bot/src/eval.rs): removed `castle_turn_limit_proximity_diff` (the 16-turn proximity judge steering).
     - [`crates/bot/src/linear.rs`](../crates/bot/src/linear.rs): removed finite-horizon Castle `L_TURN` backward induction (`HorizonJudge` / `finite_turn_horizon`).
     - [`crates/bot/src/relay.rs`](../crates/bot/src/relay.rs): removed Castle `L_TURN` horizon cache-keying, leaf damping (`turn_scale`), and turn-limit rollout gate cutoff.
-  - Do NOT add `L_TURN` proximity shaping to `CF-V_net` or `P_net`.
+  - Do NOT add `L_TURN` proximity shaping to `CF-V_net` or `R5_pure`.
 - **Engine-level `turn_limit: Option<u16>` retained (Option A)**:
   - [`crates/engine/src/rules.rs`](../crates/engine/src/rules.rs), [`crates/engine/src/battle/turn.rs`](../crates/engine/src/battle/turn.rs), and [`crates/engine/src/compact.rs`](../crates/engine/src/compact.rs) retain optional `turn_limit: Option<u16>` and exact `judge_castle_turn_limit` (accessible explicitly via `"castle-tournament"` or `"castle-custom-..."`) solely for faithful `PS.cgi` specification parity, Probe 12A conformance tests, and historical tournament log replay.
   - Exact terminal adjudication checks (`turn_limit_outcome_value` / `compact_turn_limit_outcome`) remain no-ops (`None`) whenever `turn_limit` is `None`.
@@ -38,8 +38,8 @@ To avoid maintaining two full research lines, Castle playing-strength optimizati
 | Layer | Primary Line (`PsStadium2`) | Castle (`castle-free`) Delta Policy |
 | :--- | :--- | :--- |
 | **Search & Solvers** | `CompactBattle` + `CfValuePuct` + `SteppedCfPreview` + Bayesian Root LP + `linear.rs` / `relay.rs` / `bounds.rs` | **100% shared architecture.** Rule mechanics (EOT `1P -> 2P`, Quick Claw, exact speed, items, masks, exact HP observation) flow automatically through `Ruleset` / `MatchTable` / `Observer` / `Belief`. No Castle-only search algorithm line. |
-| **Neural Weights (`CF-V_net` / `P_net`)** | Architecture, features, and full training pipeline live on PS. | Benchmark PS weights directly under `castle-free` first. Only if measurable gap exists, apply a lightweight fine-tune from PS checkpoint (or single mixed PS+Castle checkpoint) without creating Castle-only architectures or asymmetric networks. |
-| **Team Pool & Mixture** | Full evolutionary search & Nash certification on PS (currently `team-pool-v4`, already JP cartridge & Castle legal). | No separate Castle PSRO / evolution loop. Seed from the latest PS certified pool, re-measure top candidates under `castle-free` to re-solve Castle mixture weights, and make only targeted small-slot adjustments where Castle mechanics clearly shift value. |
+| **Neural Weights (`CF-V_net` / `R5_pure`)** | Architecture, features, and full training pipeline live on PS. | Benchmark PS weights directly under `castle-free` first. Only if measurable gap exists, apply a lightweight fine-tune from PS checkpoint (or single mixed PS+Castle checkpoint) without creating Castle-only architectures or asymmetric networks. |
+| **Team Pool & Mixture** | Full evolutionary search & Nash certification on PS (currently `team-pool-v5`, already JP cartridge & Castle legal). | No separate Castle PSRO / evolution loop. Seed from the latest PS certified pool, re-measure top candidates under `castle-free` to re-solve Castle mixture weights, and make only targeted small-slot adjustments where Castle mechanics clearly shift value. |
 | **Opponent Prior (`Belief`)** | `data/belief-pool-v3/belief-pool.json` (Castle-illegal sets filtered automatically via `data/castle-validation.json`). | Reuse `belief-pool-v3` as base; layer Castle-specific empirical stats only as thin opt-in priors. |
 | **Verification** | Large-scale PS Elo & Nash gates. | Castle Gate A/B/C/D correctness suites + lightweight smoke duels on `policy-vN` promotions. |
 

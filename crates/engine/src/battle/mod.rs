@@ -564,7 +564,7 @@ impl Battle {
         &mut self,
         dex: &Dex,
         set: &PokemonSet,
-        side: u8,
+        _side: u8,
         _slot: u8,
     ) -> Result<Pokemon, EngineError> {
         let species_id = dex
@@ -760,7 +760,7 @@ impl Battle {
             / 2
             + 31;
 
-        let mut p = Pokemon {
+        let p = Pokemon {
             species: species_id,
             base_species: species_id,
             name,

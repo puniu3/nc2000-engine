@@ -489,7 +489,9 @@ pub fn import_showdown_txt(text: &str, dex: &Dex) -> Result<Vec<PokemonSet>, Str
             continue;
         }
 
-        let set = cur.as_mut().unwrap();
+        let Some(set) = cur.as_mut() else {
+            continue;
+        };
         if let Some(rest) = strip_prefix_ascii_ci(line, "Level:") {
             let trimmed_lv = rest.trim();
             let lv = trimmed_lv

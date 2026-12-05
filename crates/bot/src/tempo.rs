@@ -4,8 +4,7 @@
 //! `blind`, and `preview_search`.
 
 use nc2000_engine::compact::{
-    ext_vol_bit, vol_bit, CompactBattle, CompactMoveSpec, CompactWeather, MatchTable,
-    SpecialMoveKind,
+    vol_bit, CompactBattle, CompactMoveSpec, CompactWeather, MatchTable, SpecialMoveKind,
 };
 use nc2000_engine::state::{stat_idx, Status};
 
@@ -188,33 +187,15 @@ pub(crate) mod policy_trait_bit {
     pub const SLPTALK: u32 = 1 << 15;
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct StaticMonCache {
     pub(crate) half_heal_slot: u8,
-    pub(crate) half_heal_is_weather: bool,
     pub(crate) rest_slot: u8,
-    pub(crate) sleep_talk_slot: u8,
     pub(crate) phaze_slot: u8,
-    pub(crate) haze_slot: u8,
     pub(crate) bp_slot: u8,
-    pub(crate) perish_slot: u8,
-    pub(crate) dbond_slot: u8,
-    pub(crate) encore_slot: u8,
-    pub(crate) meanlook_slot: u8,
-    pub(crate) pursuit_slot: u8,
-    pub(crate) healbell_slot: u8,
-    pub(crate) spikes_slot: u8,
-    pub(crate) spin_slot: u8,
-    pub(crate) leech_seed_slot: u8,
-    pub(crate) endure_slot: u8,
     pub(crate) reversal_slot: u8,
-    pub(crate) screen_mask: u8,
-    pub(crate) weather_mask: u8,
     pub(crate) setup_mask: u8,
     pub(crate) sleep_mask: u8,
-    pub(crate) toxic_mask: u8,
-    pub(crate) twave_mask: u8,
     pub(crate) atk_mask: u8,
     pub(crate) rec_mask: u8,
     pub(crate) half_heal_mask: u8,
@@ -228,11 +209,7 @@ pub(crate) struct StaticMonCache {
     pub(crate) full_value_roles: u32,
     pub(crate) move_policy_traits: [u32; 4],
     pub(crate) full_policy_traits: u32,
-    pub(crate) st_attack_rate: f64,
     pub(crate) inv_maxhp: f64,
-    pub(crate) q16_frac: f64,
-    pub(crate) q8_frac: f64,
-    pub(crate) sand_immune: bool,
     pub(crate) init_boost_type: u8,
     pub(crate) init_castle_boost_type: u8,
     pub(crate) init_stat_kind: nc2000_engine::compact::ItemStatKind,
@@ -244,29 +221,12 @@ impl Default for StaticMonCache {
     fn default() -> Self {
         Self {
             half_heal_slot: 0xFF,
-            half_heal_is_weather: false,
             rest_slot: 0xFF,
-            sleep_talk_slot: 0xFF,
             phaze_slot: 0xFF,
-            haze_slot: 0xFF,
             bp_slot: 0xFF,
-            perish_slot: 0xFF,
-            dbond_slot: 0xFF,
-            encore_slot: 0xFF,
-            meanlook_slot: 0xFF,
-            pursuit_slot: 0xFF,
-            healbell_slot: 0xFF,
-            spikes_slot: 0xFF,
-            spin_slot: 0xFF,
-            leech_seed_slot: 0xFF,
-            endure_slot: 0xFF,
             reversal_slot: 0xFF,
-            screen_mask: 0,
-            weather_mask: 0,
             setup_mask: 0,
             sleep_mask: 0,
-            toxic_mask: 0,
-            twave_mask: 0,
             atk_mask: 0,
             rec_mask: 0,
             half_heal_mask: 0,
@@ -280,11 +240,7 @@ impl Default for StaticMonCache {
             full_value_roles: 0,
             move_policy_traits: [0; 4],
             full_policy_traits: 0,
-            st_attack_rate: 0.0,
             inv_maxhp: 1.0,
-            q16_frac: 0.0625,
-            q8_frac: 0.125,
-            sand_immune: false,
             init_boost_type: 0xFF,
             init_castle_boost_type: 0xFF,
             init_stat_kind: nc2000_engine::compact::ItemStatKind::None,
@@ -400,29 +356,12 @@ impl TempoMatchCache {
             clean_cb.mons[i].hp_pool[1] = 0;
             let n_moves = table.mons[i].num_moves as usize;
             let mut half_heal_slot = 0xFFu8;
-            let mut half_heal_is_weather = false;
             let mut rest_slot = 0xFFu8;
-            let mut sleep_talk_slot = 0xFFu8;
             let mut phaze_slot = 0xFFu8;
-            let mut haze_slot = 0xFFu8;
             let mut bp_slot = 0xFFu8;
-            let mut perish_slot = 0xFFu8;
-            let mut dbond_slot = 0xFFu8;
-            let mut encore_slot = 0xFFu8;
-            let mut meanlook_slot = 0xFFu8;
-            let mut pursuit_slot = 0xFFu8;
-            let mut healbell_slot = 0xFFu8;
-            let mut spikes_slot = 0xFFu8;
-            let mut spin_slot = 0xFFu8;
-            let mut leech_seed_slot = 0xFFu8;
-            let mut endure_slot = 0xFFu8;
             let mut reversal_slot = 0xFFu8;
-            let mut screen_mask = 0u8;
-            let mut weather_mask = 0u8;
             let mut setup_mask = 0u8;
             let mut sleep_mask = 0u8;
-            let mut toxic_mask = 0u8;
-            let mut twave_mask = 0u8;
             let mut atk_mask = 0u8;
             let mut rec_mask = 0u8;
             let mut half_heal_mask = 0u8;
@@ -431,7 +370,6 @@ impl TempoMatchCache {
             let mut inv_max_pp = [1.0f32; 4];
             let mut move_value_roles = [0u32; 4];
             let mut move_policy_traits = [0u32; 4];
-            let mut usable_st_attacks = 0usize;
             let is_ghost = (table.mons[i].type_mask & (1u32 << (table.ghost_type & 31))) != 0;
             let elec_type = table.electric_type;
             for m in 0..n_moves {
@@ -484,11 +422,9 @@ impl TempoMatchCache {
                 }
                 if ms.is_half_heal {
                     half_heal_slot = m as u8;
-                    half_heal_is_weather = false;
                 } else if ms.special_kind == SpecialMoveKind::WeatherHeal && half_heal_slot == 0xFF
                 {
                     half_heal_slot = m as u8;
-                    half_heal_is_weather = true;
                 }
                 if ms.is_rest {
                     rest_slot = m as u8;
@@ -501,9 +437,6 @@ impl TempoMatchCache {
                     pt |= policy_trait_bit::PHAZE;
                 }
                 if ms.special_kind == SpecialMoveKind::Haze {
-                    if haze_slot == 0xFF {
-                        haze_slot = m as u8;
-                    }
                     vr |= value_role_bit::PHAZE;
                     pt |= policy_trait_bit::HAZE;
                 }
@@ -515,65 +448,35 @@ impl TempoMatchCache {
                     pt |= policy_trait_bit::BP;
                 }
                 if ms.special_kind == SpecialMoveKind::PerishSong {
-                    if perish_slot == 0xFF {
-                        perish_slot = m as u8;
-                    }
                     vr |= value_role_bit::DISRUPT;
                     pt |= policy_trait_bit::PS;
                 }
                 if ms.special_kind == SpecialMoveKind::DestinyBond {
-                    if dbond_slot == 0xFF {
-                        dbond_slot = m as u8;
-                    }
                     vr |= value_role_bit::DBOND;
                     pt |= policy_trait_bit::DBOND;
                 }
                 if ms.special_kind == SpecialMoveKind::Encore {
-                    if encore_slot == 0xFF {
-                        encore_slot = m as u8;
-                    }
                     vr |= value_role_bit::DISRUPT;
                 }
                 if ms.special_kind == SpecialMoveKind::MeanLook {
-                    if meanlook_slot == 0xFF {
-                        meanlook_slot = m as u8;
-                    }
                     vr |= value_role_bit::DISRUPT;
                     pt |= policy_trait_bit::ML;
                 }
-                if ms.special_kind == SpecialMoveKind::Pursuit && pursuit_slot == 0xFF {
-                    pursuit_slot = m as u8;
-                }
                 if ms.special_kind == SpecialMoveKind::HealBell {
-                    if healbell_slot == 0xFF {
-                        healbell_slot = m as u8;
-                    }
                     vr |= value_role_bit::HB;
                     pt |= policy_trait_bit::HB;
                 }
                 if ms.special_kind == SpecialMoveKind::Spikes {
-                    if spikes_slot == 0xFF {
-                        spikes_slot = m as u8;
-                    }
                     vr |= value_role_bit::SPIKES;
                 }
                 if ms.special_kind == SpecialMoveKind::RapidSpin {
-                    if spin_slot == 0xFF {
-                        spin_slot = m as u8;
-                    }
                     vr |= value_role_bit::SPIN;
                     pt |= policy_trait_bit::SPIN;
                 }
                 if (ms.primary_vol & vol_bit::LEECH_SEED) != 0 {
-                    if leech_seed_slot == 0xFF {
-                        leech_seed_slot = m as u8;
-                    }
                     vr |= value_role_bit::LEECH_SEED;
                 }
                 if ms.is_endure {
-                    if endure_slot == 0xFF {
-                        endure_slot = m as u8;
-                    }
                     vr |= value_role_bit::ENDURE;
                 }
                 if ms.special_kind == SpecialMoveKind::FlailReversal {
@@ -587,17 +490,10 @@ impl TempoMatchCache {
                     SpecialMoveKind::Reflect
                         | SpecialMoveKind::LightScreen
                         | SpecialMoveKind::Safeguard
-                ) {
-                    screen_mask |= 1u8 << m;
-                    vr |= value_role_bit::WEATHER_OR_SCREEN;
-                }
-                if matches!(
-                    ms.special_kind,
-                    SpecialMoveKind::Sandstorm
+                        | SpecialMoveKind::Sandstorm
                         | SpecialMoveKind::RainDance
                         | SpecialMoveKind::SunnyDay
                 ) {
-                    weather_mask |= 1u8 << m;
                     vr |= value_role_bit::WEATHER_OR_SCREEN;
                 }
                 if (ms.special_kind == SpecialMoveKind::Curse && !is_ghost)
@@ -614,18 +510,13 @@ impl TempoMatchCache {
                     sleep_mask |= 1u8 << m;
                     vr |= value_role_bit::SLEEP | value_role_bit::DISRUPT;
                     pt |= policy_trait_bit::SLP_MV;
-                } else if ms.primary_status == Status::Tox as u8 {
-                    toxic_mask |= 1u8 << m;
-                    vr |= value_role_bit::PAR_TOX | value_role_bit::DISRUPT;
-                } else if ms.primary_status == Status::Par as u8 {
-                    twave_mask |= 1u8 << m;
+                } else if ms.primary_status == Status::Tox as u8
+                    || ms.primary_status == Status::Par as u8
+                {
                     vr |= value_role_bit::PAR_TOX | value_role_bit::DISRUPT;
                 }
                 if ms.special_kind == SpecialMoveKind::SleepTalk {
-                    sleep_talk_slot = m as u8;
                     vr |= value_role_bit::ST;
-                } else if !ms.is_status && !ms.is_selfdestruct && ms.can_sleep_talk {
-                    usable_st_attacks += 1;
                 }
                 move_value_roles[m] = vr;
                 move_policy_traits[m] = pt;
@@ -654,29 +545,12 @@ impl TempoMatchCache {
             let ispec = table.item_spec(base_cb.mons[i].item);
             mons[i] = StaticMonCache {
                 half_heal_slot,
-                half_heal_is_weather,
                 rest_slot,
-                sleep_talk_slot,
                 phaze_slot,
-                haze_slot,
                 bp_slot,
-                perish_slot,
-                dbond_slot,
-                encore_slot,
-                meanlook_slot,
-                pursuit_slot,
-                healbell_slot,
-                spikes_slot,
-                spin_slot,
-                leech_seed_slot,
-                endure_slot,
                 reversal_slot,
-                screen_mask,
-                weather_mask,
                 setup_mask,
                 sleep_mask,
-                toxic_mask,
-                twave_mask,
                 atk_mask,
                 rec_mask,
                 half_heal_mask,
@@ -690,15 +564,7 @@ impl TempoMatchCache {
                 full_value_roles,
                 move_policy_traits,
                 full_policy_traits,
-                st_attack_rate: if sleep_talk_slot != 0xFF && n_moves > 1 {
-                    usable_st_attacks as f64 / (n_moves - 1) as f64
-                } else {
-                    0.0
-                },
                 inv_maxhp,
-                q16_frac: (table.mons[i].quantum_1_16 as f64) * inv_maxhp,
-                q8_frac: (table.mons[i].quantum_1_8 as f64) * inv_maxhp,
-                sand_immune: (table.mons[i].type_mask & table.sandstorm_immune_mask) != 0,
                 init_boost_type: ispec.boost_type,
                 init_castle_boost_type: ispec.castle_boost_type,
                 init_stat_kind: ispec.stat_kind,
@@ -714,7 +580,6 @@ impl TempoMatchCache {
                 let att_idx = att_side * 3 + att_slot;
                 let n_moves = table.mons[att_idx].num_moves as usize;
                 for def_slot in 0..3 {
-                    let def_idx = def_side * 3 + def_slot;
                     let mut entry = CachedPairEntry::default();
                     let mut best_norm_dmg = 0.0f32;
                     let mut best_boom_dmg = 0.0f32;

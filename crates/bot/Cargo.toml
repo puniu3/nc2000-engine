@@ -2,7 +2,7 @@
 name = "nc2000-bot"
 version = "0.1.0"
 edition = "2021"
-description = "Imperfect-information search core for nc2000-engine: Bayesian Root Double-Oracle, CF-V_net/P_net PUCT, live Team Preview, Belief/Observer, and endgame solvers"
+description = "Imperfect-information search core for nc2000-engine: Bayesian Root Double-Oracle, CF-V_net/R5_pure PUCT, live Team Preview, Belief/Observer, and endgame solvers"
 license.workspace = true
 repository.workspace = true
 
@@ -21,8 +21,6 @@ mimalloc = { version = "0.1.52", optional = true }
 [features]
 default = ["mi"]
 mi = ["dep:mimalloc"]
-quant-i8 = []
-eval-ablation = []
 
 [dev-dependencies]
 conformance = { path = "../conformance" }

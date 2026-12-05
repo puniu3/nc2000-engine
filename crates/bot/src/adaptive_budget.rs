@@ -75,14 +75,6 @@ impl AdaptiveBattleBudget {
         }
     }
 
-    #[cfg(feature = "eval-ablation")]
-    pub(crate) fn with_unclamped_cap(cap: u32) -> Self {
-        Self {
-            inner: SteppedRootDo::new(RootDoConfig::for_budget_unclamped(cap)),
-            stopped: false,
-        }
-    }
-
     /// Absolute checkpoints and atomic phase transitions make the decision
     /// 0-ULP independent of caller slice size.
     pub(crate) fn step(

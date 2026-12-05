@@ -83,3 +83,8 @@ rustflags = ["-C", "split-debuginfo=unpacked"]
 
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "split-debuginfo=unpacked"]
+
+# Enable universal WebAssembly SIMD128 (supported in all modern browsers & Node 16+)
+# for the 0-ULP antisymmetric `CF-V_net v8` kernel in `refuge-wasm`.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

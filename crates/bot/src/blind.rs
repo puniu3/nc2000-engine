@@ -79,7 +79,7 @@ use crate::prior::BeliefPrior;
 use crate::rng::SplitMix64;
 #[cfg(test)]
 use crate::smmcts::key_of;
-use crate::smmcts::{key_of_cached, run_iteration_cached, Node, RmConfig, SkuctSearch};
+use crate::smmcts::{key_of_cached, run_iteration_cached, Node, RmConfig};
 
 struct PlayerGameState {
     local: LocalPlayer,
@@ -104,19 +104,6 @@ pub struct PonderStatus {
     /// `true` once the decision is finalized (or no decision is active).
     pub done: bool,
     /// `true` when the active decision is a Team Preview search.
-    pub is_preview: bool,
-}
-
-/// Snapshot of the most recent searched blind root (opt-in `eval-ablation` telemetry for
-/// blind counterfactual self-play collection).
-#[cfg(feature = "eval-ablation")]
-#[derive(Clone, Debug)]
-pub struct LastBlindRoot {
-    pub q_val: f64,
-    pub iters: u32,
-    pub actions: Vec<SearchChoice>,
-    pub visits: Vec<u32>,
-    pub means: Vec<f64>,
     pub is_preview: bool,
 }
 
@@ -284,10 +271,6 @@ struct ImperfectInfoCore {
     game: Option<PlayerGameState>,
     adaptive_mixture: Option<AdaptiveMixture>,
     adaptive_battle_budget: bool,
-    #[cfg(feature = "eval-ablation")]
-    unclamped_adaptive_budget: bool,
-    #[cfg(feature = "eval-ablation")]
-    last_blind_root: Option<LastBlindRoot>,
     decision_policy: Option<Vec<f64>>,
     root_stats: RootSearchStats,
     pending: Option<PendingDecision>,
@@ -314,10 +297,6 @@ impl ImperfectInfoCore {
             game: None,
             adaptive_mixture: None,
             adaptive_battle_budget: false,
-            #[cfg(feature = "eval-ablation")]
-            unclamped_adaptive_budget: false,
-            #[cfg(feature = "eval-ablation")]
-            last_blind_root: None,
             decision_policy: None,
             root_stats: RootSearchStats::default(),
             pending: None,
@@ -590,23 +569,6 @@ impl ImperfectInfoCore {
             "root action set drifted from caller's choices"
         );
         let (adaptive, target) = if self.adaptive_battle_budget && !is_preview {
-            #[cfg(feature = "eval-ablation")]
-            if self.unclamped_adaptive_budget {
-                (
-                    Some(crate::adaptive_budget::AdaptiveBattleBudget::with_unclamped_cap(
-                        cfg.iterations,
-                    )),
-                    cfg.iterations,
-                )
-            } else {
-                (
-                    Some(crate::adaptive_budget::AdaptiveBattleBudget::with_cap(
-                        cfg.iterations,
-                    )),
-                    cfg.iterations.min(crate::adaptive_budget::BATTLE_CAP),
-                )
-            }
-            #[cfg(not(feature = "eval-ablation"))]
             (
                 Some(crate::adaptive_budget::AdaptiveBattleBudget::with_cap(
                     cfg.iterations,
@@ -769,10 +731,6 @@ impl ImperfectInfoCore {
     ) -> SearchChoice {
         let is_preview = matches!(choices[0], SearchChoice::Team(_));
         self.decision_policy = None;
-        #[cfg(feature = "eval-ablation")]
-        {
-            self.last_blind_root = None;
-        }
         if !is_preview && self.adaptive_mixture.is_some() {
             self.cancel_pending();
             self.sync_game(battle, dex, side, false);
@@ -818,33 +776,6 @@ impl ImperfectInfoCore {
                     }
                 }
                 let (choice, policy) = Self::extract_search_outcome(&search, choices);
-                #[cfg(feature = "eval-ablation")]
-                {
-                    let iters = search.iterations();
-                    if iters > 0 {
-                        let q_val = if let Some(res) = search.root_do_result() {
-                            res.eq_val
-                        } else if let Some(eq) = search.bayesian_equilibrium() {
-                            eq.override_value
-                        } else {
-                            let m = search.means();
-                            search
-                                .actions()
-                                .iter()
-                                .position(|&a| a == choice)
-                                .and_then(|i| m.get(i).copied())
-                                .unwrap_or(0.5)
-                        };
-                        self.last_blind_root = Some(LastBlindRoot {
-                            q_val,
-                            iters,
-                            actions: search.actions().to_vec(),
-                            visits: search.visits().to_vec(),
-                            means: search.means(),
-                            is_preview,
-                        });
-                    }
-                }
                 self.rng = search.rng.clone();
                 self.decision_policy = policy;
                 if counted_search {
@@ -928,15 +859,6 @@ impl BlindAgent {
         assert!(self.core.adaptive_mixture.is_none(), "adaptive battle budget requires legacy root selection");
         self.core.cancel_pending();
         self.core.adaptive_battle_budget = true;
-        self
-    }
-
-    #[cfg(feature = "eval-ablation")]
-    pub fn with_unclamped_adaptive_battle_budget(mut self) -> Self {
-        assert!(self.core.adaptive_mixture.is_none(), "adaptive battle budget requires legacy root selection");
-        self.core.cancel_pending();
-        self.core.adaptive_battle_budget = true;
-        self.core.unclamped_adaptive_budget = true;
         self
     }
 
@@ -1050,11 +972,6 @@ impl BlindAgent {
     pub fn observer(&self) -> Option<&Observer> {
         self.core.game.as_ref().map(|g| &g.observer)
     }
-
-    #[cfg(feature = "eval-ablation")]
-    pub fn last_blind_root(&self) -> Option<&LastBlindRoot> {
-        self.core.last_blind_root.as_ref()
-    }
 }
 
 pub(crate) fn draw_policy(actions: &[SearchChoice], policy: &[f64], draw: f64) -> Option<SearchChoice> {
@@ -1114,25 +1031,6 @@ impl RootDoConfig {
     /// convergence or `total_cap`).
     pub fn for_budget(cap: u32) -> Self {
         let scale = (f64::from(cap.max(9_000)) / 243_000.0).min(1.0);
-        let q = |base: f64| ((base * scale).round() as u32).max(512);
-        Self {
-            phase1a: q(40_500.0),
-            oracle_iters: q(13_500.0),
-            phase2: q(27_000.0),
-            polish_unit: q(9_000.0),
-            total_cap: cap,
-            pure_gate_margin: 0.01,
-            pure_gate_z: 1.28,
-            expand_margin: 0.01,
-            expand_z: 1.28,
-            mix_margin: 0.03,
-            pure_switch_margin: 0.01,
-        }
-    }
-
-    #[cfg(feature = "eval-ablation")]
-    pub fn for_budget_unclamped(cap: u32) -> Self {
-        let scale = f64::from(cap.max(9_000)) / 243_000.0;
         let q = |base: f64| ((base * scale).round() as u32).max(512);
         Self {
             phase1a: q(40_500.0),

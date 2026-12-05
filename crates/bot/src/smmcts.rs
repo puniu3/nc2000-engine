@@ -346,7 +346,6 @@ impl CompactTt {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -917,6 +916,7 @@ pub(crate) fn build_search_cache_with_template(
 
 /// Node search key over canonicalized HP buckets.
 #[inline]
+#[cfg(test)]
 pub(crate) fn key_of(cfg: &RmConfig, dex: &Dex, b: &mut Battle) -> u64 {
     key_of_cached(cfg, dex, b, None)
 }

@@ -50,12 +50,6 @@ pub struct ObservedPosition {
     hidden_timers: Vec<HiddenTimerSpec>,
 }
 impl ObservedPosition {
-    pub(crate) fn reconstructed(battle: Battle) -> Self {
-        Self {
-            battle,
-            hidden_timers: Vec::new(),
-        }
-    }
     pub(crate) fn reconstructed_with_timers(
         battle: Battle,
         hidden_timers: Vec<HiddenTimerSpec>,
