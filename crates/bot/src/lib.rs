@@ -50,6 +50,7 @@ pub mod runner;
 pub mod smmcts;
 pub mod stall;
 pub mod tempo;
+pub mod threads;
 
 pub use accounting::LeafSettlementMode;
 pub use agent::{Agent, MaxDamageAgent, RandomAgent};

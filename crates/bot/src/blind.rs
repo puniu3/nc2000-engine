@@ -2839,6 +2839,67 @@ impl BlindSearch {
 
     /// Pump `n` iterations, return the total run so far.
     pub fn step(&mut self, dex: &Dex, belief: &Belief, obs: &Observer, n: u32) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_preview()
+            && self.cfg.settlement.uses_cf_value_puct()
+            && !self.cf_preview_disabled
+            && n >= 256
+        {
+            let mut rem = n;
+            while rem > 0 {
+                if self.cf_preview.is_some() && rem >= 256 {
+                    let threads = crate::threads::current_threads();
+                    if threads > 1 {
+                        self.root_do_result = None;
+                        let my_n = &mut self.my_n;
+                        let my_w = &mut self.my_w;
+                        let depth_sum = &mut self.depth_sum;
+                        let max_depth = &mut self.max_depth;
+                        let avail = &mut self.avail;
+                        let joint = &mut self.joint;
+                        let joint_index = &mut self.joint_index;
+                        let done = &mut self.done;
+                        let cfp = self.cf_preview.as_mut().unwrap();
+                        let (ran, progressed) = cfp.step_calib_wave(
+                            rem,
+                            threads,
+                            |own_idx, opp_choice, _val0, val_mine, iter_depth| {
+                                my_n[own_idx] += 1;
+                                my_w[own_idx] += val_mine;
+                                *depth_sum += u64::from(iter_depth);
+                                *max_depth = (*max_depth).max(iter_depth);
+                                if let Some((_, count)) =
+                                    avail.iter_mut().find(|(a, _)| *a == opp_choice)
+                                {
+                                    *count += 1;
+                                } else {
+                                    avail.push((opp_choice, 1));
+                                }
+                                let index = match joint_index.entry((own_idx, opp_choice)) {
+                                    std::collections::hash_map::Entry::Occupied(entry) => {
+                                        *entry.get()
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(entry) => {
+                                        joint.push((own_idx, opp_choice, 0, 0.0));
+                                        *entry.insert(joint.len() - 1)
+                                    }
+                                };
+                                joint[index].2 += 1;
+                                joint[index].3 += val_mine;
+                                *done += 1;
+                            },
+                        );
+                        if progressed {
+                            rem -= ran;
+                            continue;
+                        }
+                    }
+                }
+                self.step_one(dex, belief, obs);
+                rem -= 1;
+            }
+            return self.done;
+        }
         for _ in 0..n {
             self.step_one(dex, belief, obs);
         }

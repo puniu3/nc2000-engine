@@ -1746,6 +1746,8 @@ struct TrajCalibState {
     world_games: Vec<u32>,
     next_block_id: u32,
     games_completed: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    wave_scratches: Vec<TrajTurnScratch>,
 }
 
 enum SteppedPreviewPhase {
@@ -2024,54 +2026,124 @@ impl SteppedCfPreview {
         let calib_active = calib_cfg
             .as_ref()
             .is_some_and(|cc| cc.calib_frac > 0.0 && cfg.total_iters >= 1024);
+        let build_world_entry =
+            |(plan_pick, weight, mut sim_w): (crate::belief::TeamPlanPick, f64, Battle)|
+             -> Option<(PreviewWorldData, Option<WorldInteractMeta>)> {
+                let (opp_legal, opp_canon) = canonical_preview_actions(dex, &mut sim_w, opp);
+                let n_opp = opp_canon.len();
+                if n_opp == 0 {
+                    return None;
+                }
+                let opp_prior = if use_opp_prior {
+                    let opp_order_matters = party_order_matters(dex, &sim_w.sides[opp].roster);
+                    belief.preview_prior_probs_canonical(
+                        plan_pick,
+                        obs,
+                        &opp_legal,
+                        &opp_canon,
+                        opp_order_matters,
+                    )
+                } else {
+                    None
+                };
+                let opp_tactical = lead_tactical_flags(dex, &sim_w, opp);
+                let party_lens = [sim_w.sides[0].party.len(), sim_w.sides[1].party.len()];
+                let roster = CompactPreviewRoster::from_battle(&sim_w, dex, None);
+                let pcache = PreviewTempoCache::build_for_preview_roster(&roster, party_lens);
+                let meta = calib_active
+                    .then(|| WorldInteractMeta::build(&roster, &pcache, party_lens));
+                let mut stage1_vals = vec![0.5f64; n_own * n_opp];
+                for (i, &(_, own_t)) in own_canon.iter().enumerate() {
+                    for (j, &(_, opp_t)) in opp_canon.iter().enumerate() {
+                        let picks = if side == 0 {
+                            [own_t, opp_t]
+                        } else {
+                            [opp_t, own_t]
+                        };
+                        let (table, mut cb) = roster.build_turn1(picks, 0);
+                        if cb.sides[0].request == 1 && cb.sides[1].request == 1 {
+                            cb.quick_claw_roll = 0;
+                        }
+                        let sliced = pcache.slice_for(&cb);
+                        let v0 = evaluate_cf_value(&cb, &table, Some(&sliced), cfg.leaf_temp);
+                        stage1_vals[i * n_opp + j] = if side == 0 { v0 } else { 1.0 - v0 };
+                    }
+                }
+                Some((
+                    PreviewWorldData {
+                        weight,
+                        opp_canon,
+                        opp_tactical,
+                        opp_prior,
+                        compact: Some((roster, pcache)),
+                        stage1_vals,
+                    },
+                    meta,
+                ))
+            };
+
         let mut worlds: Vec<PreviewWorldData> = Vec::with_capacity(det_worlds.len());
         let mut all_metas: Vec<WorldInteractMeta> = Vec::with_capacity(det_worlds.len());
-        for (plan_pick, weight, mut sim_w) in det_worlds {
-            let (opp_legal, opp_canon) = canonical_preview_actions(dex, &mut sim_w, opp);
-            let n_opp = opp_canon.len();
-            if n_opp == 0 {
-                continue;
-            }
-            let opp_prior = if use_opp_prior {
-                let opp_order_matters = party_order_matters(dex, &sim_w.sides[opp].roster);
-                belief.preview_prior_probs_canonical(
-                    plan_pick,
-                    obs,
-                    &opp_legal,
-                    &opp_canon,
-                    opp_order_matters,
-                )
-            } else {
-                None
-            };
-            let opp_tactical = lead_tactical_flags(dex, &sim_w, opp);
-            let party_lens = [sim_w.sides[0].party.len(), sim_w.sides[1].party.len()];
-            let roster = CompactPreviewRoster::from_battle(&sim_w, dex, None);
-            let pcache = PreviewTempoCache::build_for_preview_roster(&roster, party_lens);
-            if calib_active {
-                all_metas.push(WorldInteractMeta::build(&roster, &pcache, party_lens));
-            }
-            let mut stage1_vals = vec![0.5f64; n_own * n_opp];
-            for (i, &(_, own_t)) in own_canon.iter().enumerate() {
-                for (j, &(_, opp_t)) in opp_canon.iter().enumerate() {
-                    let picks = if side == 0 { [own_t, opp_t] } else { [opp_t, own_t] };
-                    let (table, mut cb) = roster.build_turn1(picks, 0);
-                    if cb.sides[0].request == 1 && cb.sides[1].request == 1 {
-                        cb.quick_claw_roll = 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let stage1_threads = crate::threads::poll_threads_now().min(det_worlds.len());
+        #[cfg(target_arch = "wasm32")]
+        let stage1_threads = 1usize;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if stage1_threads > 1 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let n_w = det_worlds.len();
+            let mut inputs: Vec<Option<(crate::belief::TeamPlanPick, f64, Battle)>> =
+                det_worlds.into_iter().map(Some).collect();
+            let mut outputs: Vec<Option<(PreviewWorldData, Option<WorldInteractMeta>)>> =
+                (0..n_w).map(|_| None).collect();
+            // Partition indices statically by worker using AtomicUsize dynamic claiming
+            // through Mutex-free disjoint slots via a chunked work queue.
+            let next_idx = AtomicUsize::new(0);
+            let inputs_mu = std::sync::Mutex::new(&mut inputs);
+            let outputs_mu = std::sync::Mutex::new(&mut outputs);
+            let build_ref = &build_world_entry;
+            std::thread::scope(|s| {
+                let run_worker = || loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_w {
+                        break;
                     }
-                    let sliced = pcache.slice_for(&cb);
-                    let v0 = evaluate_cf_value(&cb, &table, Some(&sliced), cfg.leaf_temp);
-                    stage1_vals[i * n_opp + j] = if side == 0 { v0 } else { 1.0 - v0 };
+                    let item = inputs_mu.lock().unwrap()[idx].take().unwrap();
+                    let res = build_ref(item);
+                    outputs_mu.lock().unwrap()[idx] = res;
+                };
+                for _ in 1..stage1_threads {
+                    s.spawn(run_worker);
+                }
+                run_worker();
+            });
+            for entry in outputs.into_iter().flatten() {
+                worlds.push(entry.0);
+                if let Some(m) = entry.1 {
+                    all_metas.push(m);
                 }
             }
-            worlds.push(PreviewWorldData {
-                weight,
-                opp_canon,
-                opp_tactical,
-                opp_prior,
-                compact: Some((roster, pcache)),
-                stage1_vals,
-            });
+        } else {
+            for item in det_worlds {
+                if let Some((wd, meta)) = build_world_entry(item) {
+                    worlds.push(wd);
+                    if let Some(m) = meta {
+                        all_metas.push(m);
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            for item in det_worlds {
+                if let Some((wd, meta)) = build_world_entry(item) {
+                    worlds.push(wd);
+                    if let Some(m) = meta {
+                        all_metas.push(m);
+                    }
+                }
+            }
         }
         if worlds.is_empty() {
             return None;
@@ -2257,6 +2329,8 @@ impl SteppedCfPreview {
                 world_games: vec![0; n_w2],
                 next_block_id: 0,
                 games_completed: 0,
+                #[cfg(not(target_arch = "wasm32"))]
+                wave_scratches: Vec::new(),
             };
             (
                 Some(Box::new(st)),
@@ -3106,6 +3180,281 @@ impl SteppedCfPreview {
             let own_orig_idx = self.own_canon[own_i].0;
             return (own_orig_idx, SearchChoice::Team(opp_t), val0, val_mine, depth);
         }
+    }
+
+    /// Execute a parallel wave of `2..=4` independent `TrajCalib` active-slot turns when
+    /// `threads > 1` on native targets, committing all stats and observations in exact
+    /// round-robin slot order for 0-ULP bit-identity with sequential `step_calib_one`.
+    ///
+    /// Returns `(iters_executed, progressed)`. When `progressed == false`, caller should
+    /// advance one iteration via `step_one`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn step_calib_wave<F>(
+        &mut self,
+        max_iters: u32,
+        threads: usize,
+        mut on_iter: F,
+    ) -> (u32, bool)
+    where
+        F: FnMut(usize, SearchChoice, f64, f64, u32),
+    {
+        if threads <= 1 || self.calib.is_none() {
+            return (0, false);
+        }
+        let (k, start_slot, n_slots, traj_cfg) = {
+            let cal = self.calib.as_ref().unwrap();
+            let n_slots = cal.active_slots.len();
+            let max_k = n_slots.min(threads);
+            let mut k = 0usize;
+            while k < max_k {
+                let s = (cal.cur_slot + k) % n_slots;
+                if cal.active_slots[s]
+                    .as_ref()
+                    .is_some_and(|g| !g.turn_ready)
+                {
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            if k < 2 {
+                return (0, false);
+            }
+            let rb_eval = match cal.traj_cfg.rb_exit {
+                RbExitMode::CondSearchVroot { eval_iters, .. } => eval_iters,
+                _ => 0,
+            };
+            let max_turn_iters = cal
+                .traj_cfg
+                .turn1_iters
+                .max(cal.traj_cfg.iters_per_turn)
+                .max(rb_eval)
+                .max(1);
+            let rem_calib = cal.calib_iters.saturating_sub(self.iters_done);
+            let budget = rem_calib.min(max_iters);
+            let affordable = (budget / max_turn_iters) as usize;
+            let k = k.min(affordable);
+            if k < 2 {
+                return (0, false);
+            }
+            (k, cal.cur_slot, n_slots, cal.traj_cfg.clone())
+        };
+
+        enum WaveOutcome {
+            FinishedBeforeTurn {
+                slot_idx: usize,
+                game: Box<ActiveTrajGame>,
+                v0: f64,
+            },
+            RanTurn {
+                slot_idx: usize,
+                game: Box<ActiveTrajGame>,
+                iters_out: Vec<(f64, u32)>,
+                added_nodes: usize,
+                finished: Option<(f64, bool)>,
+            },
+        }
+
+        let mut tasks: Vec<(usize, Box<ActiveTrajGame>, TrajTurnScratch)> = Vec::with_capacity(k);
+        {
+            let cal = self.calib.as_mut().unwrap();
+            while cal.wave_scratches.len() < k {
+                cal.wave_scratches.push(TrajTurnScratch::new());
+            }
+            for offset in 0..k {
+                let s = (start_slot + offset) % n_slots;
+                let g = cal.active_slots[s].take().unwrap();
+                let scr = cal.wave_scratches.pop().unwrap();
+                tasks.push((s, g, scr));
+            }
+        }
+
+        let cfg_for_wave = traj_cfg.clone();
+        let results = crate::threads::run_parallel_ordered(
+            threads.min(k),
+            tasks,
+            move |(slot_idx, mut slot_game, mut scratch)| {
+                let outcome = if let Some((v0, _rb)) =
+                    slot_game.prepare_next_turn(&cfg_for_wave, &mut scratch)
+                {
+                    WaveOutcome::FinishedBeforeTurn {
+                        slot_idx,
+                        game: slot_game,
+                        v0,
+                    }
+                } else {
+                    let target = slot_game.turn_target_iters;
+                    let mut iters_out: Vec<(f64, u32)> = Vec::with_capacity(target as usize);
+                    let mut added_nodes = 0usize;
+                    while slot_game.turn_iters_done < target {
+                        let (val0, depth, added) = scratch.step_puct_iter(
+                            &slot_game.turn_root_cb,
+                            &slot_game.table,
+                            &slot_game.cache,
+                            slot_game.turn_cap,
+                            cfg_for_wave.c_puct,
+                            cfg_for_wave.fpu_red,
+                            cfg_for_wave.puct_eps,
+                            cfg_for_wave.use_cf_policy,
+                            cfg_for_wave.leaf_temp,
+                            &mut slot_game.turn_rng,
+                        );
+                        added_nodes += added;
+                        slot_game.turn_iters_done += 1;
+                        if slot_game.turn1_v0.is_none()
+                            && slot_game.cb.turn == 1
+                            && slot_game.turn_iters_done.saturating_mul(2) > target
+                        {
+                            slot_game.t1_late_sum += val0;
+                            slot_game.t1_late_n += 1;
+                        }
+                        iters_out.push((val0, depth));
+                    }
+                    if slot_game.turn1_v0.is_none() && slot_game.cb.turn == 1 {
+                        let t1_v0 = if slot_game.t1_late_n > 0 {
+                            (slot_game.t1_late_sum / f64::from(slot_game.t1_late_n))
+                                .clamp(0.0, 1.0)
+                        } else {
+                            scratch.readout_turn().1
+                        };
+                        slot_game.turn1_v0 = Some(t1_v0);
+                    }
+                    let finished = slot_game.finish_turn(&scratch);
+                    WaveOutcome::RanTurn {
+                        slot_idx,
+                        game: slot_game,
+                        iters_out,
+                        added_nodes,
+                        finished,
+                    }
+                };
+                (outcome, scratch)
+            },
+        );
+
+        let mut outcomes: Vec<WaveOutcome> = Vec::with_capacity(k);
+        {
+            let cal = self.calib.as_mut().unwrap();
+            for (outcome, scratch) in results {
+                cal.wave_scratches.push(scratch);
+                outcomes.push(outcome);
+            }
+        }
+
+        let mut total_iters = 0u32;
+        for outcome in outcomes {
+            match outcome {
+                WaveOutcome::FinishedBeforeTurn {
+                    slot_idx,
+                    game,
+                    v0,
+                } => {
+                    let wi = game.wi;
+                    let own_i = game.own_i;
+                    let opp_j = game.opp_j;
+                    let v_mine = if self.side == 0 { v0 } else { 1.0 - v0 };
+                    let w_id = self.s2_world_ids[wi];
+                    let m = self.worlds[w_id].opp_canon.len();
+                    let idx = own_i * m + opp_j;
+                    let r_s1 = v_mine - self.raw_stage1_vals[w_id][idx];
+                    let (r_t1, has_t1) = {
+                        let cal = self.calib.as_mut().unwrap();
+                        cal.obs_s1_n[wi][idx] += 1;
+                        cal.obs_s1_sum[wi][idx] += r_s1;
+                        let pair = if let Some(t1_v0) = game.turn1_v0 {
+                            let t1_mine = if self.side == 0 { t1_v0 } else { 1.0 - t1_v0 };
+                            let d = v_mine - t1_mine;
+                            cal.obs_t1_n[wi][idx] += 1;
+                            cal.obs_t1_sum[wi][idx] += d;
+                            (d as f32, true)
+                        } else {
+                            (0.0, false)
+                        };
+                        cal.games_completed += 1;
+                        cal.cur_slot = (slot_idx + 1) % n_slots;
+                        pair
+                    };
+                    self.calib_obs.push(CalibObs {
+                        wi: wi as u16,
+                        own_i: own_i as u16,
+                        opp_j: opp_j as u16,
+                        block_id: game.block_id,
+                        r_s1: r_s1 as f32,
+                        r_t1,
+                        has_t1,
+                    });
+                }
+                WaveOutcome::RanTurn {
+                    slot_idx,
+                    game,
+                    iters_out,
+                    added_nodes,
+                    finished,
+                } => {
+                    let wi = game.wi;
+                    let own_i = game.own_i;
+                    let opp_j = game.opp_j;
+                    let w_id = self.s2_world_ids[wi];
+                    let opp_t = self.worlds[w_id].opp_canon[opp_j].1;
+                    let own_orig_idx = self.own_canon[own_i].0;
+                    let opp_choice = SearchChoice::Team(opp_t);
+                    self.total_nodes += added_nodes;
+                    let n_it = iters_out.len() as u32;
+                    self.iters_done += n_it;
+                    total_iters += n_it;
+                    for (val0, depth) in iters_out {
+                        let val_mine = if self.side == 0 { val0 } else { 1.0 - val0 };
+                        on_iter(own_orig_idx, opp_choice, val0, val_mine, depth);
+                    }
+                    let mut completed_obs: Option<CalibObs> = None;
+                    {
+                        let cal = self.calib.as_mut().unwrap();
+                        if let Some((final_v0, _rb)) = finished {
+                            let v_mine = if self.side == 0 {
+                                final_v0
+                            } else {
+                                1.0 - final_v0
+                            };
+                            let m = self.worlds[w_id].opp_canon.len();
+                            let idx = own_i * m + opp_j;
+                            let r_s1 = v_mine - self.raw_stage1_vals[w_id][idx];
+                            cal.obs_s1_n[wi][idx] += 1;
+                            cal.obs_s1_sum[wi][idx] += r_s1;
+                            let (r_t1, has_t1) = if let Some(t1_v0) = game.turn1_v0 {
+                                let t1_mine = if self.side == 0 { t1_v0 } else { 1.0 - t1_v0 };
+                                let d = v_mine - t1_mine;
+                                cal.obs_t1_n[wi][idx] += 1;
+                                cal.obs_t1_sum[wi][idx] += d;
+                                (d as f32, true)
+                            } else {
+                                (0.0, false)
+                            };
+                            cal.games_completed += 1;
+                            completed_obs = Some(CalibObs {
+                                wi: wi as u16,
+                                own_i: own_i as u16,
+                                opp_j: opp_j as u16,
+                                block_id: game.block_id,
+                                r_s1: r_s1 as f32,
+                                r_t1,
+                                has_t1,
+                            });
+                        } else {
+                            cal.active_slots[slot_idx] = Some(game);
+                        }
+                        cal.cur_slot = (slot_idx + 1) % n_slots;
+                    }
+                    if let Some(obs) = completed_obs {
+                        self.calib_obs.push(obs);
+                    }
+                }
+            }
+        }
+
+        if self.iters_done >= self.calib.as_ref().unwrap().calib_iters {
+            self.finalize_calib();
+        }
+        (total_iters, true)
     }
 
     fn solve_subgame(&self, sweeps: u32) -> (Vec<Vec<f64>>, BayesianRmSolution) {
