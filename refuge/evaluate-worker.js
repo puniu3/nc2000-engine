@@ -55,7 +55,7 @@ function yieldTick() {
 
 async function runGameJob(id, payload, token) {
   const {
-    pairIndex,
+    gameIndex,
     playerSide,
     opponentId,
     p1Sets,
@@ -105,7 +105,7 @@ async function runGameJob(id, payload, token) {
           id,
           ok: true,
           result: {
-            pairIndex,
+            gameIndex,
             playerSide,
             opponentId,
             outcome: st.outcome,
@@ -128,7 +128,7 @@ async function runGameJob(id, payload, token) {
         self.postMessage({
           type: "progress",
           id,
-          pairIndex,
+          gameIndex,
           playerSide,
           opponentId,
           turn: st.turn,

@@ -368,9 +368,9 @@
     workerSlots: [], // live progress per worker slot
     run: null,
     // run = {
-    //   seed, configKey, targetPairs, opponents, player,
-    //   gameMap: Map<pairIndex, { 0?: game, 1?: game, opponentId }>,
-    //   pairs: Array<{ index, opponentId, games: [g0, g1] }>
+    //   seed, configKey, targetGames, opponents, player,
+    //   gameMap: Map<gameIndex, { gameIndex, playerSide, opponentId, outcome, turns }>,
+    //   games: Array<{ gameIndex, playerSide, opponentId, outcome, turns }>
     // }
 
     // Sub-screen editing state (identical to Refuge PDINPUT screens)
@@ -413,18 +413,12 @@
     const clean = PD0.foldFullwidth(state.gamesInput).trim();
     if (!/^\d+$/.test(clean)) return null;
     const n = parseInt(clean, 10);
-    if (!Number.isSafeInteger(n) || n < 2 || n % 2 !== 0 || n > 10000) return null;
+    if (!Number.isSafeInteger(n) || n < 1 || n > 10000) return null;
     return n;
   }
 
   function completedGameCount(run) {
-    if (!run) return 0;
-    let total = 0;
-    for (const entry of run.gameMap.values()) {
-      if (entry[0]) total++;
-      if (entry[1]) total++;
-    }
-    return total;
+    return run ? run.games.length : 0;
   }
 
   async function ensureControlWorker() {
@@ -540,30 +534,27 @@
     state.running = true;
     const token = ++state.runToken;
 
-    // Build deterministic queue of uncompleted (pairIndex, playerSide) jobs.
+    // Build deterministic queue of uncompleted gameIndex jobs.
     const queue = [];
     const oppById = new Map(run.opponents.map((o) => [o.id, o]));
-    for (let pairIdx = 0; pairIdx < run.targetPairs; pairIdx++) {
-      const sched = CORE.pairSchedule(run.seed, pairIdx, run.opponents);
-      const existing = run.gameMap.get(pairIdx);
-      for (let playerSide = 0; playerSide < 2; playerSide++) {
-        if (existing && existing[playerSide]) continue;
-        const opp = oppById.get(sched.opponentId);
-        if (!opp) {
-          state.running = false;
-          state.errorMsg = `対戦相手「${sched.opponentId}」が見つかりません。`;
-          render();
-          return;
-        }
-        queue.push({
-          pairIndex: pairIdx,
-          playerSide,
-          opponentId: opp.id,
-          opponent: opp,
-          battleSeed: sched.battleSeed,
-          agentSeeds: sched.agentSeeds,
-        });
+    for (let gameIdx = 0; gameIdx < run.targetGames; gameIdx++) {
+      if (run.gameMap.has(gameIdx)) continue;
+      const sched = CORE.gameSchedule(run.seed, gameIdx, run.opponents);
+      const opp = oppById.get(sched.opponentId);
+      if (!opp) {
+        state.running = false;
+        state.errorMsg = `対戦相手「${sched.opponentId}」が見つかりません。`;
+        render();
+        return;
       }
+      queue.push({
+        gameIndex: gameIdx,
+        playerSide: sched.playerSide,
+        opponentId: opp.id,
+        opponent: opp,
+        battleSeed: sched.battleSeed,
+        agentSeeds: sched.agentSeeds,
+      });
     }
 
     if (queue.length === 0) {
@@ -595,7 +586,7 @@
     const runSlotLoop = async (slotIdx) => {
       const client = new EvalWorkerClient((prog) => {
         if (token !== state.runToken) return;
-        const gameNo = prog.pairIndex * 2 + prog.playerSide + 1;
+        const gameNo = prog.gameIndex + 1;
         const phaseText =
           prog.isPreview || prog.turn === 0
             ? "選出中"
@@ -612,7 +603,7 @@
         while (token === state.runToken && !aborted) {
           const job = queue.shift();
           if (!job) break;
-          const gameNo = job.pairIndex * 2 + job.playerSide + 1;
+          const gameNo = job.gameIndex + 1;
           state.workerSlots[slotIdx] = `第${gameNo}戦（${opponentDisplayLabel(
             job.opponentId
           )}）開始中...`;
@@ -629,7 +620,7 @@
           const agent1Seed = p1IsPlayer ? job.agentSeeds[1] : job.agentSeeds[0];
 
           const result = await client.request("runGame", {
-            pairIndex: job.pairIndex,
+            gameIndex: job.gameIndex,
             playerSide: job.playerSide,
             opponentId: job.opponentId,
             p1Sets,
@@ -647,26 +638,17 @@
           });
           if (token !== state.runToken || aborted) return;
 
-          let pairEntry = run.gameMap.get(result.pairIndex);
-          if (!pairEntry) {
-            pairEntry = { opponentId: result.opponentId };
-            run.gameMap.set(result.pairIndex, pairEntry);
-          }
-          pairEntry[result.playerSide] = {
-            playerSide: result.playerSide,
-            outcome: result.outcome,
-            turns: result.turns,
-          };
-          if (pairEntry[0] && pairEntry[1]) {
-            const already = run.pairs.some((p) => p.index === result.pairIndex);
-            if (!already) {
-              run.pairs.push({
-                index: result.pairIndex,
-                opponentId: pairEntry.opponentId,
-                games: [pairEntry[0], pairEntry[1]],
-              });
-              run.pairs.sort((a, b) => a.index - b.index);
-            }
+          if (!run.gameMap.has(result.gameIndex)) {
+            const gameRecord = {
+              gameIndex: result.gameIndex,
+              playerSide: result.playerSide,
+              opponentId: result.opponentId,
+              outcome: result.outcome,
+              turns: result.turns,
+            };
+            run.gameMap.set(result.gameIndex, gameRecord);
+            run.games.push(gameRecord);
+            run.games.sort((a, b) => a.gameIndex - b.gameIndex);
           }
           renderLiveArea();
         }
@@ -692,7 +674,7 @@
     if (state.running) return;
     const count = parseGameCount();
     if (count === null) {
-      state.errorMsg = "対戦数は 2 以上の偶数（最大 10000）で入力してください。";
+      state.errorMsg = "対戦数は 1〜10000 の整数で入力してください。";
       render();
       return;
     }
@@ -705,7 +687,7 @@
     const run = {
       seed: CORE.randomSeed32(),
       configKey,
-      targetPairs: count / 2,
+      targetGames: count,
       opponents: state.opponents.map((o) => ({ ...o })),
       player: {
         sets: state.partyValidation.sets,
@@ -713,7 +695,7 @@
         relaxed: state.partyValidation.relaxed,
       },
       gameMap: new Map(),
-      pairs: [],
+      games: [],
     };
     launchEvaluation(run);
   }
@@ -729,14 +711,14 @@
     if (addMore) {
       const count = parseGameCount();
       if (count === null) {
-        state.errorMsg = "追加する対戦数は 2 以上の偶数で入力してください。";
+        state.errorMsg = "追加する対戦数は 1〜10000 の整数で入力してください。";
         render();
         return;
       }
-      state.run.targetPairs = Math.max(
-        state.run.targetPairs,
-        state.run.pairs.length
-      ) + count / 2;
+      state.run.targetGames = Math.max(
+        state.run.targetGames,
+        state.run.games.length
+      ) + count;
     }
     launchEvaluation(state.run);
   }
@@ -863,7 +845,7 @@
     const canStart = Boolean(state.ready && !state.running && !state.validatingParty && configKey && validGames !== null);
     const compatible = Boolean(state.run && configKey && state.run.configKey === configKey);
     const hasRemaining = Boolean(
-      state.run && completedGameCount(state.run) < state.run.targetPairs * 2
+      state.run && completedGameCount(state.run) < state.run.targetGames
     );
 
     const startLabel = state.run ? "新しく計測開始" : "計測開始";
@@ -883,7 +865,7 @@
 
     const gamesWarning =
       validGames === null
-        ? `<br><font color="red">※対戦数は 2 以上の偶数を入力してください（例：32）。</font>`
+        ? `<br><font color="red">※対戦数は 1〜10000 の整数を入力してください（例：32）。</font>`
         : "";
     const changedWarning =
       state.run && !compatible && !state.running
@@ -894,7 +876,7 @@
       `<h2 style="color:Goldenrod">２．計測の設定・開始</h2>` +
       `<p>` +
       `対戦数：<input type="text" id="inp-eval-games" size="5" maxlength="5" value="${esc(state.gamesInput)}"${disabled}> 戦` +
-      `　（1P側・2P側を入れ替えた2戦1組で公平に計測するため、偶数を指定してください）` +
+      `　（1戦ごとに独立した乱数で対戦し、1P側・2P側を交互に均等配分して計測します）` +
       gamesWarning +
       `<br>` +
       `ルール・強さ：城フリー（本番と同じ強さの AlphaRed 同士で対戦します）` +
@@ -910,8 +892,7 @@
     }
     const run = state.run;
     const doneGames = completedGameCount(run);
-    const totalGames = run.targetPairs * 2;
-    const donePairs = run.pairs.length;
+    const totalGames = run.targetGames;
 
     let statusLine = "";
     if (state.running) {
@@ -919,21 +900,21 @@
         .map((txt, idx) => `<li>計算枠${idx + 1}：${esc(txt)}</li>`)
         .join("");
       statusLine =
-        `<p><b>計測中：完了 ${doneGames} / ${totalGames} 戦（集計済み ${donePairs} ペア / ${run.targetPairs} ペア）</b></p>` +
+        `<p><b>計測中：完了 ${doneGames} / ${totalGames} 戦</b></p>` +
         `<ul>${slotLines}</ul>`;
     } else {
-      statusLine = `<p><b>完了：${doneGames} / ${totalGames} 戦（集計済み ${donePairs} ペア / ${run.targetPairs} ペア）</b></p>`;
+      statusLine = `<p><b>完了：${doneGames} / ${totalGames} 戦</b></p>`;
     }
 
-    const overall = CORE.summarizePairs(run.pairs);
+    const overall = CORE.summarizeGames(run.games);
     const rows = [
       { label: "全体", summary: overall, bold: true },
     ].concat(
       run.opponents.map((o) => {
-        const filtered = run.pairs.filter((p) => p.opponentId === o.id);
+        const filtered = run.games.filter((g) => g.opponentId === o.id);
         return {
           label: `${opponentDisplayLabel(o.id)}（${(o.weight * 100).toFixed(1)}%）`,
-          summary: CORE.summarizePairs(filtered),
+          summary: CORE.summarizeGames(filtered),
           bold: false,
         };
       })
@@ -963,7 +944,7 @@
       })
       .join("\n");
 
-    const csvDisabled = run.pairs.length === 0 ? " disabled" : "";
+    const csvDisabled = run.games.length === 0 ? " disabled" : "";
 
     return (
       statusLine +
@@ -975,8 +956,8 @@
       `</table>` +
       `<p><input type="button" id="btn-eval-csv" value="結果をCSVファイルで保存"${csvDisabled}></p>` +
       `<p><font color="Gray">` +
-      `※1P側・2P側を入れ替えた2戦1組（ペア）が両方終わるごとに集計表へ反映されます。<br>` +
-      `※平均点は 勝＝1点・負＝0点・分／打切（500ターン）＝0.5点 です。95%信頼区間は4戦（2ペア）以上で表示されます。` +
+      `※1戦ごとに独立した乱数で対戦し、1P側・2P側を交互に均等配分しながら対戦相手を出現比率に沿って割り当てます。1戦終わるごとに集計表へ反映されます。<br>` +
+      `※平均点は 勝＝1点・負＝0点・分／打切（500ターン）＝0.5点 です。95%信頼区間は2戦以上で表示されます。` +
       `</font></p>`
     );
   }
@@ -988,10 +969,10 @@
     const csvBtn = document.getElementById("btn-eval-csv");
     if (csvBtn) {
       csvBtn.addEventListener("click", () => {
-        if (!state.run || state.run.pairs.length === 0) return;
+        if (!state.run || state.run.games.length === 0) return;
         const csv = CORE.resultsCsv(
           state.run.opponents,
-          state.run.pairs,
+          state.run.games,
           (id) => opponentDisplayLabel(id)
         );
         const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
@@ -1192,7 +1173,7 @@
     const stopBtn = document.getElementById("btn-eval-stop");
     if (stopBtn) {
       stopBtn.addEventListener("click", () =>
-        stopEvaluation("計測を中止しました。完了したペアの結果はそのまま残っています。")
+        stopEvaluation("計測を中止しました。完了した対戦の結果はそのまま残っています。")
       );
     }
 

@@ -256,7 +256,7 @@ async function validateEvaluatorTeam(call, sets, format = "sets") {
 
 async function runEvaluatorGame(call, p1, p2, playerSide, turnLimit) {
   const reply = await call("runGame", {
-    pairIndex: 7, playerSide, opponentId: "fixture",
+    gameIndex: 7, playerSide, opponentId: "fixture",
     p1Sets: p1.sets, p1Ppups: p1.ppups, p1Relaxed: p1.relaxed,
     p2Sets: p2.sets, p2Ppups: p2.ppups, p2Relaxed: p2.relaxed,
     battleSeed: 1,
@@ -268,7 +268,7 @@ async function runEvaluatorGame(call, p1, p2, playerSide, turnLimit) {
   return reply.result;
 }
 
-test("the staged evaluator finishes both sides of a pair across a forced replacement", async t => {
+test("the staged evaluator finishes both 1P and 2P seats across a forced replacement", async t => {
   const call = protocol(t, "./evaluate-worker.js");
   const ready = await call("warmup");
   assert.equal(ready.ok, true, ready.error);
@@ -287,7 +287,7 @@ test("the staged evaluator finishes both sides of a pair across a forced replace
   ]);
   for (const [p1, p2, playerSide] of [[strong, weak, 0], [weak, strong, 1]]) {
     assert.deepEqual(await runEvaluatorGame(call, p1, p2, playerSide, 4), {
-      pairIndex: 7, playerSide, opponentId: "fixture", outcome: "win", turns: 2,
+      gameIndex: 7, playerSide, opponentId: "fixture", outcome: "win", turns: 2,
     });
   }
 });

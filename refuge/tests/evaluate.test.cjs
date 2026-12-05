@@ -3,7 +3,7 @@ const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
-const { summarizePairs } = require("../evaluate-core.js");
+const { summarizeGames } = require("../evaluate-core.js");
 
 const read = name => readFileSync(path.join(__dirname, "..", name), "utf8");
 const opponent = { species: "Magikarp", level: 50, moves: ["Splash"] };
@@ -75,10 +75,10 @@ async function loadEvaluator({ bypassMissingFormatter = false } = {}) {
     postMessage({ id, type, payload }) {
       const reply = result => this.onmessage({ data: { id, ok: true, result } });
       if (type === "runGame") {
-        const { pairIndex, playerSide, opponentId } = payload;
+        const { gameIndex, playerSide, opponentId } = payload;
         jobs.push({
           payload: structuredClone(payload),
-          resolve: (outcome = "win") => reply({ pairIndex, playerSide, opponentId, outcome, turns: 2 }),
+          resolve: (outcome = "win") => reply({ gameIndex, playerSide, opponentId, outcome, turns: 2 }),
         });
         return;
       }
@@ -144,7 +144,7 @@ test("the unmodified ?evaluate entry point renders its default opponents", async
   assert.ok(page.nodes.has("btn-eval-rental"));
 });
 
-test("a resumed evaluation keeps the completed side and replays the missing side with the same seeds", async () => {
+test("a resumed evaluation keeps the completed game and replays the missing game with independent seeds", async () => {
   const page = await loadEvaluator({ bypassMissingFormatter: true });
   await page.pickRental();
   const games = page.nodes.get("inp-eval-games");
@@ -154,10 +154,13 @@ test("a resumed evaluation keeps the completed side and replays the missing side
   await settle();
   const [first, second] = page.jobs;
   assert.equal(page.jobs.length, 2);
-  assert.equal(first.payload.pairIndex, second.payload.pairIndex);
-  assert.equal(first.payload.battleSeed, second.payload.battleSeed);
-  assert.equal(first.payload.agent0Seed, second.payload.agent1Seed);
-  assert.equal(first.payload.agent1Seed, second.payload.agent0Seed);
+  assert.equal(first.payload.gameIndex, 0);
+  assert.equal(second.payload.gameIndex, 1);
+  assert.equal(first.payload.playerSide, 0);
+  assert.equal(second.payload.playerSide, 1);
+  assert.notEqual(first.payload.battleSeed, second.payload.battleSeed);
+  assert.notEqual(first.payload.agent0Seed, second.payload.agent1Seed);
+  assert.notEqual(first.payload.agent1Seed, second.payload.agent0Seed);
   assert.deepEqual(first.payload.p1Sets, second.payload.p2Sets);
   assert.deepEqual(first.payload.p1Ppups, second.payload.p2Ppups);
   assert.equal(first.payload.battleIters, 0);
@@ -165,7 +168,7 @@ test("a resumed evaluation keeps the completed side and replays the missing side
 
   second.resolve("loss");
   await settle();
-  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了 1 \/ 2 戦（集計済み 0 ペア/);
+  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了 1 \/ 2 戦/);
   page.click("btn-eval-stop");
   assert.ok(page.workers.slice(1).every(worker => worker.terminated));
   page.click("btn-eval-resume");
@@ -175,7 +178,7 @@ test("a resumed evaluation keeps the completed side and replays the missing side
   assert.deepEqual(page.jobs.at(-1).payload, first.payload);
   page.jobs.at(-1).resolve("win");
   await settle();
-  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了：2 \/ 2 戦（集計済み 1 ペア/);
+  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了：2 \/ 2 戦/);
   assert.equal(page.nodes.get("btn-eval-csv").disabled, false);
 });
 
@@ -210,15 +213,15 @@ test("an opponent import cannot replace the pool while an evaluation is running"
   }
 });
 
-test("a 95% interval for two independent pairs does not claim certainty after a sweep", () => {
-  const pairs = [0, 1].map(index => ({
-    index, opponentId: "fixture", games: [{ outcome: "win" }, { outcome: "win" }],
+test("a 95% interval for two independent games does not claim certainty after a sweep", () => {
+  const games = [0, 1].map(gameIndex => ({
+    gameIndex, opponentId: "fixture", playerSide: gameIndex & 1, outcome: "win",
   }));
-  const result = summarizePairs(pairs);
+  const result = summarizeGames(games);
   assert.equal(result.mean, 1);
-  assert.equal(result.pairs, 2);
-  // If pair scores are independent Bernoulli(0.5), two perfect pairs have
+  assert.equal(result.games, 2);
+  // If game scores are independent Bernoulli(0.5), two wins have
   // probability 0.25. Excluding 0.5 in this case alone limits coverage to 75%.
   assert.ok(result.interval === null || result.interval[0] <= 0.5,
-    `two pairs produced [${result.interval}] despite a 25% sweep probability at mean 0.5`);
+    `two games produced [${result.interval}] despite a 25% sweep probability at mean 0.5`);
 });

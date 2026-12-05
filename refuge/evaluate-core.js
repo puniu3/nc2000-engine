@@ -35,9 +35,19 @@
     return (x ^ (x >>> 15)) >>> 0;
   }
 
-  function pairSchedule(seed, index, opponents) {
+  const GOLDEN_RATIO_CONJUGATE = 0.6180339887498949;
+
+  // Deterministic per-game schedule:
+  // - Low-discrepancy Cranley-Patterson shifted golden-ratio draw matches opponent
+  //   weights tightly across any prefix length (including Stop/Resume/Extend) while
+  //   remaining marginally uniform and unbiased.
+  // - Alternates 1P/2P seat (`gameIndex & 1`) to balance Castle's fixed 1P->2P EOT order.
+  // - Assigns independent battleSeed and agentSeeds to every game so no two games replay
+  //   the same PRNG trajectory.
+  function gameSchedule(seed, gameIndex, opponents) {
     const mix = normalizeWeights(opponents).filter((e) => e.weight > 0);
-    const draw = seedWord(seed, index * 4) / 4294967296;
+    const u0 = seedWord(seed, 0) / 4294967296;
+    const draw = (u0 + gameIndex * GOLDEN_RATIO_CONJUGATE) % 1;
     let acc = 0;
     let chosen = mix[mix.length - 1];
     for (let i = 0; i < mix.length; i++) {
@@ -47,13 +57,15 @@
         break;
       }
     }
+    const base = gameIndex * 3 + 1;
     return {
-      index,
+      gameIndex,
+      playerSide: gameIndex & 1,
       opponentId: chosen.id,
-      battleSeed: seedWord(seed, index * 4 + 1),
+      battleSeed: seedWord(seed, base),
       agentSeeds: [
-        seedWord(seed, index * 4 + 2),
-        seedWord(seed, index * 4 + 3),
+        seedWord(seed, base + 1),
+        seedWord(seed, base + 2),
       ],
     };
   }
@@ -65,30 +77,28 @@
     return 0.5;
   }
 
-  function summarizePairs(pairs) {
-    const list = Array.isArray(pairs) ? pairs : [];
+  function summarizeGames(gamesList) {
+    const list = Array.isArray(gamesList) ? gamesList : [];
     const counts = { win: 0, loss: 0, tie: 0, cap: 0 };
-    const means = [];
+    const scores = [];
     for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      if (!p || !Array.isArray(p.games) || p.games.length !== 2) continue;
-      const g0 = p.games[0];
-      const g1 = p.games[1];
-      if (g0 && counts[g0.outcome] !== undefined) counts[g0.outcome]++;
-      if (g1 && counts[g1.outcome] !== undefined) counts[g1.outcome]++;
-      means.push((scoreGame(g0) + scoreGame(g1)) / 2);
+      const g = list[i];
+      if (!g || counts[g.outcome] === undefined) continue;
+      counts[g.outcome]++;
+      scores.push(scoreGame(g));
     }
-    const games = counts.win + counts.loss + counts.tie + counts.cap;
+    const games = scores.length;
     const mean =
-      means.length > 0
-        ? means.reduce((a, b) => a + b, 0) / means.length
+      games > 0
+        ? scores.reduce((a, b) => a + b, 0) / games
         : null;
     let interval = null;
-    if (means.length >= 2 && mean !== null) {
-      // Wilson score 95% CI on n independent bounded [0, 1] pair scores.
-      // Because Var(X) <= mu(1-mu) for any X in [0, 1], Wilson stays conservatively
-      // valid and never collapses to a degenerate zero-width [100%, 100%] interval.
-      const n = means.length;
+    if (games >= 2 && mean !== null) {
+      // Wilson score 95% CI on n independent bounded [0, 1] game scores.
+      // Because Var(X) <= mu(1-mu) for any X in [0, 1] and low-discrepancy
+      // opponent stratification only reduces variance relative to i.i.d. draws,
+      // Wilson stays conservatively valid and never collapses to [100%, 100%].
+      const n = games;
       const z = 1.959963984540054;
       const z2 = z * z;
       const denom = 1 + z2 / n;
@@ -99,7 +109,6 @@
     }
     return {
       ...counts,
-      pairs: means.length,
       games,
       mean,
       interval,
@@ -119,7 +128,7 @@
     return v === null || v === undefined ? "" : (v * 100).toFixed(2) + "%";
   }
 
-  function resultsCsv(opponents, pairs, labelFn) {
+  function resultsCsv(opponents, gamesList, labelFn) {
     const header = [
       "対戦相手",
       "対戦数",
@@ -139,8 +148,8 @@
     for (let i = 0; i < rowsSpec.length; i++) {
       const id = rowsSpec[i];
       const filtered =
-        id === null ? pairs : pairs.filter((p) => p.opponentId === id);
-      const s = summarizePairs(filtered);
+        id === null ? gamesList : gamesList.filter((g) => g.opponentId === id);
+      const s = summarizeGames(filtered);
       const label =
         id === null
           ? "全体"
@@ -246,9 +255,9 @@
   const API = {
     normalizeWeights,
     seedWord,
-    pairSchedule,
+    gameSchedule,
     scoreGame,
-    summarizePairs,
+    summarizeGames,
     resultsCsv,
     parseOpponentDistributionJson,
     exportOpponentDistributionJson,
