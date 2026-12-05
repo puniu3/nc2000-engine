@@ -2,6 +2,9 @@
 // Preserves exact 1990s Castle layout, labels, colors (snow / Goldenrod), and screen flow.
 // Fail-loud architecture: never falls back silently to a mock engine or swallows save failures.
 (function () {
+  if (typeof window !== "undefined" && window.__REFUGE_EVALUATE_MODE__) {
+    return;
+  }
   if (!window.REFUGE_DATA || !window.RefugePd0 || !window.RefugeBackend) {
     if (typeof window.__REFUGE_FAIL_BOOT__ === "function") {
       window.__REFUGE_FAIL_BOOT__("LOAD");

@@ -61,8 +61,8 @@ function runBackend(t, workerScript) {
   return browser.RefugeBackend;
 }
 
-function protocol(t) {
-  const worker = runWorker(t);
+function protocol(t, script) {
+  const worker = runWorker(t, script);
   let id = 0;
   return (type, payload = {}) => new Promise((resolve, reject) => {
     const request = { id: ++id, type, payload };
@@ -73,7 +73,7 @@ function protocol(t) {
       clearTimeout(timer);
     };
     const onMessage = reply => {
-      if (reply.id !== request.id) return;
+      if (reply.id !== request.id || reply.type === "progress") return;
       cleanup();
       resolve(reply);
     };
@@ -243,4 +243,96 @@ test("closing a superseded backend handle leaves the current match usable", asyn
   assert.equal(current.getSnapshot().playerName, "Second");
   assert.equal((await current.getTurnLogs()).length, 0);
   await current.close();
+});
+
+const attacker = { species: "Alakazam", level: 55, moves: ["Psychic"] };
+const defender = { species: "Magikarp", level: 1, moves: ["Splash"] };
+
+async function validateEvaluatorTeam(call, sets, format = "sets") {
+  const reply = await call("validateTeam", { format, data: sets });
+  assert.equal(reply.ok, true, reply.error);
+  return reply.result;
+}
+
+async function runEvaluatorGame(call, p1, p2, playerSide, turnLimit) {
+  const reply = await call("runGame", {
+    pairIndex: 7, playerSide, opponentId: "fixture",
+    p1Sets: p1.sets, p1Ppups: p1.ppups, p1Relaxed: p1.relaxed,
+    p2Sets: p2.sets, p2Ppups: p2.ppups, p2Relaxed: p2.relaxed,
+    battleSeed: 1,
+    agent0Seed: playerSide === 0 ? 2 : 3,
+    agent1Seed: playerSide === 0 ? 3 : 2,
+    turnLimit, battleIters: 200, previewIters: 200,
+  });
+  assert.equal(reply.ok, true, reply.error);
+  return reply.result;
+}
+
+test("the staged evaluator finishes both sides of a pair across a forced replacement", async t => {
+  const call = protocol(t, "./evaluate-worker.js");
+  const ready = await call("warmup");
+  assert.equal(ready.ok, true, ready.error);
+  assert.equal(ready.result.workerSchemaVersion, ready.result.schemaVersion);
+  const pool = await call("defaultOpponents");
+  assert.equal(pool.ok, true, pool.error);
+  assert.ok(pool.result.teams.length > 0);
+  for (const { id, sets } of pool.result.teams) {
+    const validation = await validateEvaluatorTeam(call, sets);
+    assert.equal(validation.ok, true, `${id}: ${validation.fatalError}`);
+  }
+
+  const strong = await validateEvaluatorTeam(call, [attacker]);
+  const weak = await validateEvaluatorTeam(call, [
+    defender, { species: "Sunkern", level: 1, moves: ["Splash"] },
+  ]);
+  for (const [p1, p2, playerSide] of [[strong, weak, 0], [weak, strong, 1]]) {
+    assert.deepEqual(await runEvaluatorGame(call, p1, p2, playerSide, 4), {
+      pairIndex: 7, playerSide, opponentId: "fixture", outcome: "win", turns: 2,
+    });
+  }
+});
+
+test("a one-turn evaluation still allows a first-turn knockout", async t => {
+  const call = protocol(t, "./evaluate-worker.js");
+  const strong = await validateEvaluatorTeam(call, [attacker]);
+  const weak = await validateEvaluatorTeam(call, [defender]);
+  assert.equal(strong.ok, true, strong.fatalError);
+  assert.equal(weak.ok, true, weak.fatalError);
+  const control = await runEvaluatorGame(call, strong, weak, 0, 2);
+  assert.equal(control.outcome, "win");
+  assert.equal(control.turns, 1);
+  assert.deepEqual(await runEvaluatorGame(call, strong, weak, 0, 1), control);
+});
+
+test("level-cap relaxation works for a two-Pokémon party", async t => {
+  const call = protocol(t, "./evaluate-worker.js");
+  const roster = [
+    { ...attacker, level: 80 },
+    { species: "Snorlax", level: 80, moves: ["Body Slam"] },
+    { species: "Starmie", level: 80, moves: ["Surf"] },
+  ];
+  const three = await validateEvaluatorTeam(call, roster);
+  assert.equal(three.ok, true, three.fatalError);
+  assert.equal(three.relaxed, true);
+  const two = await validateEvaluatorTeam(call, roster.slice(0, 2));
+  assert.equal(two.ok, true, two.fatalError);
+  assert.equal(two.relaxed, true);
+  const weak = await validateEvaluatorTeam(call, [defender]);
+  assert.equal((await runEvaluatorGame(call, two, weak, 0, 4)).outcome, "win");
+});
+
+test("party validation exposes any change to a player's entered DVs", async t => {
+  const call = protocol(t, "./evaluate-worker.js");
+  const result = await validateEvaluatorTeam(call, [
+    { speciesId: "unown", level: 50, moves: ["hiddenpower"], ko: "FFFF" },
+  ], "js_mons");
+  if (!result.ok) {
+    assert.ok(result.fatalError);
+    return;
+  }
+  const { atk, def, spe, spa } = result.sets[0].ivs;
+  if ([atk, def, spe, spa].some(iv => iv !== 30)) {
+    assert.ok(result.warnings.some(w => w.code === "unown-forme"),
+      `FFFF became ${[atk, def, spe, spa].map(iv => (iv / 2).toString(16)).join("")} without a form warning`);
+  }
 });

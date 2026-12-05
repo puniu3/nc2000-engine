@@ -67,7 +67,7 @@ jobs:
       - name: Stage static Pages artifact
         run: |
           mkdir -p pages-dist/pkg
-          cp refuge/index.html refuge/app.js refuge/data.js refuge/pd0.js refuge/wasm-backend.js refuge/worker.js pages-dist/
+          cp refuge/index.html refuge/app.js refuge/data.js refuge/pd0.js refuge/wasm-backend.js refuge/worker.js refuge/evaluate-core.js refuge/evaluate-worker.js refuge/evaluate.js pages-dist/
           cp refuge/pkg/refuge_wasm.js refuge/pkg/refuge_wasm_bg.wasm pages-dist/pkg/
           touch pages-dist/.nojekyll
           ls -lh pages-dist pages-dist/pkg

@@ -15,6 +15,7 @@ use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
 use nc2000_engine::dex::{toid, Dex, MoveId};
 use nc2000_engine::rules::Ruleset;
 use nc2000_engine::state::{Battle, Gender, RequestKind, Status};
+use nc2000_engine::validate::{canonicalize_team_with_ruleset, Learnsets};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
@@ -25,6 +26,7 @@ pub const REFUGE_SCHEMA_VERSION: u32 = 3;
 const MAX_TOTAL_LEVEL_CAP: u32 = 155;
 
 const DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
+const LEARNSETS_JSON: &str = include_str!("../../../data/learnsets-gen2.json");
 const I18N_JA_JSON: &str = include_str!("../../../data/i18n-ja.json");
 const BELIEF_POOL_JSON: &str = include_str!("../../../data/belief-pool-v3/belief-pool.json");
 const TEAM_POOL_JSON: &str = include_str!("../../../data/team-pool-v5/team-pool.json");
@@ -74,6 +76,7 @@ fn default_weight() -> f64 {
 
 struct SharedAssets {
     dex: Dex,
+    learnsets: Learnsets,
     i18n: RawI18nJa,
     meta_pool: Arc<MetaPool>,
     team_pool: Vec<RawPoolTeam>,
@@ -86,6 +89,8 @@ fn assets() -> &'static SharedAssets {
     static ASSETS: OnceLock<SharedAssets> = OnceLock::new();
     ASSETS.get_or_init(|| {
         let dex = Dex::from_json(DEX_JSON).expect("embedded gen2stadium2.json");
+        let learnsets =
+            Learnsets::from_json(LEARNSETS_JSON).expect("embedded learnsets-gen2.json");
         let i18n: RawI18nJa = serde_json::from_str(I18N_JA_JSON).expect("embedded i18n-ja.json");
         let meta_pool: MetaPool =
             serde_json::from_str(BELIEF_POOL_JSON).expect("embedded belief-pool-v3.json");
@@ -104,6 +109,7 @@ fn assets() -> &'static SharedAssets {
         let prod_preview_iters = live_search.unknown_preview.max(200);
         SharedAssets {
             dex,
+            learnsets,
             i18n,
             meta_pool: Arc::new(meta_pool),
             team_pool: raw_pool.teams,
@@ -2050,6 +2056,785 @@ pub fn warmup_assets() -> String {
         "searchC": a.prod_search_c,
     })
     .to_string()
+}
+
+fn i18n_species_jp(a: &SharedAssets, raw: &str) -> String {
+    let id = toid(raw);
+    a.i18n
+        .species
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn i18n_move_jp(a: &SharedAssets, raw: &str) -> String {
+    let id = toid(raw);
+    a.i18n
+        .moves
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn i18n_item_jp(a: &SharedAssets, raw: &str) -> String {
+    let id = toid(raw);
+    a.i18n
+        .items
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn type_jp(ty: &str) -> &str {
+    match ty {
+        "normal" => "ノーマル",
+        "fire" => "ほのお",
+        "water" => "みず",
+        "electric" => "でんき",
+        "grass" => "くさ",
+        "ice" => "こおり",
+        "fighting" => "かくとう",
+        "poison" => "どく",
+        "ground" => "じめん",
+        "flying" => "ひこう",
+        "psychic" => "エスパー",
+        "bug" => "むし",
+        "rock" => "いわ",
+        "ghost" => "ゴースト",
+        "dragon" => "ドラゴン",
+        "dark" => "あく",
+        "steel" => "はがね",
+        other => other,
+    }
+}
+
+fn localize_finding_ja(a: &SharedAssets, f: &Value) -> String {
+    let code = f.get("code").and_then(Value::as_str).unwrap_or("unknown");
+    let str_field = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("?");
+    let num_field = |k: &str| {
+        f.get(k)
+            .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .unwrap_or_else(|| "?".to_string())
+    };
+    let anchor = match (f.get("slot").and_then(Value::as_u64), f.get("mon").and_then(Value::as_str)) {
+        (Some(slot), Some(mon)) => Some(format!("{}匹目({})", slot + 1, i18n_species_jp(a, mon))),
+        (Some(slot), None) => Some(format!("{}匹目", slot + 1)),
+        _ => None,
+    };
+
+    let body = match code {
+        "json-invalid" => format!("パーティデータの形式が正しくありません: {}", str_field("detail")),
+        "team-size" => {
+            if f.get("min").is_some() {
+                format!(
+                    "パーティには{}匹以上必要です（現在{}匹）",
+                    num_field("min"),
+                    num_field("size")
+                )
+            } else {
+                format!(
+                    "パーティは最大{}匹までです（現在{}匹）",
+                    num_field("max"),
+                    num_field("size")
+                )
+            }
+        }
+        "species-clause" => "同じポケモンが複数います（同一種族禁止）".to_string(),
+        "item-clause" => format!("同じアイテムが重複しています：{}", i18n_item_jp(a, str_field("item"))),
+        "nickname-clause" => format!("ニックネームが重複しています：{}", str_field("name")),
+        "level-sum" => format!(
+            "レベルの低い3匹の合計が{}となり、合計上限{}を超えています",
+            num_field("sum"),
+            num_field("limit")
+        ),
+        "level-sum-highest" => format!(
+            "レベル{}のポケモンはどの3匹に入れても合計上限{}を超えます",
+            num_field("level"),
+            num_field("limit")
+        ),
+        "species-unknown" => format!("不明なポケモンです：「{}」", str_field("species")),
+        "species-banned" => "このルールでは使用禁止のポケモンです".to_string(),
+        "level-min" => format!("レベル{}は下限({})未満です", num_field("level"), num_field("min")),
+        "level-max" => format!("レベル{}は上限({})を超えています", num_field("level"), num_field("max")),
+        "species-underleveled" => format!(
+            "レベル{}以上が必要です（進化レベル制限／現在レベル{}）",
+            num_field("min"),
+            num_field("level")
+        ),
+        "move-none" => "技が1つも設定されていません".to_string(),
+        "move-count" => format!(
+            "技が多すぎます（{}個／最大{}個）",
+            num_field("count"),
+            num_field("max")
+        ),
+        "move-unknown" => format!("不明な技です：「{}」", i18n_move_jp(a, str_field("move"))),
+        "move-duplicate" => format!("同じ技が重複しています：{}", i18n_move_jp(a, str_field("move"))),
+        "move-ohko" => format!("一撃必殺技（{}）は使用禁止です", i18n_move_jp(a, str_field("move"))),
+        "move-illegal" => format!("「{}」は習得できません", i18n_move_jp(a, str_field("move"))),
+        "move-level" => format!(
+            "「{}」の習得にはレベル{}以上が必要です（現在レベル{}）",
+            i18n_move_jp(a, str_field("move")),
+            num_field("min"),
+            num_field("level")
+        ),
+        "move-combo-illegal" => {
+            let mvs = f
+                .get("moves")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|m| i18n_move_jp(a, m))
+                        .collect::<Vec<_>>()
+                        .join("・")
+                })
+                .unwrap_or_default();
+            format!("技の組み合わせ（{}）は両立できません", mvs)
+        }
+        "move-combo-level" => {
+            let mvs = f
+                .get("moves")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|m| i18n_move_jp(a, m))
+                        .collect::<Vec<_>>()
+                        .join("・")
+                })
+                .unwrap_or_default();
+            format!(
+                "技の組み合わせ（{}）にはレベル{}以上が必要です（現在レベル{}）",
+                mvs,
+                num_field("min"),
+                num_field("level")
+            )
+        }
+        "hp-type-conflict" => format!(
+            "めざめるパワーのタイプ指定が競合しています（{}／{}）",
+            type_jp(str_field("a")),
+            type_jp(str_field("b"))
+        ),
+        "hp-type-mismatch" => format!(
+            "めざめるパワーのタイプ指定（{}）と個体値から決まるタイプ（{}）が一致しません",
+            type_jp(str_field("want")),
+            type_jp(str_field("derived"))
+        ),
+        "item-unknown" => format!("不明なアイテムです：「{}」", str_field("item")),
+        "item-castle-inert" => {
+            let item_jp = i18n_item_jp(a, str_field("item"));
+            let sug = str_field("suggested");
+            if !sug.is_empty() && sug != "?" {
+                format!(
+                    "「{}」は城の仕様上、効果が発動しません（{}の指定ミスの可能性があります）",
+                    item_jp,
+                    i18n_item_jp(a, sug)
+                )
+            } else {
+                format!("「{}」は城の仕様上、効果が発動しません", item_jp)
+            }
+        }
+        "iv-range" => format!("個体値が範囲外です（{}={}）", str_field("stat"), num_field("value")),
+        "dv-spc" => "とくこう・とくぼうの個体値は同じ値にする必要があります".to_string(),
+        "dv-hp" => format!("HPの個体値は他の個体値から決まる値({})にしてください", num_field("expected")),
+        "dv-gender" => "性別とこうげき個体値が矛盾しています".to_string(),
+        "dv-shiny" => "色違い設定と個体値が一致しません".to_string(),
+        "unown-forme" => "アンノーンの個体値は対応フォルム（A）の配分に調整されました".to_string(),
+        "hp-type-dvs" => format!(
+            "めざめるパワー（{}）の個体値配分に調整されました",
+            type_jp(str_field("type"))
+        ),
+        "ev-range" => format!("努力値が範囲外です（{}={}）", str_field("stat"), num_field("value")),
+        "ev-spc" => "とくこう・とくぼうの努力値は同じ値にする必要があります".to_string(),
+        "ev-zero" => "努力値がすべて0です".to_string(),
+        "ev-effort-impossible" => {
+            let min_e = f.get("minEffort").and_then(Value::as_u64);
+            if let Some(m) = min_e {
+                format!("城の育成ルール上、この努力レベル配分は再現できません（最小努力レベル：{}）", m)
+            } else {
+                "城の育成ルール上、この努力レベル配分は再現できません".to_string()
+            }
+        }
+        "ev-effort-unverified" => "この努力レベル配分は城の検証表に未登録です".to_string(),
+        "ev-tyrogue-evolution" => {
+            "バルキー進化系の個体値・努力値条件に注意が必要です".to_string()
+        }
+        "nickname-length" => format!("ニックネームが長すぎます（最大{}文字）", num_field("max")),
+        "nickname-species" => format!("ニックネーム「{}」は他のポケモン名と紛らわしいです", str_field("name")),
+        other => format!("ルール確認項目（{}）", other),
+    };
+
+    match anchor {
+        Some(prefix) => format!("{prefix}：{body}"),
+        None => body,
+    }
+}
+
+fn disambiguate_duplicate_nicks(dex: &Dex, sets: &mut [PokemonSet]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for s in sets.iter() {
+        *counts.entry(toid(&s.species)).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for s in sets.iter_mut() {
+        let sid = toid(&s.species);
+        if counts.get(&sid).copied().unwrap_or(0) > 1 {
+            let occ = seen.entry(sid.clone()).or_insert(0);
+            *occ += 1;
+            let base = dex
+                .species
+                .id(&sid)
+                .map(|id| dex.species.get(id).name.as_str())
+                .unwrap_or(s.species.as_str());
+            s.name = format!("{base}#{occ}");
+        }
+    }
+}
+
+fn apply_side_ppups(dex: &Dex, battle: &mut Battle, side_idx: usize, ppups_per_mon: &[Vec<u8>]) {
+    for (slot_idx, ppups) in ppups_per_mon.iter().enumerate() {
+        if let Some(mon) = battle.sides[side_idx].roster.get_mut(slot_idx) {
+            for (m_idx, &pp_up) in ppups.iter().enumerate() {
+                if m_idx < mon.base_move_slots.len() {
+                    let move_id = mon.base_move_slots[m_idx].id;
+                    let ms = dex.move_static(move_id);
+                    let eff_up = if ms.no_pp_boosts { 0 } else { (pp_up.min(3)) as i32 };
+                    let pp = ms.pp * (5 + eff_up) / 5;
+                    mon.base_move_slots[m_idx].pp = pp;
+                    mon.base_move_slots[m_idx].maxpp = pp;
+                }
+                if m_idx < mon.move_slots.len() {
+                    let move_id = mon.move_slots[m_idx].id;
+                    let ms = dex.move_static(move_id);
+                    let eff_up = if ms.no_pp_boosts { 0 } else { (pp_up.min(3)) as i32 };
+                    let pp = ms.pp * (5 + eff_up) / 5;
+                    mon.move_slots[m_idx].pp = pp;
+                    mon.move_slots[m_idx].maxpp = pp;
+                }
+            }
+        }
+    }
+}
+
+fn eval_validate_team_inner(input_json: &str, format: &str) -> Value {
+    let a = assets();
+    let (raw_sets_json, ppups): (String, Vec<Vec<u8>>) = if format == "js_mons" {
+        let mons: Vec<JsMonSpec> = match serde_json::from_str(input_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "fatalError": format!("パーティデータの形式が正しくありません: {e}"),
+                });
+            }
+        };
+        if mons.is_empty() || mons.len() > 6 {
+            return json!({
+                "ok": false,
+                "fatalError": format!("パーティは1〜6匹で指定してください（現在{}匹）。", mons.len()),
+            });
+        }
+        let mut sets = Vec::with_capacity(mons.len());
+        let mut all_ppups = Vec::with_capacity(mons.len());
+        for (i, m) in mons.iter().enumerate() {
+            match js_mon_to_pokemon_set(&a.dex, m, None) {
+                Ok((set, pp, _raw_item)) => {
+                    sets.push(set);
+                    all_ppups.push(pp);
+                }
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "fatalError": format!("{}匹目：{}", i + 1, e),
+                    });
+                }
+            }
+        }
+        match serde_json::to_string(&sets) {
+            Ok(s) => (s, all_ppups),
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "fatalError": format!("パーティデータの変換に失敗しました: {e}"),
+                });
+            }
+        }
+    } else {
+        let raw_val: Value = match serde_json::from_str(input_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "fatalError": format!("相手パーティのJSON形式が正しくありません: {e}"),
+                });
+            }
+        };
+        let arr = match raw_val.as_array() {
+            Some(v) => v,
+            None => {
+                return json!({
+                    "ok": false,
+                    "fatalError": "パーティは配列形式で指定してください。",
+                });
+            }
+        };
+        if arr.is_empty() || arr.len() > 6 {
+            return json!({
+                "ok": false,
+                "fatalError": format!("パーティは1〜6匹で指定してください（現在{}匹）。", arr.len()),
+            });
+        }
+        (input_json.to_string(), Vec::new())
+    };
+
+    let canon = canonicalize_team_with_ruleset(
+        &a.dex,
+        &a.learnsets,
+        &raw_sets_json,
+        Ruleset::castle_free(),
+    );
+
+    let errors = canon
+        .get("errors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let applied = canon
+        .get("applied")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let extra_warnings = canon
+        .get("warnings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let fatal_codes = [
+        "json-invalid",
+        "species-unknown",
+        "move-unknown",
+        "item-unknown",
+        "move-none",
+    ];
+    let fatal_msgs: Vec<String> = errors
+        .iter()
+        .filter(|f| {
+            f.get("code")
+                .and_then(Value::as_str)
+                .is_some_and(|c| fatal_codes.contains(&c))
+        })
+        .map(|f| localize_finding_ja(a, f))
+        .collect();
+    if !fatal_msgs.is_empty() {
+        return json!({
+            "ok": false,
+            "fatalError": fatal_msgs.join("\n"),
+        });
+    }
+
+    let Some(team_val) = canon.get("team") else {
+        return json!({
+            "ok": false,
+            "fatalError": "パーティを正規化できませんでした。",
+        });
+    };
+    let sets: Vec<PokemonSet> = match serde_json::from_value(team_val.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "fatalError": format!("パーティデータの読み込みに失敗しました: {e}"),
+            });
+        }
+    };
+    if sets.is_empty() || sets.len() > 6 {
+        return json!({
+            "ok": false,
+            "fatalError": format!("パーティは1〜6匹で指定してください（現在{}匹）。", sets.len()),
+        });
+    }
+
+    let mut sorted_lvs: Vec<u32> = sets.iter().map(|s| s.level as u32).collect();
+    sorted_lvs.sort_unstable();
+    let pick_k = sorted_lvs.len().min(3);
+    let min_pick_sum: u32 = sorted_lvs.iter().take(pick_k).sum();
+    let has_level_sum_err = errors.iter().any(|f| {
+        matches!(
+            f.get("code").and_then(Value::as_str),
+            Some("level-sum" | "level-sum-highest")
+        )
+    });
+    let relaxed = min_pick_sum > MAX_TOTAL_LEVEL_CAP || has_level_sum_err;
+
+    // Smoke-check Battle construction so malformed inputs fail loudly before starting workers.
+    let mut check_sets = sets.clone();
+    disambiguate_duplicate_nicks(&a.dex, &mut check_sets);
+    let mut check_battle = match Battle::from_fixture_with_ruleset(
+        &a.dex,
+        "1,2,3,4",
+        &check_sets,
+        &check_sets,
+        Ruleset::castle_free(),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "fatalError": format!("対戦の初期化確認に失敗しました: {e:?}"),
+            });
+        }
+    };
+    if relaxed {
+        check_battle.preview_level_caps = [None, None];
+    }
+    if check_battle.legal_choices(&a.dex, 0).is_empty() {
+        return json!({
+            "ok": false,
+            "fatalError": "このパーティでは選出できる組み合わせがありません。",
+        });
+    }
+
+    let mut warnings_out = Vec::new();
+    for f in errors.iter().chain(extra_warnings.iter()) {
+        warnings_out.push(json!({
+            "severity": f.get("severity").and_then(Value::as_str).unwrap_or("error"),
+            "code": f.get("code").and_then(Value::as_str).unwrap_or("unknown"),
+            "text": localize_finding_ja(a, f),
+        }));
+    }
+    if min_pick_sum > MAX_TOTAL_LEVEL_CAP && !has_level_sum_err {
+        warnings_out.push(json!({
+            "severity": "error",
+            "code": "level-sum",
+            "text": format!(
+                "選出する{}匹のレベル合計が{}となり、合計上限{}を超えています",
+                pick_k, min_pick_sum, MAX_TOTAL_LEVEL_CAP
+            ),
+        }));
+    }
+    let user_mutation_codes = [
+        "unown-forme",
+        "hp-type-dvs",
+        "dv-spc",
+        "dv-hp",
+        "iv-range",
+        "ev-range",
+        "ev-spc",
+        "ev-zero",
+        "move-duplicate",
+    ];
+    for f in &applied {
+        let code = f.get("code").and_then(Value::as_str).unwrap_or("");
+        if user_mutation_codes.contains(&code) {
+            warnings_out.push(json!({
+                "severity": "warning",
+                "code": code,
+                "text": localize_finding_ja(a, f),
+            }));
+        }
+    }
+
+    json!({
+        "ok": true,
+        "fatalError": Value::Null,
+        "sets": sets,
+        "ppups": ppups,
+        "relaxed": relaxed,
+        "warnings": warnings_out,
+    })
+}
+
+/// Return the default opponent distribution (`data/team-pool-v5/team-pool.json`).
+#[wasm_bindgen]
+pub fn eval_default_opponents() -> String {
+    let a = assets();
+    let teams: Vec<Value> = a
+        .team_pool
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "weight": t.draw_weight,
+                "sets": t.sets,
+            })
+        })
+        .collect();
+    json!({ "teams": teams }).to_string()
+}
+
+/// Validate and canonicalize a team under `Ruleset::castle_free()` (`CastleJpEvents`).
+/// `format` is `"js_mons"` (from PD0 / GUI editor) or `"sets"` (engine `PokemonSet[]` JSON).
+#[wasm_bindgen]
+pub fn eval_validate_team(input_json: String, format: String) -> String {
+    eval_validate_team_inner(&input_json, &format).to_string()
+}
+
+/// Step-by-step bot-vs-bot evaluator match running `Ruleset::castle_free()` and
+/// symmetric `BlindAgent` (policy-v13) on both sides inside a Web Worker.
+#[wasm_bindgen]
+pub struct EvalMatch {
+    battle: Battle,
+    agents: [BlindAgent; 2],
+    player_side: usize,
+    turn_limit: u32,
+    pending_side: Option<usize>,
+    pending_choices: [Option<SearchChoice>; 2],
+    outcome: Option<&'static str>,
+}
+
+impl EvalMatch {
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        p1_sets_json: &str,
+        p1_ppups_json: &str,
+        p1_relaxed: bool,
+        p2_sets_json: &str,
+        p2_ppups_json: &str,
+        p2_relaxed: bool,
+        player_side: u8,
+        battle_seed_word: u32,
+        agent0_seed_word: u32,
+        agent1_seed_word: u32,
+        turn_limit: u32,
+        battle_iters: u32,
+        preview_iters: u32,
+    ) -> Result<Self, String> {
+        if player_side > 1 {
+            return Err("player_side は 0 または 1 を指定してください。".into());
+        }
+        let a = assets();
+        let mut p1_sets: Vec<PokemonSet> = serde_json::from_str(p1_sets_json)
+            .map_err(|e| format!("先攻側パーティの読み込みに失敗しました: {e}"))?;
+        let mut p2_sets: Vec<PokemonSet> = serde_json::from_str(p2_sets_json)
+            .map_err(|e| format!("後攻側パーティの読み込みに失敗しました: {e}"))?;
+        let p1_ppups: Vec<Vec<u8>> = if p1_ppups_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(p1_ppups_json)
+                .map_err(|e| format!("先攻側PPアップの読み込みに失敗しました: {e}"))?
+        };
+        let p2_ppups: Vec<Vec<u8>> = if p2_ppups_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(p2_ppups_json)
+                .map_err(|e| format!("後攻側PPアップの読み込みに失敗しました: {e}"))?
+        };
+
+        disambiguate_duplicate_nicks(&a.dex, &mut p1_sets);
+        disambiguate_duplicate_nicks(&a.dex, &mut p2_sets);
+
+        let mut seed_rng = SplitMix64::new((battle_seed_word as u64) ^ 0x9e3779b97f4a7c15);
+        let seed_str = seed_rng.battle_seed();
+
+        let mut battle = Battle::from_fixture_with_ruleset(
+            &a.dex,
+            &seed_str,
+            &p1_sets,
+            &p2_sets,
+            Ruleset::castle_free(),
+        )
+        .map_err(|e| format!("計測対戦の初期化に失敗しました: {e:?}"))?;
+
+        battle.preview_level_caps = [
+            if p1_relaxed { None } else { Some(MAX_TOTAL_LEVEL_CAP) },
+            if p2_relaxed { None } else { Some(MAX_TOTAL_LEVEL_CAP) },
+        ];
+        if !p1_ppups.is_empty() {
+            apply_side_ppups(&a.dex, &mut battle, 0, &p1_ppups);
+        }
+        if !p2_ppups.is_empty() {
+            apply_side_ppups(&a.dex, &mut battle, 1, &p2_ppups);
+        }
+
+        let use_adaptive = battle_iters == 0;
+        let effective_battle_iters = if battle_iters == 0 {
+            a.prod_battle_adaptive_cap
+        } else {
+            battle_iters.max(200)
+        };
+        let effective_preview_iters = if preview_iters == 0 {
+            a.prod_preview_iters
+        } else {
+            preview_iters.max(200)
+        };
+        let make_agent = |seed_word: u32| {
+            let mut r = SplitMix64::new((seed_word as u64) ^ 0xbf58476d1ce4e5b9);
+            let rm_cfg = RmConfig {
+                c: a.prod_search_c,
+                iterations: effective_battle_iters,
+                ..RmConfig::default()
+            };
+            let mut ag = BlindAgent::new(rm_cfg, Arc::clone(&a.meta_pool), r.next())
+                .with_preview_iterations(effective_preview_iters);
+            if use_adaptive {
+                ag = ag.with_adaptive_battle_budget();
+            }
+            ag
+        };
+
+        Ok(Self {
+            battle,
+            agents: [make_agent(agent0_seed_word), make_agent(agent1_seed_word)],
+            player_side: player_side as usize,
+            turn_limit: turn_limit.max(1),
+            pending_side: None,
+            pending_choices: [None, None],
+            outcome: None,
+        })
+    }
+
+    fn map_outcome(&self, o: Outcome) -> &'static str {
+        match (o, self.player_side) {
+            (Outcome::Tie, _) => "tie",
+            (Outcome::P1Win, 0) | (Outcome::P2Win, 1) => "win",
+            (Outcome::P1Win, 1) | (Outcome::P2Win, 0) => "loss",
+            _ => "tie",
+        }
+    }
+
+    fn step_inner(&mut self, slice_iters: u32) -> Result<Value, String> {
+        let a = assets();
+        if let Some(outcome) = self.outcome {
+            return Ok(json!({
+                "done": true,
+                "outcome": outcome,
+                "turns": self.battle.turn,
+            }));
+        }
+        if let Some(o) = self.battle.outcome() {
+            let outcome = self.map_outcome(o);
+            self.outcome = Some(outcome);
+            return Ok(json!({
+                "done": true,
+                "outcome": outcome,
+                "turns": self.battle.turn,
+            }));
+        }
+        if (self.battle.turn as u32) > self.turn_limit {
+            self.outcome = Some("cap");
+            return Ok(json!({
+                "done": true,
+                "outcome": "cap",
+                "turns": self.turn_limit,
+            }));
+        }
+
+        if self.pending_side.is_none() {
+            let mut next_side = None;
+            for s in 0..2 {
+                if self.pending_choices[s].is_none() && !self.battle.legal_choices(&a.dex, s).is_empty() {
+                    next_side = Some(s);
+                    break;
+                }
+            }
+            let Some(s) = next_side else {
+                return Err("対戦の次の行動要求が見つかりません。".into());
+            };
+            let legal = self.battle.legal_choices(&a.dex, s);
+            self.agents[s].prepare_decision(&self.battle, &a.dex, s, &legal);
+            self.pending_side = Some(s);
+        }
+
+        let s = self.pending_side.unwrap();
+        let st = self.agents[s].step_decision(&a.dex, slice_iters.max(1));
+        if !st.done {
+            return Ok(json!({
+                "done": false,
+                "turn": self.battle.turn,
+                "side": s,
+                "isPreview": st.is_preview,
+                "iterations": st.iterations,
+                "target": st.target,
+            }));
+        }
+
+        let legal = self.battle.legal_choices(&a.dex, s);
+        let chosen = self.agents[s].choose(&self.battle, &a.dex, s, &legal);
+        self.pending_choices[s] = Some(chosen);
+        self.pending_side = None;
+
+        let another_needed = (0..2).any(|k| {
+            self.pending_choices[k].is_none() && !self.battle.legal_choices(&a.dex, k).is_empty()
+        });
+        if !another_needed {
+            let choices = self.pending_choices;
+            self.pending_choices = [None, None];
+            self.battle
+                .apply_choices(&a.dex, choices)
+                .map_err(|e| format!("ターンの進行に失敗しました: {e:?}"))?;
+            if let Some(o) = self.battle.outcome() {
+                let outcome = self.map_outcome(o);
+                self.outcome = Some(outcome);
+                return Ok(json!({
+                    "done": true,
+                    "outcome": outcome,
+                    "turns": self.battle.turn,
+                }));
+            }
+            if (self.battle.turn as u32) > self.turn_limit {
+                self.outcome = Some("cap");
+                return Ok(json!({
+                    "done": true,
+                    "outcome": "cap",
+                    "turns": self.turn_limit,
+                }));
+            }
+        }
+
+        Ok(json!({
+            "done": false,
+            "turn": self.battle.turn,
+            "side": s,
+            "isPreview": st.is_preview,
+            "iterations": st.iterations,
+            "target": st.target,
+        }))
+    }
+}
+
+#[wasm_bindgen]
+impl EvalMatch {
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        p1_sets_json: String,
+        p1_ppups_json: String,
+        p1_relaxed: bool,
+        p2_sets_json: String,
+        p2_ppups_json: String,
+        p2_relaxed: bool,
+        player_side: u8,
+        battle_seed_word: u32,
+        agent0_seed_word: u32,
+        agent1_seed_word: u32,
+        turn_limit: u32,
+        battle_iters: u32,
+        preview_iters: u32,
+    ) -> Result<EvalMatch, JsValue> {
+        Self::new_inner(
+            &p1_sets_json,
+            &p1_ppups_json,
+            p1_relaxed,
+            &p2_sets_json,
+            &p2_ppups_json,
+            p2_relaxed,
+            player_side,
+            battle_seed_word,
+            agent0_seed_word,
+            agent1_seed_word,
+            turn_limit,
+            battle_iters,
+            preview_iters,
+        )
+        .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn step(&mut self, slice_iters: u32) -> Result<String, JsValue> {
+        self.step_inner(slice_iters)
+            .map(|v| v.to_string())
+            .map_err(|e| JsValue::from_str(&e))
+    }
 }
 
 #[cfg(test)]
