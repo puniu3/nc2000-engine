@@ -68,8 +68,8 @@ pub fn append_jsonl(path: &Path, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Write raw plaintext (e.g. HTML/LLOG snapshot or state JSON) atomically + fsync to `path`.
-pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+/// Write raw bytes atomically + fsync to `path`.
+pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -83,7 +83,7 @@ pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
     let (mut f, tmp) = create_unique_file(parent, &prefix, None)
         .map_err(|e| format!("create temp file in {}: {e}", parent.display()))?;
     let write_res = (|| -> io::Result<()> {
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         f.sync_all()?;
         Ok(())
     })();
@@ -97,4 +97,9 @@ pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
         format!("rename {} -> {}: {e}", tmp.display(), path.display())
     })?;
     Ok(())
+}
+
+/// Write raw plaintext (e.g. HTML/LLOG snapshot or state JSON) atomically + fsync to `path`.
+pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_bytes_atomic(path, content.as_bytes())
 }

@@ -277,6 +277,120 @@ pub fn parse_utc_iso_unix(raw: &str) -> Option<i64> {
     Some(unix_secs)
 }
 
+/// Parse a Google Sheets / Forms timestamp into UTC Unix seconds.
+///
+/// Accepts:
+/// - RFC 3339 / ISO-8601 timestamps with explicit `Z` or `±HH:MM` offset
+///   (honoring the embedded offset, ignoring `default_offset_secs`).
+/// - Naive Google Sheets date-times interpreted in `default_offset_secs`
+///   (e.g., `+32400` for JST / `Asia/Tokyo`):
+///   - `M/D/YYYY H:MM[:SS[.frac]]` (US sheet locale, e.g. `12/6/2026 15:58:00`)
+///   - `YYYY/M/D H:MM[:SS[.frac]]` (Japanese sheet locale, e.g. `2026/12/6 15:58:00`)
+///   - `YYYY-M-D H:MM[:SS[.frac]]` (space-separated ISO date-time without offset)
+pub fn parse_sheet_timestamp_unix(raw: &str, default_offset_secs: i64) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(ts) = parse_utc_iso_unix(s) {
+        return Some(ts);
+    }
+
+    let mut parts = s.split_ascii_whitespace();
+    let date_part = parts.next()?;
+    let time_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let (year, month, day) = if date_part.contains('/') {
+        let mut d = date_part.split('/');
+        let a = d.next()?;
+        let b = d.next()?;
+        let c = d.next()?;
+        if d.next().is_some() {
+            return None;
+        }
+        if a.len() == 4 && (1..=2).contains(&b.len()) && (1..=2).contains(&c.len()) {
+            (
+                parse_ascii_u32(a.as_bytes())? as i64,
+                parse_ascii_u32(b.as_bytes())?,
+                parse_ascii_u32(c.as_bytes())?,
+            )
+        } else if c.len() == 4 && (1..=2).contains(&a.len()) && (1..=2).contains(&b.len()) {
+            (
+                parse_ascii_u32(c.as_bytes())? as i64,
+                parse_ascii_u32(a.as_bytes())?,
+                parse_ascii_u32(b.as_bytes())?,
+            )
+        } else {
+            return None;
+        }
+    } else if date_part.contains('-') {
+        let mut d = date_part.split('-');
+        let a = d.next()?;
+        let b = d.next()?;
+        let c = d.next()?;
+        if d.next().is_some() {
+            return None;
+        }
+        if a.len() != 4 || !(1..=2).contains(&b.len()) || !(1..=2).contains(&c.len()) {
+            return None;
+        }
+        (
+            parse_ascii_u32(a.as_bytes())? as i64,
+            parse_ascii_u32(b.as_bytes())?,
+            parse_ascii_u32(c.as_bytes())?,
+        )
+    } else {
+        return None;
+    };
+
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+
+    let mut t = time_part.split(':');
+    let hh_str = t.next()?;
+    let mm_str = t.next()?;
+    let ss_opt = t.next();
+    if t.next().is_some() {
+        return None;
+    }
+    if !(1..=2).contains(&hh_str.len()) || mm_str.len() != 2 {
+        return None;
+    }
+    let hour = parse_ascii_u32(hh_str.as_bytes())?;
+    let minute = parse_ascii_u32(mm_str.as_bytes())?;
+    let second = match ss_opt {
+        None => 0u32,
+        Some(ss_raw) => {
+            let ss_int = match ss_raw.split_once('.') {
+                Some((whole, frac)) => {
+                    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    whole
+                }
+                None => ss_raw,
+            };
+            if ss_int.len() != 2 {
+                return None;
+            }
+            parse_ascii_u32(ss_int.as_bytes())?
+        }
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?;
+    local_secs.checked_sub(default_offset_secs)
+}
+
 fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() {
         return None;

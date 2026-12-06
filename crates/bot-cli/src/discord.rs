@@ -2129,6 +2129,7 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
     );
     let profile_refresh = profile_refresh_interval();
     let mut last_profile_refresh = Instant::now();
+    let mut last_refuge_sync_seq = control.refuge_sync_seq();
     let mut match_thread: Option<std::thread::JoinHandle<()>> = None;
     let env_gateway_url = std::env::var("NC2000_DISCORD_GATEWAY_URL")
         .ok()
@@ -2210,6 +2211,12 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                         break 'conn;
                     }
                     last_sent_presence = Some(desired_presence);
+                }
+                let current_refuge_seq = control.refuge_sync_seq();
+                if current_refuge_seq != last_refuge_sync_seq {
+                    last_refuge_sync_seq = current_refuge_seq;
+                    last_profile_refresh = Instant::now();
+                    profile_sync.trigger_sync();
                 }
                 if last_profile_refresh.elapsed() >= profile_refresh {
                     last_profile_refresh = Instant::now();

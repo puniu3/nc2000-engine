@@ -729,6 +729,7 @@ fn worker_publishes_the_same_record_in_status_and_profile_and_updates_drain_pres
         Command::new(env!("CARGO_BIN_EXE_nc2000-bot"))
             .env_clear()
             .env("NC2000_DISABLE_AUTO_UPDATE", "1")
+            .env("NC2000_DISABLE_REFUGE_SYNC", "1")
             .env(
                 "NC2000_DISCORD_GATEWAY_URL",
                 format!("ws://{}", gateway.local_addr().unwrap()),
@@ -815,6 +816,112 @@ fn worker_publishes_the_same_record_in_status_and_profile_and_updates_drain_pres
     assert_presence(&read_opcode(&mut ws, 3), "idle", "アップデート準備中");
     worker.command("undrain");
     assert_presence(&read_opcode(&mut ws, 3), "online", "待機中");
+    worker.command("shutdown");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = worker.0.try_wait().unwrap() {
+            assert!(status.success(), "worker exited with {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn worker_refreshes_status_and_discord_when_a_refuge_snapshot_arrives_after_ready() {
+    let http = listener();
+    let gateway = listener();
+    let sheet = listener();
+    let dir = TempDir::new();
+    let logs = dir.path().join("logs");
+    record_match(&logs, "castle", "Opponent", "WIN");
+    let castle_path = logs.join("castle/matches.jsonl");
+    let castle_before = fs::read(&castle_path).unwrap();
+    let config = dir.path().join("bot.json");
+    fs::write(
+        &config,
+        json!({
+            "log_dir": logs,
+            "refuge_sheet_csv_url": format!("http://{}/export", sheet.local_addr().unwrap()),
+            "discord": {"token": TOKEN, "refuge_url": REFUGE},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut worker = Worker(
+        Command::new(env!("CARGO_BIN_EXE_nc2000-bot"))
+            .env_clear()
+            .env("NC2000_DISABLE_AUTO_UPDATE", "1")
+            .env("NC2000_REFUGE_SYNC_INITIAL_DELAY_SECS", "0")
+            .env("NC2000_PROFILE_REFRESH_SECS", "3600")
+            .env(
+                "NC2000_DISCORD_GATEWAY_URL",
+                format!("ws://{}", gateway.local_addr().unwrap()),
+            )
+            .env("NC2000_DISCORD_API_BASE", api_base(&http))
+            .arg("--internal-worker")
+            .arg("--config")
+            .arg(&config)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let download = next_request(&sheet);
+    assert_eq!(download.start.trim_end(), "GET /export HTTP/1.1");
+    let mut ws =
+        accept(next_connection(&gateway, TIMEOUT).expect("missing Gateway connection")).unwrap();
+    send(
+        &mut ws,
+        json!({"op": 10, "d": {"heartbeat_interval": 10000}}),
+    );
+    read_opcode(&mut ws, 2);
+    send(
+        &mut ws,
+        json!({"op": 0, "t": "READY", "s": 1, "d": {"user": {"id": BOT_ID}}}),
+    );
+    let mut baseline = None;
+    for _ in 0..3 {
+        let patch = next_request(&http);
+        let payload: Value = serde_json::from_slice(&patch.body).unwrap();
+        if payload.get("description").is_some() {
+            baseline = Some(patch.description());
+        }
+        patch.reply("200 OK", "", "{}");
+    }
+    assert!(baseline.unwrap().contains("1勝0敗"));
+
+    let csv = format!(
+        "\u{feff}Timestamp,winner,log\r\n{},PLAYER,\"line 1\r\nline 2\"",
+        utc_now_iso()
+    );
+    download.reply("200 OK", "Content-Type: text/csv\r\n", &csv);
+    let updated_profile = next_request(&http);
+    assert!(updated_profile.description().contains("1勝1敗"));
+    updated_profile.reply("200 OK", "", "{}");
+
+    let deadline = Instant::now() + TIMEOUT;
+    let status: Value = loop {
+        if let Ok(raw) = fs::read(logs.join("status.json")) {
+            let status: Value = serde_json::from_slice(&raw).unwrap();
+            if status["recent_7d_stats"]["losses"] == 1 {
+                break status;
+            }
+        }
+        assert!(Instant::now() < deadline, "status missed the Refuge update");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status["recent_7d_stats"]["label"], "1勝1敗");
+    assert_eq!(status["refuge_sync"]["row_count"], 1);
+    assert_eq!(
+        fs::read(logs.join("refuge/matches.csv")).unwrap(),
+        csv.as_bytes()
+    );
+    assert_eq!(fs::read(castle_path).unwrap(), castle_before);
     worker.command("shutdown");
     let deadline = Instant::now() + TIMEOUT;
     loop {

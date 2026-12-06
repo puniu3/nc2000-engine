@@ -54,6 +54,7 @@ pub struct AppConfig {
     pub config_path: PathBuf,
     pub base_dir: PathBuf,
     pub log_dir: PathBuf,
+    pub refuge_sheet_csv_url: Option<String>,
     pub discord: Option<DiscordConfig>,
 }
 
@@ -293,6 +294,14 @@ pub fn load_config(path: &Path) -> Result<AppConfig, String> {
     .unwrap_or_else(|| "./logs".to_string());
     let log_dir = resolve_rel(&base_dir, &log_dir_str);
 
+    // Optional Refuge Google Sheet CSV export URL override (default is built into the binary)
+    let disc_obj = root.get("discord").and_then(Value::as_object);
+    let refuge_sheet_csv_url = first_non_empty(&[
+        env_non_empty("NC2000_REFUGE_SHEET_CSV_URL"),
+        get_str(root, &["refuge_sheet_csv_url", "refugeSheetCsvUrl"]),
+        disc_obj.and_then(|o| get_str(o, &["refuge_sheet_csv_url", "refugeSheetCsvUrl"])),
+    ]);
+
     // Parse Discord section (supports nested `discord: { ... }` OR legacy flat `pbs-bot.config.json`)
     let discord = parse_discord_section(root, &base_dir);
 
@@ -300,6 +309,7 @@ pub fn load_config(path: &Path) -> Result<AppConfig, String> {
         config_path: abs_path,
         base_dir,
         log_dir,
+        refuge_sheet_csv_url,
         discord,
     })
 }

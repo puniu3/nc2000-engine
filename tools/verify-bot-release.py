@@ -697,8 +697,10 @@ def launch_supervisor(
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(exe.parent),
-        # Keep offline verification hermetic: never allow REST profile PATCHes to hit live Discord.
+        # Keep offline verification hermetic: never allow REST profile PATCHes or
+        # Refuge Google Sheet sync to hit live external services.
         "NC2000_DISCORD_API_BASE": "http://127.0.0.1:1/api/v10",
+        "NC2000_DISABLE_REFUGE_SYNC": "1",
     }
     env.update(env_extra)
     stderr_fp = open(stderr_path, "wb")

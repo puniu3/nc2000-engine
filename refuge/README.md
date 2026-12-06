@@ -42,6 +42,7 @@ python3 tools/build-refuge-data.py --check
 
 - **集計スプレッドシート（閲覧専用）**：`https://docs.google.com/spreadsheets/d/1PoqjqpuSWO95Cx5-pOz4RpYDjLRqF-GPNplhYxOUlWg/edit?usp=sharing`
 - **CSV エクスポート**：`https://docs.google.com/spreadsheets/d/1PoqjqpuSWO95Cx5-pOz4RpYDjLRqF-GPNplhYxOUlWg/export?format=csv`
+- **運用ホスト自動同期**：`nc2000-bot` が 1 日 1 回（24 時間ごと）上記 CSV を無加工のまま `<log_dir>/refuge/matches.csv` にスナップショット保存し（`<log_dir>/castle/` ログとは混ぜない）、直近 7 日の戦績集計（Discord プロフィール・`status.json`）に自動で合算します。
 - **ローカル集計・取得**：
 
 ```bash

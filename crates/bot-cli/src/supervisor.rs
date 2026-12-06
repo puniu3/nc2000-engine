@@ -28,6 +28,7 @@ use crate::assets::{
 use crate::config::{self, AppConfig, ConfigResolution};
 use crate::discord;
 use crate::logger::{create_unique_file, safe_eprintln, safe_println, write_text_atomic};
+use crate::refuge_sync;
 use crate::runtime::{
     install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
 };
@@ -869,6 +870,7 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
             prune_logs(&log_dir);
             let mut last_prune = Instant::now();
             loop {
+                let seen_refuge_seq = ctrl.refuge_sync_seq();
                 let recent_7d = collect_recent_human_stats(&log_dir, self_name.as_deref());
                 let status_val = json!({
                     "ts": utc_now_iso(),
@@ -881,6 +883,7 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                     "active_matches": ctrl.active_matches(),
                     "draining": ctrl.is_draining(),
                     "recent_7d_stats": recent_7d.to_json(),
+                    "refuge_sync": refuge_sync::read_sync_state_json(&log_dir),
                 });
                 let status_path = log_dir.join("status.json");
                 if let Ok(pretty) = serde_json::to_string_pretty(&status_val) {
@@ -890,11 +893,36 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                     prune_logs(&log_dir);
                     last_prune = Instant::now();
                 }
-                if !ctrl.sleep_interruptible(STATUS_HEARTBEAT_INTERVAL) {
-                    break;
+                let deadline = Instant::now() + STATUS_HEARTBEAT_INTERVAL;
+                while Instant::now() < deadline {
+                    if ctrl.is_shutdown() {
+                        return;
+                    }
+                    if ctrl.refuge_sync_seq() != seen_refuge_seq {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !ctrl.sleep_interruptible(rem.min(Duration::from_secs(1))) {
+                        return;
+                    }
                 }
             }
         }));
+    }
+
+    // Detached daily Refuge Google Sheet CSV snapshot sync thread (never blocks graceful shutdown
+    // or marks the worker unhealthy on transient network issues).
+    {
+        let log_dir = cfg.log_dir.clone();
+        let csv_url = refuge_sync::effective_sheet_csv_url(cfg.refuge_sheet_csv_url.as_deref());
+        let ctrl = control.clone();
+        let _ = std::thread::Builder::new()
+            .name("refuge-sheet-sync".to_string())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    refuge_sync::run_sync_loop(log_dir, csv_url, ctrl);
+                }));
+            });
     }
 
     // Discord + Castle service thread (panic-isolated with backoff)

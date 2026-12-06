@@ -39,6 +39,7 @@ impl Supervisor {
         let child = Command::new(exe)
             .env_clear()
             .env("NC2000_DISABLE_AUTO_UPDATE", "1")
+            .env("NC2000_DISABLE_REFUGE_SYNC", "1")
             // Closed loopback port fails immediately without DNS or external network traffic.
             .env("NC2000_DISCORD_GATEWAY_URL", "ws://127.0.0.1:1")
             .current_dir(exe.parent().unwrap())

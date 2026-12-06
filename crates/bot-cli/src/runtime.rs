@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -45,6 +45,7 @@ pub struct ServiceControl {
     discord_connected: Arc<AtomicBool>,
     discord_fatal: Arc<AtomicBool>,
     unhealthy: Arc<AtomicBool>,
+    refuge_sync_seq: Arc<AtomicU64>,
 }
 
 impl ServiceControl {
@@ -100,6 +101,15 @@ impl ServiceControl {
 
     pub fn is_unhealthy(&self) -> bool {
         self.unhealthy.load(Ordering::SeqCst)
+    }
+
+    /// Increment the Refuge snapshot revision counter when a new CSV snapshot lands on disk.
+    pub fn bump_refuge_sync_seq(&self) -> u64 {
+        self.refuge_sync_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn refuge_sync_seq(&self) -> u64 {
+        self.refuge_sync_seq.load(Ordering::SeqCst)
     }
 
     /// Increment active match count; decrements automatically when guard drops.

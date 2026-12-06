@@ -1,4 +1,5 @@
-//! Rolling 7-day human match record aggregation from plaintext Castle logs.
+//! Rolling 7-day human match record aggregation from plaintext Castle logs
+//! and the raw local Refuge (避難所) Google Sheet CSV snapshot.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -8,7 +9,10 @@ use std::path::Path;
 use castle_wire::norm_trainer_compare;
 use serde_json::{json, Value};
 
-use crate::assets::{parse_utc_iso_unix, utc_now_unix};
+use crate::assets::{parse_sheet_timestamp_unix, parse_utc_iso_unix, utc_now_unix};
+use crate::refuge_sync::{
+    for_each_refuge_csv_row, open_snapshot_reader, DEFAULT_REFUGE_SHEET_TZ_OFFSET_SECS,
+};
 
 pub const STATS_WINDOW_DAYS: u64 = 7;
 pub const STATS_WINDOW_SECS: i64 = (STATS_WINDOW_DAYS as i64) * 86_400;
@@ -53,13 +57,30 @@ impl RecentMatchStats {
     }
 }
 
-/// Aggregate decided human matches over the trailing 7 days across all policy versions.
+/// Aggregate decided human matches over the trailing 7 days across all policy versions,
+/// combining local Castle logs (`<log_dir>/castle/matches.jsonl*`) and the raw Refuge
+/// Google Sheet snapshot (`<log_dir>/refuge/matches.csv`) without mixing log files.
 pub fn collect_recent_human_stats(log_dir: &Path, self_name: Option<&str>) -> RecentMatchStats {
     collect_recent_human_stats_at(log_dir, utc_now_unix(), self_name)
 }
 
 /// Deterministic variant of [`collect_recent_human_stats`] with an explicit clock.
 pub fn collect_recent_human_stats_at(
+    log_dir: &Path,
+    now_unix: i64,
+    self_name: Option<&str>,
+) -> RecentMatchStats {
+    let castle = collect_castle_human_stats_at(log_dir, now_unix, self_name);
+    let refuge = collect_refuge_human_stats_at(log_dir, now_unix);
+    RecentMatchStats {
+        wins: castle.wins.saturating_add(refuge.wins),
+        losses: castle.losses.saturating_add(refuge.losses),
+        draws: castle.draws.saturating_add(refuge.draws),
+    }
+}
+
+/// Aggregate trailing 7-day human matches from `<log_dir>/castle/matches.jsonl*` only.
+pub fn collect_castle_human_stats_at(
     log_dir: &Path,
     now_unix: i64,
     self_name: Option<&str>,
@@ -154,6 +175,38 @@ pub fn collect_recent_human_stats_at(
             }
         }
     }
+
+    stats
+}
+
+/// Aggregate trailing 7-day human matches from `<log_dir>/refuge/matches.csv` only.
+pub fn collect_refuge_human_stats_at(log_dir: &Path, now_unix: i64) -> RecentMatchStats {
+    let Some(reader) = open_snapshot_reader(log_dir) else {
+        return RecentMatchStats::default();
+    };
+
+    let cutoff_min = now_unix.saturating_sub(STATS_WINDOW_SECS);
+    let cutoff_max = now_unix.saturating_add(MAX_FUTURE_SKEW_SECS);
+    let mut stats = RecentMatchStats::default();
+
+    let _ = for_each_refuge_csv_row(reader, |ts_raw, winner_raw| {
+        let Some(ts_unix) =
+            parse_sheet_timestamp_unix(ts_raw, DEFAULT_REFUGE_SHEET_TZ_OFFSET_SECS)
+        else {
+            return;
+        };
+        if ts_unix < cutoff_min || ts_unix > cutoff_max {
+            return;
+        }
+        let winner = winner_raw.trim();
+        if winner.eq_ignore_ascii_case("BOT") {
+            stats.wins += 1;
+        } else if winner.eq_ignore_ascii_case("PLAYER") {
+            stats.losses += 1;
+        } else if winner.eq_ignore_ascii_case("DRAW") {
+            stats.draws += 1;
+        }
+    });
 
     stats
 }

@@ -66,7 +66,8 @@ Inside the single binary, a lightweight **Parent Supervisor** manages the **Chil
 4. **Match-safe drain**: Replies "アップデート準備中です..." to Discord `@mention`s until any active Castle match completes (never drops a live game).
 5. **Atomic swap + `execv`**: Backs up current binary to `nc2000-bot.prev`, writes pending-update state, atomically renames candidate in place, and `execv`s in place (same PID; works seamlessly under `systemd`, `tmux`, or bare shell).
 6. **Automatic rollback & quarantine**: If the new binary fails to stay healthy for 60 seconds after restart, the supervisor automatically restores `nc2000-bot.prev`, quarantines the bad SHA-256 in `.nc2000-bot.state.json`, and re-execs the known-good binary.
-7. **Live external observability**: Sets Discord Bot Custom Status (`type: 4`) to `AlphaRed <short_policy> | 待機中 / 対戦中 / アップデート準備中` (with `online` / `dnd` / `idle` status indicators), diff-syncs the Bot Profile "About Me" (`PATCH /applications/@me`) to `AlphaRed <short_policy>(<short_sha>)`, rolling 7-day human match record (`直近7日の戦績`), and clickable Refuge URL, and SHA-256 diff-syncs the embedded AlphaRed pixel-art cap icon to both the Bot User Avatar (`PATCH /users/@me`) and Application Icon (`PATCH /applications/@me`) (persisted per bot user ID under `<log_dir>/discord-avatar-sync.json`).
+7. **Live external observability**: Sets Discord Bot Custom Status (`type: 4`) to `AlphaRed <short_policy> | 待機中 / 対戦中 / アップデート準備中` (with `online` / `dnd` / `idle` status indicators), diff-syncs the Bot Profile "About Me" (`PATCH /applications/@me`) to `AlphaRed <short_policy>(<short_sha>)`, rolling 7-day human match record (`直近7日の戦績`, combining local Castle logs and the daily Refuge Google Sheet snapshot), and clickable Refuge URL, and SHA-256 diff-syncs the embedded AlphaRed pixel-art cap icon to both the Bot User Avatar (`PATCH /users/@me`) and Application Icon (`PATCH /applications/@me`) (persisted per bot user ID under `<log_dir>/discord-avatar-sync.json`).
+8. **Daily Refuge snapshot sync**: Once every 24 hours, fetches the raw Refuge Google Sheet CSV export unchanged to `<log_dir>/refuge/matches.csv` (with separate sync metadata in `<log_dir>/refuge/sync-state.json`). Refuge rows are included when computing the rolling 7-day record without ever mixing or rewriting `<log_dir>/castle/` logs.
 
 ---
 
@@ -74,5 +75,6 @@ Inside the single binary, a lightweight **Parent Supervisor** manages the **Chil
 
 Logs are written in plaintext for full post-mortem reproducibility and automatically bounded so unattended operation never fills disk (30-day retention, 512 MiB cap, 20 MiB JSONL rotation):
 
-- `<log_dir>/status.json`: live version, git SHA, PID, Discord status, active matches, rolling 7-day human match stats (`recent_7d_stats`, refreshed every 60s).
+- `<log_dir>/status.json`: live version, git SHA, PID, Discord status, active matches, rolling 7-day human match stats (`recent_7d_stats`, combining Castle + Refuge, refreshed every 60s and immediately on Refuge snapshot updates), and `refuge_sync` state.
 - `<log_dir>/castle/decisions/<match_id>.jsonl`, `matches.jsonl`, `llog/<match_id>.html`, `anomalies.jsonl`, `html/*.html`.
+- `<log_dir>/refuge/matches.csv`: raw, unmodified daily snapshot of the Refuge Google Sheet CSV export (kept completely separate from `<log_dir>/castle/` and excluded from Castle log rotation/pruning); `<log_dir>/refuge/sync-state.json` records sync timestamps/SHA-256.
