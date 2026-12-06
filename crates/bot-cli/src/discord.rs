@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nc2000_bot::compiled_preview;
@@ -1682,9 +1682,10 @@ fn instant_to_unix_cooldown(until: Option<Instant>) -> Option<i64> {
     Some(utc_now_unix() + rem_secs)
 }
 
-fn avatar_inflight_registry() -> &'static Mutex<HashSet<(PathBuf, String)>> {
-    static REG: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashSet::new()))
+fn avatar_inflight_registry() -> &'static (Mutex<HashMap<(PathBuf, String), ServiceControl>>, Condvar) {
+    static REG: OnceLock<(Mutex<HashMap<(PathBuf, String), ServiceControl>>, Condvar)> =
+        OnceLock::new();
+    REG.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
 }
 
 fn avatar_inflight_key(log_dir: &Path, bot_user_id: &str) -> Option<(PathBuf, String)> {
@@ -1700,17 +1701,42 @@ struct SharedAvatarSlotGuard {
 }
 
 impl SharedAvatarSlotGuard {
-    fn try_acquire(log_dir: &Path, bot_user_id: &str) -> Option<Self> {
+    fn try_acquire(
+        log_dir: &Path,
+        bot_user_id: &str,
+        control: &ServiceControl,
+    ) -> Option<Self> {
         let Some(key) = avatar_inflight_key(log_dir, bot_user_id) else {
             return Some(Self { key: None });
         };
-        let mut reg = avatar_inflight_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if reg.insert(key.clone()) {
-            Some(Self { key: Some(key) })
-        } else {
-            None
+        let (lock, cvar) = avatar_inflight_registry();
+        let mut reg = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_millis(2_000);
+        loop {
+            if control.is_shutdown() {
+                return None;
+            }
+            match reg.get(&key) {
+                None => {
+                    reg.insert(key.clone(), control.clone());
+                    return Some(Self { key: Some(key) });
+                }
+                // If the current holder is already shutting down (e.g. controller
+                // restart/handover), wait briefly for its teardown to release the slot.
+                Some(holder) if holder.is_shutdown() => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    let wait = (deadline - now).min(Duration::from_millis(50));
+                    let (guard, _) = cvar
+                        .wait_timeout(reg, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    reg = guard;
+                }
+                // Active concurrent sync for the same (log_dir, bot_user_id): skip duplicate.
+                Some(_) => return None,
+            }
         }
     }
 }
@@ -1718,10 +1744,10 @@ impl SharedAvatarSlotGuard {
 impl Drop for SharedAvatarSlotGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let mut reg = avatar_inflight_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let (lock, cvar) = avatar_inflight_registry();
+            let mut reg = lock.lock().unwrap_or_else(|e| e.into_inner());
             reg.remove(&key);
+            cvar.notify_all();
         }
     }
 }
@@ -1874,7 +1900,8 @@ impl AvatarSyncController {
             if !avatar_due && !app_icon_due && !state_dirty {
                 return;
             }
-            let Some(slot) = SharedAvatarSlotGuard::try_acquire(&self.log_dir, uid) else {
+            let Some(slot) = SharedAvatarSlotGuard::try_acquire(&self.log_dir, uid, &self.control)
+            else {
                 return;
             };
             st.in_flight = true;
@@ -2023,7 +2050,7 @@ impl AvatarSyncController {
             match next_uid {
                 Some(uid) => {
                     drop(_slot);
-                    match SharedAvatarSlotGuard::try_acquire(&self.log_dir, &uid) {
+                    match SharedAvatarSlotGuard::try_acquire(&self.log_dir, &uid, &self.control) {
                         Some(next_slot) => {
                             _slot = next_slot;
                             current_uid = uid;
