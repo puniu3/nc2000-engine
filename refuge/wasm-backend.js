@@ -23,6 +23,64 @@
   const MAX_REMATCH_LOG_LINES = 800;
   const MAX_REMATCH_ENTRY_CHARS = 65536;
 
+  // Anonymous match-result + PS protocol log collection via Google Forms.
+  // Contains zero personal data (no trainer name or nicknames; protocol log uses P1/P2 + species IDs).
+  const MATCH_LOG_FORM = {
+    url: "https://docs.google.com/forms/d/e/1FAIpQLSenFHoIT8wglLQyoFjRYdu0Oc3h1d3rmnGujaNJ0MZwmlUTkg/formResponse",
+    fields: {
+      winner: "entry.1217650500",
+      turn: "entry.1188634987",
+      log: "entry.2005065330",
+    },
+    allowedHost: "puniu3.github.io",
+    maxLogChars: 28000,
+    maxKeepaliveBytes: 60000,
+  };
+
+  function normalizeMatchWinner(raw) {
+    if (raw === "BOT" || raw === "PLAYER" || raw === "DRAW") return raw;
+    return "DRAW";
+  }
+
+  function buildMatchLogText(snap, protocolLog) {
+    const epoch = snap && snap.policyEpoch !== undefined ? String(snap.policyEpoch) : "";
+    const rematch = snap && snap.rematchActive ? 1 : 0;
+    const header = `# policyEpoch=${epoch} rematch=${rematch}`;
+    const body = Array.isArray(protocolLog) && protocolLog.length > 0 ? protocolLog.join("\n") : "";
+    const full = body ? `${header}\n${body}` : header;
+    if (full.length <= MATCH_LOG_FORM.maxLogChars) return full;
+    const suffix = "\n...[truncated]";
+    return full.slice(0, MATCH_LOG_FORM.maxLogChars - suffix.length) + suffix;
+  }
+
+  function reportFinishedMatch(snap, protocolLog) {
+    try {
+      if (!snap || snap.phase !== "FINISHED") return false;
+      if (typeof location === "undefined" || location.hostname !== MATCH_LOG_FORM.allowedHost) {
+        return false;
+      }
+      if (typeof fetch !== "function" || typeof URLSearchParams !== "function") {
+        return false;
+      }
+      const params = new URLSearchParams();
+      params.set(MATCH_LOG_FORM.fields.winner, normalizeMatchWinner(snap.winner));
+      params.set(MATCH_LOG_FORM.fields.turn, String(Math.max(0, Math.floor(Number(snap.turn) || 0))));
+      params.set(MATCH_LOG_FORM.fields.log, buildMatchLogText(snap, protocolLog));
+      const opts = {
+        method: "POST",
+        mode: "no-cors",
+        body: params,
+      };
+      if (params.toString().length <= MATCH_LOG_FORM.maxKeepaliveBytes) {
+        opts.keepalive = true;
+      }
+      Promise.resolve(fetch(MATCH_LOG_FORM.url, opts)).catch(() => {});
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function normPlayerKey(name) {
     return "p:" + (String(name || "").trim() || "__default__");
   }
@@ -393,6 +451,7 @@
 
     let currentSnap = res.snapshot;
     let cachedFinalTurnLogs = null;
+    let matchReported = false;
     let closed = false;
 
     return {
@@ -420,6 +479,10 @@
         cachedFinalTurnLogs = null;
         if (out.protocolLog) {
           saveRematchLog(playerName, out.protocolLog);
+        }
+        if (currentSnap && currentSnap.phase === "FINISHED" && !matchReported) {
+          matchReported = true;
+          reportFinishedMatch(currentSnap, out.protocolLog);
         }
         console.info(
           `[refuge] turn=${currentSnap.turn} thinkMs=${out.thinkMs} ponderedIters=${out.ponderedIters || 0} rematchActive=${Boolean(currentSnap.rematchActive)}`
