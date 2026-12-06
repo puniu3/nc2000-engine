@@ -3,13 +3,13 @@
 //! Replaces the Node.js `pbs-discord-bot.thin.js` adapter completely: zero Node.js,
 //! zero `npm install ws`, zero subprocess NDJSON contract drift.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::cell::Cell;
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nc2000_bot::compiled_preview;
@@ -19,12 +19,12 @@ use tungstenite::{connect, Message, WebSocket};
 use url::Url;
 
 use crate::assets::{
-    os_entropy_u64, short_git_sha, short_policy_label, utc_now_iso, BINARY_VERSION,
-    BOT_DISPLAY_NAME,
+    bot_avatar_data_uri, bot_avatar_sha256, os_entropy_u64, sha256_hex, short_git_sha,
+    short_policy_label, utc_now_iso, utc_now_unix, BINARY_VERSION, BOT_DISPLAY_NAME,
 };
 use crate::castle::{self, resolve_room_url, url_with_action, CastleArgs};
 use crate::config::DiscordConfig;
-use crate::logger::safe_eprintln;
+use crate::logger::{safe_eprintln, write_text_atomic};
 use crate::runtime::ServiceControl;
 use crate::stats::{collect_recent_human_stats, RecentMatchStats};
 
@@ -1064,6 +1064,10 @@ impl BusyNoticeTracker {
 }
 
 const DISCORD_PROFILE_COOLDOWN_MAX_MS: u64 = 300_000;
+const DISCORD_AVATAR_COOLDOWN_MAX_MS: u64 = 3_600_000;
+/// Persisted state file under `log_dir` recording the last synced avatar/app-icon SHA-256
+/// per bot user ID so restarts and reconnects never spam rate-limited `PATCH /users/@me`.
+pub const DISCORD_AVATAR_SYNC_STATE_FILE: &str = "discord-avatar-sync.json";
 
 fn parse_retry_after_ms_clamped(text: &str, hdr_retry: Option<&str>, max_ms: u64) -> u64 {
     let mut parsed_sec: Option<f64> = None;
@@ -1097,26 +1101,101 @@ fn parse_retry_after_ms_clamped(text: &str, hdr_retry: Option<&str>, max_ms: u64
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProfilePatchOutcome {
     Ok,
-    RateLimited(Duration),
+    RateLimited { wait: Duration, global: bool },
     Failed,
 }
 
-fn patch_application_description_inner(
+#[derive(Default)]
+struct DiscordRateLimitRegistry {
+    global_until: HashMap<String, Instant>,
+    route_until: HashMap<(String, String), Instant>,
+}
+
+fn rate_limit_registry() -> &'static Mutex<DiscordRateLimitRegistry> {
+    static REG: OnceLock<Mutex<DiscordRateLimitRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(DiscordRateLimitRegistry::default()))
+}
+
+fn rate_limit_scope_key(api_base: &str, token: &str) -> String {
+    let base = api_base.trim().trim_end_matches('/');
+    let token_hash = sha256_hex(token.as_bytes());
+    format!("{base}|{token_hash}")
+}
+
+fn record_rate_limit_cooldown(
     api_base: &str,
     token: &str,
-    description: &str,
+    path: &str,
+    wait: Duration,
+    global: bool,
+) {
+    let until = Instant::now() + wait;
+    let scope = rate_limit_scope_key(api_base, token);
+    let mut reg = rate_limit_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if global {
+        let entry = reg.global_until.entry(scope).or_insert(until);
+        if until > *entry {
+            *entry = until;
+        }
+    } else {
+        let entry = reg
+            .route_until
+            .entry((scope, path.to_string()))
+            .or_insert(until);
+        if until > *entry {
+            *entry = until;
+        }
+    }
+}
+
+fn shared_cooldown_until(api_base: &str, token: &str, path: &str) -> Option<Instant> {
+    let now = Instant::now();
+    let scope = rate_limit_scope_key(api_base, token);
+    let reg = rate_limit_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let g = reg.global_until.get(&scope).copied().filter(|&t| t > now);
+    let r = reg
+        .route_until
+        .get(&(scope, path.to_string()))
+        .copied()
+        .filter(|&t| t > now);
+    match (g, r) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn is_global_rate_limit(text: &str, hdr_global: Option<&str>, hdr_scope: Option<&str>) -> bool {
+    if hdr_global.is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) {
+        return true;
+    }
+    if hdr_scope.is_some_and(|v| v.trim().eq_ignore_ascii_case("global")) {
+        return true;
+    }
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("global").and_then(Value::as_bool))
+        == Some(true)
+}
+
+fn patch_discord_json_inner(
+    api_base: &str,
+    path: &str,
+    token: &str,
+    payload: &str,
+    label: &str,
+    cooldown_max_ms: u64,
     control: &ServiceControl,
 ) -> ProfilePatchOutcome {
-    if token.is_empty() || description.is_empty() {
+    if token.is_empty() || payload.is_empty() {
         return ProfilePatchOutcome::Failed;
     }
     let base = api_base.trim().trim_end_matches('/');
     if base.is_empty() {
         return ProfilePatchOutcome::Failed;
     }
-    let url = format!("{base}/applications/@me");
+    let url = format!("{base}{path}");
     let ua = format!("nc2000-bot (https://github.com/puniu3/nc2000-engine, {BINARY_VERSION})");
-    let payload = json!({ "description": description }).to_string();
     // Disable redirects so a 3xx redirect (e.g. 302 -> GET login page -> 200)
     // can never falsely acknowledge a PATCH.
     let agent = ureq::AgentBuilder::new()
@@ -1134,43 +1213,52 @@ fn patch_application_description_inner(
             .set("Content-Type", "application/json")
             .set("User-Agent", &ua);
 
-        match req.send_string(&payload) {
+        match req.send_string(payload) {
             Ok(resp) => {
                 let status = resp.status();
                 if (200..300).contains(&status) {
                     return ProfilePatchOutcome::Ok;
                 }
-                log_line(&format!("profile PATCH unexpected status {status}"));
+                log_line(&format!("{label} unexpected status {status}"));
                 return ProfilePatchOutcome::Failed;
             }
             Err(ureq::Error::Status(status, resp)) => {
                 let hdr_retry = resp.header("retry-after").map(str::to_string);
+                let hdr_global = resp.header("x-ratelimit-global").map(str::to_string);
+                let hdr_scope = resp.header("x-ratelimit-scope").map(str::to_string);
                 let text = resp.into_string().unwrap_or_default();
                 if status == 429 {
                     let wait_ms = parse_retry_after_ms_clamped(
                         &text,
                         hdr_retry.as_deref(),
-                        DISCORD_PROFILE_COOLDOWN_MAX_MS,
+                        cooldown_max_ms,
+                    );
+                    let global = is_global_rate_limit(
+                        &text,
+                        hdr_global.as_deref(),
+                        hdr_scope.as_deref(),
                     );
                     if attempt < DISCORD_PROFILE_MAX_ATTEMPTS
                         && wait_ms <= DISCORD_PROFILE_RETRY_CAP_MS
                     {
                         log_line(&format!(
-                            "profile PATCH 429; retrying in {wait_ms}ms (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS})"
+                            "{label} 429; retrying in {wait_ms}ms (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS})"
                         ));
                         if control.sleep_interruptible(Duration::from_millis(wait_ms)) {
                             continue;
                         }
                         return ProfilePatchOutcome::Failed;
                     }
+                    let wait = Duration::from_millis(wait_ms);
+                    record_rate_limit_cooldown(base, token, path, wait, global);
                     log_line(&format!(
-                        "profile PATCH 429; honoring cooldown of {wait_ms}ms"
+                        "{label} 429 (global={global}); honoring cooldown of {wait_ms}ms"
                     ));
-                    return ProfilePatchOutcome::RateLimited(Duration::from_millis(wait_ms));
+                    return ProfilePatchOutcome::RateLimited { wait, global };
                 }
                 if status >= 500 && attempt < DISCORD_PROFILE_MAX_ATTEMPTS {
                     log_line(&format!(
-                        "profile PATCH {status}; retrying (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS})"
+                        "{label} {status}; retrying (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS})"
                     ));
                     if control.sleep_interruptible(Duration::from_millis(500)) {
                         continue;
@@ -1178,12 +1266,12 @@ fn patch_application_description_inner(
                     return ProfilePatchOutcome::Failed;
                 }
                 let snippet: String = text.chars().take(160).collect();
-                log_line(&format!("profile PATCH failed ({status}): {snippet}"));
+                log_line(&format!("{label} failed ({status}): {snippet}"));
                 return ProfilePatchOutcome::Failed;
             }
             Err(ureq::Error::Transport(err)) => {
                 log_line(&format!(
-                    "profile PATCH transport error (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS}): {err}"
+                    "{label} transport error (attempt {attempt}/{DISCORD_PROFILE_MAX_ATTEMPTS}): {err}"
                 ));
                 if attempt < DISCORD_PROFILE_MAX_ATTEMPTS
                     && control.sleep_interruptible(Duration::from_millis(500))
@@ -1197,6 +1285,71 @@ fn patch_application_description_inner(
     ProfilePatchOutcome::Failed
 }
 
+fn patch_application_description_inner(
+    api_base: &str,
+    token: &str,
+    description: &str,
+    control: &ServiceControl,
+) -> ProfilePatchOutcome {
+    if description.is_empty() {
+        return ProfilePatchOutcome::Failed;
+    }
+    let payload = json!({ "description": description }).to_string();
+    patch_discord_json_inner(
+        api_base,
+        "/applications/@me",
+        token,
+        &payload,
+        "profile PATCH",
+        DISCORD_PROFILE_COOLDOWN_MAX_MS,
+        control,
+    )
+}
+
+fn patch_user_avatar_inner(
+    api_base: &str,
+    token: &str,
+    avatar_data_uri: &str,
+    control: &ServiceControl,
+) -> ProfilePatchOutcome {
+    let uri = avatar_data_uri.trim();
+    if !uri.starts_with("data:image/") {
+        return ProfilePatchOutcome::Failed;
+    }
+    let payload = json!({ "avatar": uri }).to_string();
+    patch_discord_json_inner(
+        api_base,
+        "/users/@me",
+        token,
+        &payload,
+        "avatar PATCH",
+        DISCORD_AVATAR_COOLDOWN_MAX_MS,
+        control,
+    )
+}
+
+fn patch_application_icon_inner(
+    api_base: &str,
+    token: &str,
+    icon_data_uri: &str,
+    control: &ServiceControl,
+) -> ProfilePatchOutcome {
+    let uri = icon_data_uri.trim();
+    if !uri.starts_with("data:image/") {
+        return ProfilePatchOutcome::Failed;
+    }
+    let payload = json!({ "icon": uri }).to_string();
+    patch_discord_json_inner(
+        api_base,
+        "/applications/@me",
+        token,
+        &payload,
+        "app icon PATCH",
+        DISCORD_AVATAR_COOLDOWN_MAX_MS,
+        control,
+    )
+}
+
 /// Best-effort `PATCH /applications/@me` to update the bot's Profile "About Me"
 /// (`description`). Never panics; respects shutdown, disables redirects, and
 /// bounds inline retries.
@@ -1208,6 +1361,33 @@ pub fn patch_application_description_at(
 ) -> bool {
     matches!(
         patch_application_description_inner(api_base, token, description, control),
+        ProfilePatchOutcome::Ok
+    )
+}
+
+/// Best-effort `PATCH /users/@me` to update the bot user's avatar shown in Discord
+/// channels and member lists.
+pub fn patch_user_avatar_at(
+    api_base: &str,
+    token: &str,
+    avatar_data_uri: &str,
+    control: &ServiceControl,
+) -> bool {
+    matches!(
+        patch_user_avatar_inner(api_base, token, avatar_data_uri, control),
+        ProfilePatchOutcome::Ok
+    )
+}
+
+/// Best-effort `PATCH /applications/@me` to update the Discord application icon.
+pub fn patch_application_icon_at(
+    api_base: &str,
+    token: &str,
+    icon_data_uri: &str,
+    control: &ServiceControl,
+) -> bool {
+    matches!(
+        patch_application_icon_inner(api_base, token, icon_data_uri, control),
         ProfilePatchOutcome::Ok
     )
 }
@@ -1332,10 +1512,12 @@ impl ProfileSyncController {
 
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st
+                let active_cooldown = st
                     .cooldown_until
                     .is_some_and(|until| Instant::now() < until)
-                {
+                    || shared_cooldown_until(&self.api_base, &self.token, "/applications/@me")
+                        .is_some();
+                if active_cooldown {
                     st.dirty = false;
                     st.in_flight = false;
                     break;
@@ -1363,7 +1545,7 @@ impl ProfileSyncController {
                     st.last_synced = Some(desc);
                     st.cooldown_until = None;
                 }
-                ProfilePatchOutcome::RateLimited(wait) => {
+                ProfilePatchOutcome::RateLimited { wait, .. } => {
                     st.cooldown_until = Some(Instant::now() + wait);
                     st.dirty = false;
                     st.in_flight = false;
@@ -1377,6 +1559,484 @@ impl ProfileSyncController {
             }
             st.in_flight = false;
             break;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct BotAvatarSyncEntry {
+    #[serde(default)]
+    avatar_sha256: String,
+    #[serde(default)]
+    app_icon_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar_cooldown_until_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_icon_cooldown_until_unix: Option<i64>,
+    #[serde(default)]
+    updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct PersistedAvatarSync {
+    #[serde(default)]
+    bot_user_id: String,
+    #[serde(default)]
+    avatar_sha256: String,
+    #[serde(default)]
+    app_icon_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar_cooldown_until_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_icon_cooldown_until_unix: Option<i64>,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bots: BTreeMap<String, BotAvatarSyncEntry>,
+}
+
+fn load_persisted_avatar_sync_file(log_dir: &Path) -> Option<PersistedAvatarSync> {
+    if log_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(log_dir.join(DISCORD_AVATAR_SYNC_STATE_FILE)).ok()?;
+    serde_json::from_str::<PersistedAvatarSync>(&raw).ok()
+}
+
+fn load_persisted_avatar_sync_for_bot(log_dir: &Path, bot_user_id: &str) -> Option<BotAvatarSyncEntry> {
+    let file = load_persisted_avatar_sync_file(log_dir)?;
+    if let Some(entry) = file.bots.get(bot_user_id) {
+        return Some(entry.clone());
+    }
+    if file.bot_user_id == bot_user_id {
+        return Some(BotAvatarSyncEntry {
+            avatar_sha256: file.avatar_sha256,
+            app_icon_sha256: file.app_icon_sha256,
+            avatar_cooldown_until_unix: file.avatar_cooldown_until_unix,
+            app_icon_cooldown_until_unix: file.app_icon_cooldown_until_unix,
+            updated_at: file.updated_at,
+        });
+    }
+    None
+}
+
+fn save_persisted_avatar_sync_for_bot(
+    log_dir: &Path,
+    bot_user_id: &str,
+    entry: &BotAvatarSyncEntry,
+) -> bool {
+    if log_dir.as_os_str().is_empty() {
+        return true;
+    }
+    let mut file = load_persisted_avatar_sync_file(log_dir).unwrap_or_default();
+    // Preserve any legacy top-level single-bot record in `bots` before updating top-level fields.
+    if !file.bot_user_id.is_empty() && !file.bots.contains_key(&file.bot_user_id) {
+        file.bots.insert(
+            file.bot_user_id.clone(),
+            BotAvatarSyncEntry {
+                avatar_sha256: file.avatar_sha256.clone(),
+                app_icon_sha256: file.app_icon_sha256.clone(),
+                avatar_cooldown_until_unix: file.avatar_cooldown_until_unix,
+                app_icon_cooldown_until_unix: file.app_icon_cooldown_until_unix,
+                updated_at: file.updated_at.clone(),
+            },
+        );
+    }
+    file.bots.insert(bot_user_id.to_string(), entry.clone());
+    file.bot_user_id = bot_user_id.to_string();
+    file.avatar_sha256 = entry.avatar_sha256.clone();
+    file.app_icon_sha256 = entry.app_icon_sha256.clone();
+    file.avatar_cooldown_until_unix = entry.avatar_cooldown_until_unix;
+    file.app_icon_cooldown_until_unix = entry.app_icon_cooldown_until_unix;
+    file.updated_at = entry.updated_at.clone();
+
+    let Ok(text) = serde_json::to_string_pretty(&file) else {
+        return false;
+    };
+    write_text_atomic(
+        &log_dir.join(DISCORD_AVATAR_SYNC_STATE_FILE),
+        &format!("{text}\n"),
+    )
+    .is_ok()
+}
+
+fn unix_cooldown_to_instant(until_unix: Option<i64>) -> Option<Instant> {
+    let until = until_unix?;
+    let now_unix = utc_now_unix();
+    if until <= now_unix {
+        return None;
+    }
+    let max_secs = (DISCORD_AVATAR_COOLDOWN_MAX_MS / 1000) as i64;
+    let remaining = (until - now_unix).clamp(1, max_secs) as u64;
+    Some(Instant::now() + Duration::from_secs(remaining))
+}
+
+fn instant_to_unix_cooldown(until: Option<Instant>) -> Option<i64> {
+    let target = until?;
+    let now = Instant::now();
+    if target <= now {
+        return None;
+    }
+    let rem_ms = target.saturating_duration_since(now).as_millis() as u64;
+    let rem_secs = rem_ms.div_ceil(1000).clamp(1, DISCORD_AVATAR_COOLDOWN_MAX_MS / 1000) as i64;
+    Some(utc_now_unix() + rem_secs)
+}
+
+fn avatar_inflight_registry() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    static REG: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn avatar_inflight_key(log_dir: &Path, bot_user_id: &str) -> Option<(PathBuf, String)> {
+    if log_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let norm = std::fs::canonicalize(log_dir).unwrap_or_else(|_| log_dir.to_path_buf());
+    Some((norm, bot_user_id.to_string()))
+}
+
+struct SharedAvatarSlotGuard {
+    key: Option<(PathBuf, String)>,
+}
+
+impl SharedAvatarSlotGuard {
+    fn try_acquire(log_dir: &Path, bot_user_id: &str) -> Option<Self> {
+        let Some(key) = avatar_inflight_key(log_dir, bot_user_id) else {
+            return Some(Self { key: None });
+        };
+        let mut reg = avatar_inflight_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if reg.insert(key.clone()) {
+            Some(Self { key: Some(key) })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for SharedAvatarSlotGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut reg = avatar_inflight_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.remove(&key);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AvatarSyncState {
+    hydrated_bot_user_id: Option<String>,
+    synced_avatar_sha: Option<String>,
+    synced_app_icon_sha: Option<String>,
+    avatar_cooldown_until: Option<Instant>,
+    app_icon_cooldown_until: Option<Instant>,
+    state_dirty: bool,
+    in_flight: bool,
+    pending_bot_user_id: Option<String>,
+}
+
+/// Non-blocking, single-flight, persisted-SHA256 diff-guarded controller for syncing
+/// the embedded AlphaRed icon to both the Discord Bot User (`PATCH /users/@me` `avatar`)
+/// and Discord Application (`PATCH /applications/@me` `icon`).
+///
+/// Persists the last successfully synced SHA-256 and active cooldowns per `bot_user_id`
+/// under `log_dir` so restarts, reconnects, and periodic refreshes never hit Discord's
+/// strict avatar rate limits once synced.
+#[derive(Clone)]
+pub struct AvatarSyncController {
+    api_base: String,
+    token: String,
+    log_dir: PathBuf,
+    avatar_sha256: String,
+    avatar_data_uri: String,
+    control: ServiceControl,
+    state: Arc<Mutex<AvatarSyncState>>,
+}
+
+impl AvatarSyncController {
+    pub fn new(token: String, log_dir: PathBuf, control: ServiceControl) -> Self {
+        Self::with_api_base(
+            discord_api_base(),
+            token,
+            log_dir,
+            bot_avatar_sha256().to_string(),
+            bot_avatar_data_uri().to_string(),
+            control,
+        )
+    }
+
+    pub fn with_api_base(
+        api_base: String,
+        token: String,
+        log_dir: PathBuf,
+        avatar_sha256: String,
+        avatar_data_uri: String,
+        control: ServiceControl,
+    ) -> Self {
+        Self {
+            api_base,
+            token,
+            log_dir,
+            avatar_sha256,
+            avatar_data_uri,
+            control,
+            state: Arc::new(Mutex::new(AvatarSyncState::default())),
+        }
+    }
+
+    fn hydrate_for_user(&self, st: &mut AvatarSyncState, bot_user_id: &str) {
+        let switched_user = st.hydrated_bot_user_id.as_deref() != Some(bot_user_id);
+        if switched_user {
+            st.hydrated_bot_user_id = Some(bot_user_id.to_string());
+            st.synced_avatar_sha = None;
+            st.synced_app_icon_sha = None;
+            st.avatar_cooldown_until = None;
+            st.app_icon_cooldown_until = None;
+            st.state_dirty = false;
+        }
+        if let Some(persisted) = load_persisted_avatar_sync_for_bot(&self.log_dir, bot_user_id) {
+            if st.synced_avatar_sha.is_none() && !persisted.avatar_sha256.is_empty() {
+                st.synced_avatar_sha = Some(persisted.avatar_sha256);
+            }
+            if st.synced_app_icon_sha.is_none() && !persisted.app_icon_sha256.is_empty() {
+                st.synced_app_icon_sha = Some(persisted.app_icon_sha256);
+            }
+            if let Some(until) = unix_cooldown_to_instant(persisted.avatar_cooldown_until_unix) {
+                st.avatar_cooldown_until = Some(match st.avatar_cooldown_until {
+                    Some(cur) => cur.max(until),
+                    None => until,
+                });
+            }
+            if let Some(until) = unix_cooldown_to_instant(persisted.app_icon_cooldown_until_unix) {
+                st.app_icon_cooldown_until = Some(match st.app_icon_cooldown_until {
+                    Some(cur) => cur.max(until),
+                    None => until,
+                });
+            }
+        }
+    }
+
+    fn effective_avatar_cooldown(&self, st: &AvatarSyncState) -> Option<Instant> {
+        let now = Instant::now();
+        let local = st.avatar_cooldown_until.filter(|&t| t > now);
+        let shared = shared_cooldown_until(&self.api_base, &self.token, "/users/@me");
+        match (local, shared) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn effective_app_icon_cooldown(&self, st: &AvatarSyncState) -> Option<Instant> {
+        let now = Instant::now();
+        let local = st.app_icon_cooldown_until.filter(|&t| t > now);
+        let shared = shared_cooldown_until(&self.api_base, &self.token, "/applications/@me");
+        match (local, shared) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn pending_work(&self, st: &AvatarSyncState) -> (bool, bool, bool) {
+        let avatar_due = st.synced_avatar_sha.as_deref() != Some(self.avatar_sha256.as_str())
+            && self.effective_avatar_cooldown(st).is_none();
+        let app_icon_due = st.synced_app_icon_sha.as_deref() != Some(self.avatar_sha256.as_str())
+            && self.effective_app_icon_cooldown(st).is_none();
+        (avatar_due, app_icon_due, st.state_dirty)
+    }
+
+    /// Trigger an asynchronous best-effort sync of the bot avatar & application icon
+    /// for `bot_user_id`. No-op if already synced for this SHA-256 and bot user, or if
+    /// shutting down / rate-limited / already in flight for the same `(log_dir, bot_user_id)`.
+    pub fn trigger_sync(&self, bot_user_id: &str) {
+        let uid = bot_user_id.trim();
+        if self.token.is_empty()
+            || self.control.is_shutdown()
+            || !is_valid_discord_snowflake(uid)
+            || self.avatar_sha256.is_empty()
+            || !self.avatar_data_uri.trim().starts_with("data:image/")
+        {
+            return;
+        }
+
+        let shared_slot = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.in_flight {
+                st.pending_bot_user_id = Some(uid.to_string());
+                return;
+            }
+            self.hydrate_for_user(&mut st, uid);
+            let (avatar_due, app_icon_due, state_dirty) = self.pending_work(&st);
+            if !avatar_due && !app_icon_due && !state_dirty {
+                return;
+            }
+            let Some(slot) = SharedAvatarSlotGuard::try_acquire(&self.log_dir, uid) else {
+                return;
+            };
+            st.in_flight = true;
+            st.pending_bot_user_id = None;
+            slot
+        };
+
+        let this = self.clone();
+        let initial_uid = uid.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("discord-avatar-sync".to_string())
+            .spawn(move || {
+                struct InFlightReset(Arc<Mutex<AvatarSyncState>>);
+                impl Drop for InFlightReset {
+                    fn drop(&mut self) {
+                        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = false;
+                    }
+                }
+                let _reset = InFlightReset(Arc::clone(&this.state));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.run_sync_loop(initial_uid, shared_slot);
+                }));
+            });
+
+        if spawned.is_err() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = false;
+            log_line("avatar PATCH thread spawn failed; skipping");
+        }
+    }
+
+    fn persist_state_locked(&self, st: &mut AvatarSyncState, bot_user_id: &str) {
+        let entry = BotAvatarSyncEntry {
+            avatar_sha256: st.synced_avatar_sha.clone().unwrap_or_default(),
+            app_icon_sha256: st.synced_app_icon_sha.clone().unwrap_or_default(),
+            avatar_cooldown_until_unix: instant_to_unix_cooldown(st.avatar_cooldown_until),
+            app_icon_cooldown_until_unix: instant_to_unix_cooldown(st.app_icon_cooldown_until),
+            updated_at: utc_now_iso(),
+        };
+        if save_persisted_avatar_sync_for_bot(&self.log_dir, bot_user_id, &entry) {
+            st.state_dirty = false;
+        } else {
+            st.state_dirty = true;
+        }
+    }
+
+    fn run_sync_loop(&self, mut current_uid: String, mut _slot: SharedAvatarSlotGuard) {
+        loop {
+            if self.control.is_shutdown() {
+                break;
+            }
+            let avatar_due = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.hydrate_for_user(&mut st, &current_uid);
+                let (a_due, _, _) = self.pending_work(&st);
+                a_due
+            };
+
+            if avatar_due && !self.control.is_shutdown() {
+                let outcome = patch_user_avatar_inner(
+                    &self.api_base,
+                    &self.token,
+                    &self.avatar_data_uri,
+                    &self.control,
+                );
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    ProfilePatchOutcome::Ok => {
+                        st.synced_avatar_sha = Some(self.avatar_sha256.clone());
+                        st.avatar_cooldown_until = None;
+                        self.persist_state_locked(&mut st, &current_uid);
+                        let short_sha: String = self.avatar_sha256.chars().take(12).collect();
+                        log_line(&format!(
+                            "synced Discord bot avatar (user={current_uid} sha={short_sha})"
+                        ));
+                    }
+                    ProfilePatchOutcome::RateLimited { wait, global } => {
+                        let until = Instant::now() + wait;
+                        st.avatar_cooldown_until = Some(until);
+                        if global {
+                            st.app_icon_cooldown_until = Some(until);
+                        }
+                        self.persist_state_locked(&mut st, &current_uid);
+                    }
+                    ProfilePatchOutcome::Failed => {}
+                }
+            }
+
+            // Re-evaluate app_icon_due AFTER avatar_due so any global 429 or concurrent
+            // `/applications/@me` cooldown from ProfileSyncController is honored immediately.
+            let app_icon_due = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, i_due, _) = self.pending_work(&st);
+                i_due
+            };
+
+            if app_icon_due && !self.control.is_shutdown() {
+                let outcome = patch_application_icon_inner(
+                    &self.api_base,
+                    &self.token,
+                    &self.avatar_data_uri,
+                    &self.control,
+                );
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    ProfilePatchOutcome::Ok => {
+                        st.synced_app_icon_sha = Some(self.avatar_sha256.clone());
+                        st.app_icon_cooldown_until = None;
+                        self.persist_state_locked(&mut st, &current_uid);
+                        let short_sha: String = self.avatar_sha256.chars().take(12).collect();
+                        log_line(&format!(
+                            "synced Discord application icon (user={current_uid} sha={short_sha})"
+                        ));
+                    }
+                    ProfilePatchOutcome::RateLimited { wait, global } => {
+                        let until = Instant::now() + wait;
+                        st.app_icon_cooldown_until = Some(until);
+                        if global {
+                            st.avatar_cooldown_until = Some(until);
+                        }
+                        self.persist_state_locked(&mut st, &current_uid);
+                    }
+                    ProfilePatchOutcome::Failed => {}
+                }
+            }
+
+            // Retry flushing any previously failed state write once storage recovers.
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.state_dirty {
+                    self.persist_state_locked(&mut st, &current_uid);
+                }
+            }
+
+            let next_uid = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match st.pending_bot_user_id.take() {
+                    Some(uid) if !self.control.is_shutdown() && uid != current_uid => Some(uid),
+                    _ => {
+                        st.in_flight = false;
+                        None
+                    }
+                }
+            };
+            match next_uid {
+                Some(uid) => {
+                    drop(_slot);
+                    match SharedAvatarSlotGuard::try_acquire(&self.log_dir, &uid) {
+                        Some(next_slot) => {
+                            _slot = next_slot;
+                            current_uid = uid;
+                        }
+                        None => {
+                            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.in_flight = false;
+                            break;
+                        }
+                    }
+                }
+                None => break,
+            }
         }
     }
 }
@@ -1433,6 +2093,11 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
         log_dir.clone(),
         cfg.pbs_name.clone(),
         cfg.refuge_url.clone(),
+        control.clone(),
+    );
+    let avatar_sync = AvatarSyncController::new(
+        cfg.token.clone(),
+        log_dir.clone(),
         control.clone(),
     );
     let profile_refresh = profile_refresh_interval();
@@ -1522,6 +2187,9 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                 if last_profile_refresh.elapsed() >= profile_refresh {
                     last_profile_refresh = Instant::now();
                     profile_sync.trigger_sync();
+                    if let Some(uid) = bot_user_id.as_deref() {
+                        avatar_sync.trigger_sync(uid);
+                    }
                 }
             }
 
@@ -1692,6 +2360,9 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 ));
                                 last_profile_refresh = Instant::now();
                                 profile_sync.trigger_sync();
+                                if let Some(uid) = bot_user_id.as_deref() {
+                                    avatar_sync.trigger_sync(uid);
+                                }
                             } else if ev == "RESUMED" {
                                 session_ready = true;
                                 consecutive_resume_failures = 0;
@@ -1702,6 +2373,9 @@ pub fn run_service(cfg: DiscordConfig, log_dir: PathBuf, control: ServiceControl
                                 log_line("gateway session RESUMED");
                                 last_profile_refresh = Instant::now();
                                 profile_sync.trigger_sync();
+                                if let Some(uid) = bot_user_id.as_deref() {
+                                    avatar_sync.trigger_sync(uid);
+                                }
                             } else if ev == "GUILD_CREATE" {
                                 if let (Some(guild), Some(uid)) =
                                     (pkt.get("d"), bot_user_id.as_deref())

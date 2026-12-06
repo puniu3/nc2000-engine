@@ -3,15 +3,18 @@
 mod support;
 
 use nc2000_bot::compiled_preview::{CASTLE_POLICY_EPOCH, POLICY_EPOCH};
-use nc2000_bot_cli::assets::utc_now_iso;
-use nc2000_bot_cli::discord::{patch_application_description_at, ProfileSyncController};
+use nc2000_bot_cli::assets::{bot_avatar_data_uri, bot_avatar_sha256, utc_now_iso};
+use nc2000_bot_cli::discord::{
+    patch_application_description_at, patch_user_avatar_at, AvatarSyncController,
+    ProfileSyncController, DISCORD_AVATAR_SYNC_STATE_FILE,
+};
 use nc2000_bot_cli::logger::append_jsonl;
 use nc2000_bot_cli::runtime::ServiceControl;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,8 +22,10 @@ use support::TempDir;
 use tungstenite::{accept, Message, WebSocket};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const QUIET_WINDOW: Duration = Duration::from_millis(750);
 const TOKEN: &str = "test-token";
 const REFUGE: &str = "https://refuge.invalid/";
+const BOT_ID: &str = "123";
 
 fn listener() -> TcpListener {
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -102,6 +107,25 @@ impl Request {
         payload["description"].as_str().unwrap().to_owned()
     }
 
+    fn assert_image_patch(&self, field: &str, token: &str) {
+        let path = match field {
+            "avatar" => "users/@me",
+            "icon" => "applications/@me",
+            _ => panic!("unexpected image field: {field}"),
+        };
+        assert_eq!(
+            self.start.trim_end(),
+            format!("PATCH /api/v10/{path} HTTP/1.1")
+        );
+        assert_eq!(self.authorization, format!("Bot {token}"));
+        let payload: Value = serde_json::from_slice(&self.body).unwrap();
+        assert_eq!(payload.as_object().unwrap().len(), 1);
+        assert!(
+            payload[field].as_str() == Some(bot_avatar_data_uri()),
+            "{field} did not contain the exact embedded PNG data URI"
+        );
+    }
+
     fn reply(mut self, status: &str, headers: &str, body: &str) {
         write!(
             self.stream,
@@ -136,6 +160,380 @@ fn profile(socket: &TcpListener, dir: &TempDir) -> ProfileSyncController {
         REFUGE.into(),
         ServiceControl::new(),
     )
+}
+
+struct AvatarFixture {
+    controller: AvatarSyncController,
+    control: ServiceControl,
+}
+
+impl AvatarFixture {
+    fn new(socket: &TcpListener, dir: &TempDir, token: &str) -> Self {
+        let control = ServiceControl::new();
+        let controller = AvatarSyncController::with_api_base(
+            api_base(socket),
+            token.into(),
+            dir.path().into(),
+            bot_avatar_sha256().into(),
+            bot_avatar_data_uri().into(),
+            control.clone(),
+        );
+        Self {
+            controller,
+            control,
+        }
+    }
+}
+
+impl Drop for AvatarFixture {
+    fn drop(&mut self) {
+        self.control.request_shutdown();
+    }
+}
+
+fn state_path(dir: &TempDir) -> PathBuf {
+    dir.path().join(DISCORD_AVATAR_SYNC_STATE_FILE)
+}
+
+fn wait_for_icon_ack(dir: &TempDir, bot_id: &str) -> Value {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Ok(text) = fs::read_to_string(state_path(dir)) {
+            let state: Value = serde_json::from_str(&text).unwrap();
+            if state["bot_user_id"] == bot_id && state["app_icon_sha256"] == bot_avatar_sha256() {
+                assert!(!text.contains(TOKEN), "state contains the test bot token");
+                assert!(
+                    !text.contains("data:image/"),
+                    "state contains the image data URI"
+                );
+                return state;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "icon acknowledgement was never persisted"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn accept_images(socket: &TcpListener, token: &str) {
+    for field in ["avatar", "icon"] {
+        let request = next_request(socket);
+        request.assert_image_patch(field, token);
+        request.reply("204 No Content", "", "");
+    }
+}
+
+fn assert_no_patch(socket: &TcpListener, reason: &str) {
+    if let Some(stream) = next_connection(socket, QUIET_WINDOW) {
+        let request = Request::read(stream);
+        panic!("{reason}: {}", request.start.trim_end());
+    }
+}
+
+#[test]
+fn avatar_sync_coalesces_triggers_and_skips_unchanged_images_after_restart() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    for _ in 0..8 {
+        sync.controller.clone().trigger_sync(BOT_ID);
+    }
+    assert_no_patch(&socket, "another request overlapped the avatar upload");
+    avatar.reply("204 No Content", "", "");
+
+    let icon = next_request(&socket);
+    icon.assert_image_patch("icon", TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    icon.reply("204 No Content", "", "");
+    assert_eq!(
+        wait_for_icon_ack(&dir, BOT_ID)["avatar_sha256"],
+        bot_avatar_sha256()
+    );
+
+    let restarted = AvatarFixture::new(&socket, &dir, TOKEN);
+    restarted.controller.trigger_sync(BOT_ID);
+    assert_no_patch(&socket, "an acknowledged image was uploaded again");
+}
+
+#[test]
+fn avatar_sync_restarts_with_only_the_unsynced_endpoint() {
+    let socket = listener();
+    let dir = TempDir::new();
+    // A torn state file must allow both image uploads to proceed.
+    fs::write(state_path(&dir), "{\"bot_user_id\":").unwrap();
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    avatar.reply("204 No Content", "", "");
+    let failed_icon = next_request(&socket);
+    failed_icon.assert_image_patch("icon", TOKEN);
+    failed_icon.reply("403 Forbidden", "", "{}");
+
+    let state: Value = serde_json::from_slice(&fs::read(state_path(&dir)).unwrap()).unwrap();
+    assert_eq!(state["avatar_sha256"], bot_avatar_sha256());
+    assert_eq!(state["app_icon_sha256"], "");
+    drop(sync);
+    let restarted = AvatarFixture::new(&socket, &dir, TOKEN);
+    restarted.controller.trigger_sync(BOT_ID);
+    let retry = next_request(&socket);
+    retry.assert_image_patch("icon", TOKEN);
+    retry.reply("204 No Content", "", "");
+    assert_eq!(
+        wait_for_icon_ack(&dir, BOT_ID)["avatar_sha256"],
+        bot_avatar_sha256()
+    );
+}
+
+#[test]
+fn avatar_sync_replaces_stale_fingerprints_after_an_asset_change() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let old_sha = "0".repeat(64);
+    fs::write(
+        state_path(&dir),
+        json!({"bot_user_id": BOT_ID, "avatar_sha256": old_sha, "app_icon_sha256": old_sha})
+            .to_string(),
+    )
+    .unwrap();
+
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    accept_images(&socket, TOKEN);
+    assert_eq!(
+        wait_for_icon_ack(&dir, BOT_ID)["avatar_sha256"],
+        bot_avatar_sha256()
+    );
+}
+
+#[test]
+fn avatar_sync_rejects_a_cross_origin_redirect_without_acknowledging_it() {
+    let socket = listener();
+    let redirect = listener();
+    let dir = TempDir::new();
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    avatar.reply(
+        "307 Temporary Redirect",
+        &format!(
+            "Location: http://{}/redirect\r\n",
+            redirect.local_addr().unwrap()
+        ),
+        "",
+    );
+    assert_no_patch(&redirect, "redirect target received an avatar request");
+    let icon = next_request(&socket);
+    icon.assert_image_patch("icon", TOKEN);
+    icon.reply("204 No Content", "", "");
+    assert_eq!(wait_for_icon_ack(&dir, BOT_ID)["avatar_sha256"], "");
+}
+
+#[test]
+fn avatar_patch_retries_a_fractional_rate_limit_with_the_same_payload() {
+    let socket = listener();
+    let api = api_base(&socket);
+    let client = thread::spawn(move || {
+        patch_user_avatar_at(&api, TOKEN, bot_avatar_data_uri(), &ServiceControl::new())
+    });
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    let payload = avatar.body.clone();
+    let limited_at = Instant::now();
+    avatar.reply("429 Too Many Requests", "", r#"{"retry_after":0.2}"#);
+
+    let retry = next_request(&socket);
+    retry.assert_image_patch("avatar", TOKEN);
+    assert_eq!(retry.body, payload);
+    assert!(limited_at.elapsed() >= Duration::from_millis(200));
+    retry.reply("204 No Content", "", "");
+    assert!(client.join().unwrap());
+}
+
+#[test]
+fn avatar_patch_cancels_a_pending_retry_on_shutdown() {
+    let socket = listener();
+    let api = api_base(&socket);
+    let control = ServiceControl::new();
+    let client = {
+        let control = control.clone();
+        thread::spawn(move || patch_user_avatar_at(&api, TOKEN, bot_avatar_data_uri(), &control))
+    };
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    avatar.reply("429 Too Many Requests", "Retry-After: 0.5\r\n", "{}");
+    control.request_shutdown();
+    assert_no_patch(&socket, "avatar PATCH was retried after shutdown");
+    assert!(!client.join().unwrap());
+}
+
+#[test]
+fn avatar_sync_honors_a_global_rate_limit_before_patching_the_icon() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    avatar.reply(
+        "429 Too Many Requests",
+        "Retry-After: 30\r\nX-RateLimit-Global: true\r\nX-RateLimit-Scope: global\r\n",
+        r#"{"retry_after":30,"global":true}"#,
+    );
+    assert_no_patch(&socket, "a PATCH escaped the bot-wide cooldown");
+}
+
+#[test]
+fn application_icon_respects_the_description_patch_route_cooldown() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+
+    profile(&socket, &dir).trigger_sync();
+    let description = next_request(&socket);
+    description.description();
+    description.reply(
+        "429 Too Many Requests",
+        "Retry-After: 30\r\nX-RateLimit-Bucket: application-patch\r\nX-RateLimit-Scope: user\r\n",
+        r#"{"retry_after":30,"global":false}"#,
+    );
+    avatar.reply("204 No Content", "", "");
+    assert_no_patch(
+        &socket,
+        "a PATCH escaped the applications/@me route cooldown",
+    );
+}
+
+#[test]
+fn avatar_cooldown_survives_controller_restart() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    sync.controller.trigger_sync(BOT_ID);
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    avatar.reply("429 Too Many Requests", "Retry-After: 30\r\n", "{}");
+    let icon = next_request(&socket);
+    icon.assert_image_patch("icon", TOKEN);
+    icon.reply("204 No Content", "", "");
+    assert_eq!(wait_for_icon_ack(&dir, BOT_ID)["avatar_sha256"], "");
+
+    sync.controller.trigger_sync(BOT_ID);
+    assert_no_patch(&socket, "the same controller retried during cooldown");
+    drop(sync);
+    let restarted = AvatarFixture::new(&socket, &dir, TOKEN);
+    restarted.controller.trigger_sync(BOT_ID);
+    assert_no_patch(
+        &socket,
+        "restarting the controller forgot the avatar cooldown",
+    );
+}
+
+#[test]
+fn shared_avatar_state_prevents_concurrent_syncs_for_the_same_bot() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let first_sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    first_sync.controller.trigger_sync(BOT_ID);
+    let first = next_request(&socket);
+    first.assert_image_patch("avatar", TOKEN);
+
+    let second_sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    second_sync.controller.trigger_sync(BOT_ID);
+    let duplicate = next_connection(&socket, QUIET_WINDOW).map(Request::read);
+    if let Some(request) = duplicate {
+        request.assert_image_patch("avatar", TOKEN);
+        first_sync.control.request_shutdown();
+        second_sync.control.request_shutdown();
+        request.reply("403 Forbidden", "", "{}");
+        first.reply("403 Forbidden", "", "{}");
+        panic!("a second controller uploaded the avatar while the first request was in flight");
+    }
+    first.reply("204 No Content", "", "");
+    let icon = next_request(&socket);
+    icon.assert_image_patch("icon", TOKEN);
+    icon.reply("204 No Content", "", "");
+    wait_for_icon_ack(&dir, BOT_ID);
+    assert_no_patch(
+        &socket,
+        "a second controller repeated an acknowledged upload",
+    );
+}
+
+#[test]
+fn avatar_sync_preserves_success_for_multiple_bots_in_the_same_log_dir() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let first_sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    first_sync.controller.trigger_sync(BOT_ID);
+    accept_images(&socket, TOKEN);
+    wait_for_icon_ack(&dir, BOT_ID);
+
+    let other_token = "other-test-token";
+    let other_bot = "456";
+    let second_sync = AvatarFixture::new(&socket, &dir, other_token);
+    second_sync.controller.trigger_sync(other_bot);
+    accept_images(&socket, other_token);
+    wait_for_icon_ack(&dir, other_bot);
+
+    let restarted = AvatarFixture::new(&socket, &dir, TOKEN);
+    restarted.controller.trigger_sync(BOT_ID);
+    assert_no_patch(
+        &socket,
+        "a different bot's sync erased the first bot's acknowledgements",
+    );
+}
+
+#[test]
+fn avatar_sync_recovers_an_acknowledgement_after_a_failed_state_write() {
+    let socket = listener();
+    let dir = TempDir::new();
+    let sync = AvatarFixture::new(&socket, &dir, TOKEN);
+    // A directory at the destination forces rename to fail even when tests run as root.
+    fs::create_dir(state_path(&dir)).unwrap();
+    sync.controller.trigger_sync(BOT_ID);
+    let avatar = next_request(&socket);
+    avatar.assert_image_patch("avatar", TOKEN);
+    avatar.reply("204 No Content", "", "");
+    let icon = next_request(&socket);
+    icon.assert_image_patch("icon", TOKEN);
+    // The icon request follows the attempted avatar state write, so the path can recover now.
+    fs::remove_dir(state_path(&dir)).unwrap();
+    icon.reply("403 Forbidden", "", "{}");
+
+    let deadline = Instant::now() + TIMEOUT;
+    let retry = loop {
+        sync.controller.trigger_sync(BOT_ID);
+        if let Some(stream) = next_connection(&socket, Duration::from_millis(50)) {
+            break Request::read(stream);
+        }
+        assert!(Instant::now() < deadline, "the subsequent sync never ran");
+    };
+    retry.assert_image_patch("icon", TOKEN);
+    retry.reply("403 Forbidden", "", "{}");
+
+    let deadline = Instant::now() + QUIET_WINDOW;
+    loop {
+        if let Ok(bytes) = fs::read(state_path(&dir)) {
+            let state: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(state["avatar_sha256"], bot_avatar_sha256());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a later sync did not persist the acknowledged avatar after storage recovered"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -359,9 +757,34 @@ fn worker_publishes_the_same_record_in_status_and_profile_and_updates_drain_pres
         json!({"op": 0, "t": "READY", "s": 1, "d": {"user": {"id": "123"}}}),
     );
 
-    let patch = next_request(&http);
-    let description = patch.description();
-    patch.reply("200 OK", "", "{}");
+    let mut description: Option<String> = None;
+    let mut saw_avatar = false;
+    let mut saw_icon = false;
+    for _ in 0..3 {
+        let patch = next_request(&http);
+        assert_eq!(patch.authorization, format!("Bot {TOKEN}"));
+        let payload: Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(payload.as_object().unwrap().len(), 1);
+        match patch.start.trim_end() {
+            "PATCH /api/v10/users/@me HTTP/1.1" => {
+                patch.assert_image_patch("avatar", TOKEN);
+                saw_avatar = true;
+            }
+            "PATCH /api/v10/applications/@me HTTP/1.1" => {
+                if let Some(desc) = payload.get("description").and_then(Value::as_str) {
+                    description = Some(desc.to_owned());
+                } else {
+                    patch.assert_image_patch("icon", TOKEN);
+                    saw_icon = true;
+                }
+            }
+            other => panic!("unexpected startup request: {other}"),
+        }
+        patch.reply("200 OK", "", "{}");
+    }
+    let description = description.expect("missing profile description PATCH");
+    assert!(saw_avatar, "missing user avatar PATCH");
+    assert!(saw_icon, "missing application icon PATCH");
     let deadline = Instant::now() + TIMEOUT;
     let status: Value = loop {
         if let Ok(bytes) = fs::read(logs.join("status.json")) {

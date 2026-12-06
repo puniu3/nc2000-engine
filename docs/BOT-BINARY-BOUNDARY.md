@@ -66,7 +66,7 @@ Inside the single binary, a lightweight **Parent Supervisor** manages the **Chil
 4. **Match-safe drain**: Replies "アップデート準備中です..." to Discord `@mention`s until any active Castle match completes (never drops a live game).
 5. **Atomic swap + `execv`**: Backs up current binary to `nc2000-bot.prev`, writes pending-update state, atomically renames candidate in place, and `execv`s in place (same PID; works seamlessly under `systemd`, `tmux`, or bare shell).
 6. **Automatic rollback & quarantine**: If the new binary fails to stay healthy for 60 seconds after restart, the supervisor automatically restores `nc2000-bot.prev`, quarantines the bad SHA-256 in `.nc2000-bot.state.json`, and re-execs the known-good binary.
-7. **Live external observability**: Sets Discord Bot Custom Status (`type: 4`) to `AlphaRed <short_policy> | 待機中 / 対戦中 / アップデート準備中` (with `online` / `dnd` / `idle` status indicators) and diff-syncs the Bot Profile "About Me" (`PATCH /applications/@me`) to `AlphaRed <short_policy>(<short_sha>)`, rolling 7-day human match record (`直近7日の戦績`), and clickable Refuge URL so live state is visible without host SSH access.
+7. **Live external observability**: Sets Discord Bot Custom Status (`type: 4`) to `AlphaRed <short_policy> | 待機中 / 対戦中 / アップデート準備中` (with `online` / `dnd` / `idle` status indicators), diff-syncs the Bot Profile "About Me" (`PATCH /applications/@me`) to `AlphaRed <short_policy>(<short_sha>)`, rolling 7-day human match record (`直近7日の戦績`), and clickable Refuge URL, and SHA-256 diff-syncs the embedded AlphaRed pixel-art cap icon to both the Bot User Avatar (`PATCH /users/@me`) and Application Icon (`PATCH /applications/@me`) (persisted per bot user ID under `<log_dir>/discord-avatar-sync.json`).
 
 ---
 

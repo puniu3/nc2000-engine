@@ -36,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../data/belief-pool-v3/belief-pool.json");
     println!("cargo:rerun-if-changed=../../data/gen2stadium2.json");
     println!("cargo:rerun-if-changed=../../data/learnsets-gen2.json");
+    println!("cargo:rerun-if-changed=assets/alphared-icon.png");
 
     let git_sha = Command::new("git")
         .args(["rev-parse", "HEAD"])
