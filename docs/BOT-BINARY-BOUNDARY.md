@@ -40,7 +40,6 @@ Only host-local secrets, identities, and paths live in `nc2000-bot.json`. All se
     "token": "",
     "channel_id": "989231786288611388",
     "room": "K",
-    "name": "AlphaRed",
     "pass": "nc2000pass",
     "msg": "よろしくお願いします",
     "greet_text": "よろしくお願いします",
@@ -51,6 +50,7 @@ Only host-local secrets, identities, and paths live in `nc2000-bot.json`. All se
 
 - Auto-discovery checks `nc2000-bot.json` and legacy `pbs-bot.config.json` (both next to the binary, in CWD, and under `private/`).
 - Forgiving parser ignores unknown keys, `//` / `/* */` comments, and trailing commas. Relative paths resolve from the config file's directory.
+- The Castle room entry name is binary-owned (`AlphaRed`); legacy `name` / `pbsName` / `pbs_name` fields and `PBS_NAME` env overrides are ignored so existing auto-updating hosts adopt `AlphaRed` without manual config edits.
 
 ---
 

@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::assets::BOT_DISPLAY_NAME;
 use crate::logger::create_unique_file;
 
 pub const DEFAULT_CHANNEL_ID: &str = "989231786288611388";
 pub const DEFAULT_ROOM: &str = "K";
-pub const DEFAULT_PBS_NAME: &str = "AlphaRed";
+pub const DEFAULT_PBS_NAME: &str = BOT_DISPLAY_NAME;
 pub const DEFAULT_PBS_PASS: &str = "nc2000pass";
 pub const DEFAULT_PBS_MSG: &str = "よろしくお願いします";
 pub const DEFAULT_GREET_TEXT: &str = "よろしくお願いします";
@@ -26,7 +27,6 @@ const DEFAULT_CONFIG_TEMPLATE: &str = r#"{
     "token": "",
     "channel_id": "989231786288611388",
     "room": "K",
-    "name": "AlphaRed",
     "pass": "nc2000pass",
     "msg": "よろしくお願いします",
     "greet_text": "よろしくお願いします",
@@ -348,11 +348,9 @@ fn parse_discord_section(root: &Map<String, Value>, base_dir: &Path) -> Option<D
     ])
     .unwrap_or_else(|| DEFAULT_ROOM.to_string());
 
-    let pbs_name = first_non_empty(&[
-        env_non_empty("PBS_NAME"),
-        get_disc_str(&["name", "pbsName", "pbs_name"]),
-    ])
-    .unwrap_or_else(|| DEFAULT_PBS_NAME.to_string());
+    // Castle room entry name is owned by the binary (`AlphaRed`) so existing
+    // auto-updating deployments switch cleanly without editing local configs.
+    let pbs_name = DEFAULT_PBS_NAME.to_string();
 
     let pbs_pass = first_non_empty(&[
         env_non_empty("PBS_PASS"),

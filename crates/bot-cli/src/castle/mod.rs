@@ -104,7 +104,7 @@ impl Default for CastleArgs {
     fn default() -> Self {
         Self {
             room: "K".to_string(),
-            name: "nc2000bot".to_string(),
+            name: crate::config::DEFAULT_PBS_NAME.to_string(),
             pass: "nc2pass".to_string(),
             msg: "よろしくおねがいします".to_string(),
             mode: "host".to_string(),
