@@ -35,3 +35,16 @@ python3 tools/build-refuge-data.py --check
 - `crates/refuge-wasm/`：`nc2000-engine` (`Ruleset::castle_free()`) + `nc2000-bot` (`BlindAgent`) + 城日本語ログフォーマッタ
 - `refuge/worker.js` / `refuge/wasm-backend.js`：Web Worker 経由で WASM を非同期実行（環境不備・異常時は Fail Loud で原因と対処を明示）
 - `refuge/app.js` / `refuge/pd0.js` / `refuge/index.html`：城忠実 UI および 26 フィールド `PD0` コーデック
+
+## 匿名対戦ログ収集
+
+公開ページ（`puniu3.github.io`）で対戦が終了した際に、1 試合 1 回だけ匿名の勝敗・ターン数・PS プロトコルログ（トレーナー名・ニックネーム非含有）を Google フォーム経由でスプレッドシートへ記録します（`localhost`・テスト・`?evaluate` では送信しません）。
+
+- **集計スプレッドシート（閲覧専用）**：`https://docs.google.com/spreadsheets/d/1PoqjqpuSWO95Cx5-pOz4RpYDjLRqF-GPNplhYxOUlWg/edit?usp=sharing`
+- **CSV エクスポート**：`https://docs.google.com/spreadsheets/d/1PoqjqpuSWO95Cx5-pOz4RpYDjLRqF-GPNplhYxOUlWg/export?format=csv`
+- **ローカル集計・取得**：
+
+```bash
+python3 tools/fetch-refuge-logs.py
+python3 tools/fetch-refuge-logs.py --days 7 --out-jsonl /tmp/refuge-logs.jsonl
+```
