@@ -7,6 +7,12 @@
 //! Uses ONLY the single authoritative observation core (`castle_wire::decode_llog` +
 //! `nc2000_bot::ProtocolTracker::observe_protocol_lines` + `Observer::merge_prior_match`)
 //! so ZERO moves, items, spreads, or unseen mons are ever fabricated.
+//!
+//! Separates Knowledge from Belief:
+//! - Emits independent player/session counts (`sessions`) instead of raw rematch counts.
+//! - Emits single-match verified 4-move sets (`verified_sets`) and single-match novel
+//!   2–3 move co-occurrences (`observed_cooccurrences`, zero padded moves) for Tier-3
+//!   generalization across unseen 6-mon shells.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -28,6 +34,7 @@ struct MatchObs {
     match_id: String,
     ts: String,
     foe_key: String,
+    session_unit: String,
     rematch: bool,
     bot_outcome: String,
     obs: Observer,
@@ -40,6 +47,7 @@ struct Cluster {
     first_ts: String,
     last_ts: String,
     foe_keys: BTreeSet<String>,
+    session_units: BTreeSet<String>,
     games: usize,
     bot_wins: usize,
     bot_losses: usize,
@@ -55,6 +63,7 @@ struct OutputArtifact {
     stats: ExtractStats,
     observed_teams: Vec<ObservedTeamJson>,
     verified_sets: Vec<VerifiedSetJson>,
+    observed_cooccurrences: Vec<ObservedCooccurrenceJson>,
 }
 
 #[derive(Serialize)]
@@ -72,12 +81,14 @@ struct ExtractStats {
     observed_in_pool_variants: usize,
     verified_sets_emitted: usize,
     verified_sets_novel_to_bp3: usize,
+    cooccurrences_emitted: usize,
 }
 
 #[derive(Serialize)]
 struct ObservedTeamJson {
     id: String,
     games: usize,
+    sessions: usize,
     bot_wins: usize,
     bot_losses: usize,
     sources: Vec<String>,
@@ -113,9 +124,25 @@ struct VerifiedSetJson {
     hp_type_mask: u16,
     observed_maxhp: Option<i32>,
     games: usize,
+    sessions: usize,
     clusters: usize,
     sources: Vec<String>,
     novel_to_bp3: bool,
+}
+
+#[derive(Serialize)]
+struct ObservedCooccurrenceJson {
+    species: String,
+    level: u8,
+    gender: String,
+    has_item: bool,
+    moves: Vec<String>,
+    item: Option<String>,
+    hp_type_mask: u16,
+    observed_maxhp: Option<i32>,
+    games: usize,
+    sessions: usize,
+    sources: Vec<String>,
 }
 
 fn gender_str(g: Gender) -> String {
@@ -123,6 +150,26 @@ fn gender_str(g: Gender) -> String {
         Gender::M => "M".to_string(),
         Gender::F => "F".to_string(),
         Gender::N => String::new(),
+    }
+}
+
+/// Extract a coarse independent session key so one player grinding 30 rematches
+/// counts as 1 session rather than 30 independent players:
+/// - Castle / PS: `(source, normalized_foe_key)`
+/// - Refuge (anonymous): `(source, calendar_date)`
+fn compute_session_unit(source: &str, foe_key: &str, ts: &str, match_id: &str) -> String {
+    if !foe_key.is_empty() {
+        return format!("{source}:foe:{foe_key}");
+    }
+    let date_part = ts
+        .split(['T', ' '])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(d) = date_part {
+        format!("{source}:day:{d}")
+    } else {
+        format!("{source}:match:{match_id}")
     }
 }
 
@@ -171,6 +218,19 @@ fn dedup_revealed_moves(dex: &Dex, moves: &[MoveId]) -> Vec<String> {
     let mut out: Vec<String> = by_base.into_values().collect();
     out.sort();
     out
+}
+
+fn canonical_move_set(moves: &[String]) -> BTreeSet<String> {
+    moves
+        .iter()
+        .map(|m| {
+            if m.starts_with("hiddenpower") {
+                "hiddenpower".to_string()
+            } else {
+                m.clone()
+            }
+        })
+        .collect()
 }
 
 /// Zero-Frankenstein guard before merging two observations with the exact same
@@ -279,7 +339,6 @@ fn parse_appliance_castle(dex: &Dex, logs_root: &Path) -> Vec<MatchObs> {
         let Ok(preview) = decode_preview(&html, Vocab::shared()) else {
             continue;
         };
-        // Seat metadata MUST agree with the LLOG trainer header (never attribute bot moves to human).
         if !foe_key.is_empty() {
             let opp_in_llog = if side == 0 {
                 &preview.p2_name
@@ -301,11 +360,13 @@ fn parse_appliance_castle(dex: &Dex, logs_root: &Path) -> Vec<MatchObs> {
         if obs.mons().len() != 6 {
             continue;
         }
+        let session_unit = compute_session_unit("castle", &foe_key, &ts, &match_id);
         out.push(MatchObs {
             source: "castle".to_string(),
             match_id,
             ts,
             foe_key,
+            session_unit,
             rematch: false,
             bot_outcome: outcome,
             obs,
@@ -366,11 +427,13 @@ fn parse_legacy_castle(dex: &Dex, logs_root: &Path) -> Vec<MatchObs> {
         if obs.mons().len() != 6 {
             continue;
         }
+        let session_unit = compute_session_unit("castle-legacy", &foe_key, &ts, &match_id);
         out.push(MatchObs {
             source: "castle-legacy".to_string(),
             match_id,
             ts,
             foe_key,
+            session_unit,
             rematch: false,
             bot_outcome: v
                 .get("outcome")
@@ -450,11 +513,13 @@ fn parse_ps_logs(dex: &Dex, logs_root: &Path) -> Vec<MatchObs> {
             other => other,
         }
         .to_string();
+        let session_unit = compute_session_unit("ps", &foe_key, &ts, &match_id);
         out.push(MatchObs {
             source: "ps".to_string(),
             match_id,
             ts,
             foe_key,
+            session_unit,
             rematch: false,
             bot_outcome: outcome,
             obs,
@@ -495,15 +560,19 @@ fn parse_refuge_jsonl(dex: &Dex, path: &Path) -> Result<Vec<MatchObs>, String> {
             other => other,
         }
         .to_string();
+        let match_id = format!("refuge-{idx:04}");
+        let ts = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let session_unit = compute_session_unit("refuge", "", &ts, &match_id);
         out.push(MatchObs {
             source: "refuge".to_string(),
-            match_id: format!("refuge-{idx:04}"),
-            ts: v
-                .get("timestamp")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string(),
+            match_id,
+            ts,
             foe_key: String::new(),
+            session_unit,
             rematch: v.get("rematch").and_then(|x| x.as_bool()).unwrap_or(false),
             bot_outcome: outcome,
             obs,
@@ -528,12 +597,15 @@ fn new_cluster(dex: &Dex, m: &MatchObs) -> Cluster {
     if !m.foe_key.is_empty() {
         foe_keys.insert(m.foe_key.clone());
     }
+    let mut session_units = BTreeSet::new();
+    session_units.insert(m.session_unit.clone());
     let mut c = Cluster {
         sources,
         match_ids: vec![m.match_id.clone()],
         first_ts: m.ts.clone(),
         last_ts: m.ts.clone(),
         foe_keys,
+        session_units,
         games: 0,
         bot_wins: 0,
         bot_losses: 0,
@@ -549,6 +621,7 @@ fn merge_into_cluster(c: &mut Cluster, merged_obs: Observer, other: &Cluster) {
     c.sources.extend(other.sources.iter().cloned());
     c.match_ids.extend(other.match_ids.iter().cloned());
     c.foe_keys.extend(other.foe_keys.iter().cloned());
+    c.session_units.extend(other.session_units.iter().cloned());
     update_ts_bounds(&mut c.first_ts, &mut c.last_ts, &other.first_ts);
     update_ts_bounds(&mut c.first_ts, &mut c.last_ts, &other.last_ts);
     c.games += other.games;
@@ -584,8 +657,6 @@ fn main() {
         i += 1;
     }
 
-    // Fail closed if any explicitly requested input path is unreadable/missing,
-    // before ever touching `--out`.
     if let Some(ref d) = logs_dir {
         if !d.is_dir() {
             eprintln!("logs-dir does not exist or is not a directory: {}", d.display());
@@ -604,8 +675,7 @@ fn main() {
     let bp_path = repo_root.join("data/belief-pool-v3/belief-pool.json");
     let bp_pool = load_meta_pool(&bp_path);
 
-    // Build species -> set of canonical 4-move sets in bp3 for novelty diagnostics.
-    let mut bp3_sets_by_sp: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+    let mut bp3_sets_by_sp: BTreeMap<String, Vec<BTreeSet<String>>> = BTreeMap::new();
     let mut bp3_shell_ids: BTreeMap<Vec<(String, u8)>, Vec<String>> = BTreeMap::new();
     for t in &bp_pool.teams {
         let mut shell: Vec<(String, u8)> = t
@@ -617,7 +687,7 @@ fn main() {
         bp3_shell_ids.entry(shell).or_default().push(t.id.clone());
         for s in &t.sets {
             let sp = toid(&s.species);
-            let mut mvs: Vec<String> = s
+            let mvs: BTreeSet<String> = s
                 .moves
                 .iter()
                 .map(|m| {
@@ -629,9 +699,7 @@ fn main() {
                     }
                 })
                 .collect();
-            mvs.sort();
-            mvs.dedup();
-            bp3_sets_by_sp.entry(sp).or_default().insert(mvs);
+            bp3_sets_by_sp.entry(sp).or_default().push(mvs);
         }
     }
 
@@ -658,10 +726,9 @@ fn main() {
         None => Vec::new(),
     };
 
-    // Harvest `verified_sets` STRICTLY from single matches where a mon revealed
-    // all 4 distinct canonical base moves within one battle (never synthesized
-    // across separate games, eliminating any cross-game Frankenstein risk).
-    type VSetKey = (
+    // Harvest single-match verified 4-move sets AND single-match 2–3 move co-occurrences
+    // strictly from individual matches (zero cross-game move synthesis).
+    type MonMoveKey = (
         String,
         u8,
         String,
@@ -671,8 +738,13 @@ fn main() {
         u16,
         Option<i32>,
     );
-    let mut vset_agg: BTreeMap<VSetKey, (usize, BTreeSet<String>, BTreeSet<String>)> =
+    let mut vset_agg: BTreeMap<
+        MonMoveKey,
+        (usize, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>),
+    > = BTreeMap::new();
+    let mut cooc_agg: BTreeMap<MonMoveKey, (usize, BTreeSet<String>, BTreeSet<String>)> =
         BTreeMap::new();
+
     for m in castle_app
         .iter()
         .chain(castle_leg.iter())
@@ -681,35 +753,51 @@ fn main() {
     {
         for mo in m.obs.mons() {
             let mvs = dedup_revealed_moves(&dex, &mo.revealed_moves);
+            let sp = dex.species.key(mo.species).to_string();
+            let item = match mo.item.original {
+                Some(Some(iid)) => Some(dex.items.key(iid).to_string()),
+                _ => None,
+            };
+            let key: MonMoveKey = (
+                sp,
+                mo.level,
+                gender_str(mo.gender),
+                mo.preview_has_item,
+                mvs.clone(),
+                item,
+                mo.hp_type_mask,
+                mo.observed_maxhp,
+            );
             if mvs.len() == 4 {
-                let sp = dex.species.key(mo.species).to_string();
-                let item = match mo.item.original {
-                    Some(Some(iid)) => Some(dex.items.key(iid).to_string()),
-                    _ => None,
-                };
-                let key: VSetKey = (
-                    sp,
-                    mo.level,
-                    gender_str(mo.gender),
-                    mo.preview_has_item,
-                    mvs,
-                    item,
-                    mo.hp_type_mask,
-                    mo.observed_maxhp,
-                );
-                let ent = vset_agg
+                let ent = vset_agg.entry(key).or_insert_with(|| {
+                    (0, BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
+                });
+                ent.0 += 1;
+                ent.1.insert(m.session_unit.clone());
+                ent.2.insert(m.match_id.clone());
+                ent.3.insert(m.source.clone());
+            } else if mvs.len() == 2 || mvs.len() == 3 {
+                let ent = cooc_agg
                     .entry(key)
                     .or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
                 ent.0 += 1;
-                ent.1.insert(m.match_id.clone());
+                ent.1.insert(m.session_unit.clone());
                 ent.2.insert(m.source.clone());
             }
         }
     }
 
-    // Stage 1A: Refuge clustering with strict Zero-Frankenstein guard (handles global
-    // sheet interleaving: a `rematch=1` row searches backward for a corroborated
-    // compatible chain rather than blindly attaching to an unrelated player's row).
+    // Build known 4-move superset index (bp3 + single-match verified_sets) so
+    // observed_cooccurrences emits ONLY strictly novel 2–3 move combinations.
+    let mut covered_4m_by_sp = bp3_sets_by_sp.clone();
+    for (sp, _, _, _, mvs, _, _, _) in vset_agg.keys() {
+        covered_4m_by_sp
+            .entry(sp.clone())
+            .or_default()
+            .push(canonical_move_set(mvs));
+    }
+
+    // Stage 1A: Refuge clustering with strict Zero-Frankenstein guard
     let mut merged_refuge: Vec<Cluster> = Vec::new();
     for m in &refuge_matches {
         let sig = ordered_sig(&dex, &m.obs);
@@ -719,6 +807,7 @@ fn main() {
                 if let Some(merged) = safe_to_merge(&dex, &existing.obs, &m.obs) {
                     existing.obs = merged;
                     existing.match_ids.push(m.match_id.clone());
+                    existing.session_units.insert(m.session_unit.clone());
                     update_ts_bounds(&mut existing.first_ts, &mut existing.last_ts, &m.ts);
                     update_cluster_outcome(existing, &m.bot_outcome);
                     absorbed = true;
@@ -749,6 +838,7 @@ fn main() {
                     existing.obs = merged;
                     existing.sources.insert(m.source.clone());
                     existing.match_ids.push(m.match_id.clone());
+                    existing.session_units.insert(m.session_unit.clone());
                     update_ts_bounds(&mut existing.first_ts, &mut existing.last_ts, &m.ts);
                     update_cluster_outcome(existing, &m.bot_outcome);
                     absorbed = true;
@@ -761,8 +851,7 @@ fn main() {
         }
     }
 
-    // Stage 2: Combine Castle/PS + Refuge clusters, merging cross-source ONLY when ordered_sig matches
-    // AND Zero-Frankenstein corroborated merge succeeds.
+    // Stage 2: Combine Castle/PS + Refuge clusters
     let mut all_clusters: Vec<Cluster> = castle_clusters;
     for rc in merged_refuge {
         let mut absorbed = false;
@@ -781,8 +870,10 @@ fn main() {
     }
 
     all_clusters.sort_by(|a, b| {
-        b.games
-            .cmp(&a.games)
+        b.session_units
+            .len()
+            .cmp(&a.session_units.len())
+            .then_with(|| b.games.cmp(&a.games))
             .then_with(|| a.ordered_sig.cmp(&b.ordered_sig))
     });
 
@@ -799,8 +890,6 @@ fn main() {
             continue;
         }
 
-        // Check consistency against belief-pool-v3 using the real Belief engine
-        // (with observed_meta disabled so we check pure belief-pool-v3 subsumption).
         let mut belief_check = Belief::new(&dex, &bp_pool, &c.obs);
         belief_check.set_observed_meta(None);
         belief_check.sync(&dex, &c.obs);
@@ -867,6 +956,7 @@ fn main() {
         observed_teams.push(ObservedTeamJson {
             id,
             games: c.games,
+            sessions: c.session_units.len().max(1),
             bot_wins: c.bot_wins,
             bot_losses: c.bot_losses,
             sources: c.sources.iter().cloned().collect(),
@@ -883,24 +973,13 @@ fn main() {
     let mut verified_sets_novel_to_bp3 = 0usize;
     for (
         (sp, lv, gender, has_item, moves, item, hp_mask, maxhp),
-        (games, match_ids, sources),
+        (games, sessions, match_ids, sources),
     ) in vset_agg
     {
-        let mut canon_mvs: Vec<String> = moves
-            .iter()
-            .map(|m| {
-                if m.starts_with("hiddenpower") {
-                    "hiddenpower".to_string()
-                } else {
-                    m.clone()
-                }
-            })
-            .collect();
-        canon_mvs.sort();
-        canon_mvs.dedup();
+        let canon = canonical_move_set(&moves);
         let novel = !bp3_sets_by_sp
             .get(&sp)
-            .is_some_and(|set| set.contains(&canon_mvs));
+            .is_some_and(|sets| sets.iter().any(|s| *s == canon));
         if novel {
             verified_sets_novel_to_bp3 += 1;
         }
@@ -914,6 +993,7 @@ fn main() {
             hp_type_mask: hp_mask,
             observed_maxhp: maxhp,
             games,
+            sessions: sessions.len().max(1),
             clusters: match_ids.len(),
             sources: sources.into_iter().collect(),
             novel_to_bp3: novel,
@@ -922,6 +1002,43 @@ fn main() {
     verified_sets.sort_by(|a, b| {
         b.novel_to_bp3
             .cmp(&a.novel_to_bp3)
+            .then_with(|| b.sessions.cmp(&a.sessions))
+            .then_with(|| b.games.cmp(&a.games))
+            .then_with(|| a.species.cmp(&b.species))
+    });
+
+    // Emit strictly novel 2–3 move single-match co-occurrences (not already covered by
+    // any bp3 or single-match verified 4-move set for that species).
+    let mut observed_cooccurrences: Vec<ObservedCooccurrenceJson> = Vec::new();
+    for ((sp, lv, gender, has_item, moves, item, hp_mask, maxhp), (games, sessions, sources)) in
+        cooc_agg
+    {
+        let canon = canonical_move_set(&moves);
+        let already_covered = covered_4m_by_sp
+            .get(&sp)
+            .is_some_and(|sets| sets.iter().any(|s| canon.is_subset(s)));
+        if already_covered {
+            continue;
+        }
+        observed_cooccurrences.push(ObservedCooccurrenceJson {
+            species: sp,
+            level: lv,
+            gender,
+            has_item,
+            moves,
+            item,
+            hp_type_mask: hp_mask,
+            observed_maxhp: maxhp,
+            games,
+            sessions: sessions.len().max(1),
+            sources: sources.into_iter().collect(),
+        });
+    }
+    observed_cooccurrences.sort_by(|a, b| {
+        b.moves
+            .len()
+            .cmp(&a.moves.len())
+            .then_with(|| b.sessions.cmp(&a.sessions))
             .then_with(|| b.games.cmp(&a.games))
             .then_with(|| a.species.cmp(&b.species))
     });
@@ -943,15 +1060,17 @@ fn main() {
         observed_in_pool_variants,
         verified_sets_emitted: verified_sets.len(),
         verified_sets_novel_to_bp3,
+        cooccurrences_emitted: observed_cooccurrences.len(),
     };
 
     let artifact = OutputArtifact {
         format: "nc2000-observed-meta",
         version: 1,
-        note: "Strictly observed partial human party evidence & single-match verified 4-move sets recovered via castle-wire + Observer with zero imagined/fabricated slots.",
+        note: "Strictly observed partial human party evidence, single-match verified 4-move sets, and single-match novel 2-3 move co-occurrences recovered via castle-wire + Observer with zero imagined slots.",
         stats,
         observed_teams,
         verified_sets,
+        observed_cooccurrences,
     };
 
     let json = serde_json::to_string_pretty(&artifact).expect("serialize artifact");
@@ -962,7 +1081,7 @@ fn main() {
         fs::write(&p, &json).expect("write artifact");
     }
     eprintln!(
-        "parsed={} (castle_app={} castle_leg={} ps={} refuge={}) clusters={} subsumed_bp3={} empty={} emitted_teams={} (off_pool={} in_pool_var={}) verified_sets={} (novel={})",
+        "parsed={} (castle_app={} castle_leg={} ps={} refuge={}) clusters={} subsumed_bp3={} empty={} emitted_teams={} (off_pool={} in_pool_var={}) verified_sets={} (novel={}) cooccurrences={}",
         artifact.stats.total_matches_parsed,
         artifact.stats.castle_appliance_parsed,
         artifact.stats.castle_legacy_parsed,
@@ -976,5 +1095,6 @@ fn main() {
         artifact.stats.observed_in_pool_variants,
         artifact.stats.verified_sets_emitted,
         artifact.stats.verified_sets_novel_to_bp3,
+        artifact.stats.cooccurrences_emitted,
     );
 }

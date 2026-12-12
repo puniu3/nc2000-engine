@@ -246,7 +246,8 @@ fn in_pool_variant() -> (Battle, Observer, Belief) {
     variant["contradicts_pool"] = json!(true);
     belief.set_observed_meta(Some(pool(json!([variant]), json!([]))));
     belief.sync(dex(), &obs);
-    assert_eq!(belief.observed_meta_prob(), MAX_META_PROB_IN_POOL_VARIANT);
+    // Tier-1 monotonicity: while canonical pool candidate is alive, Tier-2 variant stays 0.0.
+    assert_eq!(belief.observed_meta_prob(), 0.0);
     (b, obs, belief)
 }
 
@@ -257,7 +258,8 @@ fn in_pool_shell_keeps_its_variant_cap_after_the_canonical_moves_are_refuted() {
     belief.sync(dex(), &obs);
     assert!(belief.is_fallback() && belief.observed_meta_active());
     assert!(
-        belief.observed_meta_prob() <= MAX_META_PROB_IN_POOL_VARIANT,
+        belief.observed_meta_prob() > 0.0
+            && belief.observed_meta_prob() <= MAX_META_PROB_IN_POOL_VARIANT,
         "same preview shell now gets {}",
         belief.observed_meta_prob()
     );
@@ -573,7 +575,25 @@ fn verified_hidden_power_can_reach_an_off_shell_battle_as_its_observed_type() {
 
 #[test]
 fn legacy_preview_search_samples_the_active_team_variant() {
-    let (b, obs, belief) = in_pool_variant();
+    // Off-pool observed team is active at Team Preview (Tier 2).
+    let mut sets = vec![zapdos_set()];
+    let mut variant = team(zapdos(&["detect"]));
+    for species in ["Snorlax", "Cloyster", "Marowak", "Gengar", "Machamp"] {
+        sets.push(
+            serde_json::from_value(json!({"species":species,"name":species,"level":50,
+            "gender":"M","moves":["rest"]}))
+            .unwrap(),
+        );
+        variant["mons"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"species":species,"level":50,
+            "gender":"M","has_item":false}));
+    }
+    let b = battle(&sets, Ruleset::PsStadium2);
+    let obs = Observer::new(&b, 0);
+    let belief = with_meta(&obs, pool(json!([variant]), json!([])));
+    assert!(belief.observed_meta_active());
     let cfg = RmConfig {
         horizon: 1,
         settlement: LeafSettlementMode::LegacyRollout,
@@ -600,7 +620,7 @@ fn legacy_preview_search_samples_the_active_team_variant() {
     );
     assert!(
         variant_samples > 0,
-        "sampled {variant_samples}/{samples} Detect worlds at 35% mass"
+        "sampled {variant_samples}/{samples} Detect worlds at active off-pool mass"
     );
 }
 

@@ -1,11 +1,17 @@
 //! Zero-imagination observed human meta-knowledge pool (`observed-meta-v1`).
 //!
-//! Stores ONLY strictly observed partial team evidence (`ObservedTeamEntry`)
-//! and strictly complete observed 4-move per-species sets (`VerifiedSetEntry`)
-//! recovered from live human games through the single authoritative `Observer`
-//! pipeline. Unknown moves, unrevealed items, and unseen bench mons remain
-//! explicitly unknown (`[]` / `None`) and are completed dynamically across
-//! search worlds by `Belief`'s Bayesian multi-world sampler.
+//! Strictly separates **Knowledge** (verified support of real human builds) from
+//! **Belief** (posterior weights):
+//! - `observed_teams`: strictly observed partial team evidence (`0..=4` moves,
+//!   `Option<item>`, deductive `excluded_items`, `hp_type_mask`, `observed_maxhp`)
+//!   activated **only in Tier 2 fallback** (`self.alive.is_empty()`), leaving
+//!   consistent Tier-1 `belief-pool` matches 0-ULP untouched.
+//! - `verified_sets`: single-match verified 4-move sets enriching Tier-A/Tier-B
+//!   species carriers on unseen 6-mon shells.
+//! - `observed_cooccurrences`: single-match verified 2–3 move novel combinations
+//!   (ZERO padded filler moves) enriching **Tier-B conditional co-occurrence only**
+//!   so partial observations generalize across unseen 6-mon shells without ever
+//!   fabricating missing slots.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -59,11 +65,23 @@ pub struct ObservedTeamEntry {
     pub id: String,
     #[serde(default = "default_one")]
     pub games: usize,
+    /// Independent players/sessions contributing to this observed team.
+    /// Prevents a single player grinding rematches from inflating global prior weight.
+    #[serde(default)]
+    pub sessions: Option<usize>,
     #[serde(default)]
     pub matches_pool_shell: bool,
     #[serde(default)]
     pub contradicts_pool: bool,
     pub mons: Vec<ObservedMonEntry>,
+}
+
+impl ObservedTeamEntry {
+    /// Effective independent-session count for empirical-Bayes shrinkage
+    /// (falls back to `games` when `sessions` is omitted in hand-written fixtures).
+    pub fn effective_sessions(&self) -> usize {
+        self.sessions.unwrap_or(self.games).max(1)
+    }
 }
 
 fn default_one() -> usize {
@@ -88,7 +106,32 @@ pub struct VerifiedSetEntry {
     #[serde(default = "default_one")]
     pub games: usize,
     #[serde(default)]
+    pub sessions: Option<usize>,
+    #[serde(default)]
     pub novel_to_bp3: bool,
+}
+
+/// Strictly single-match 2- or 3-move novel combination (zero padded moves)
+/// used exclusively in Tier-B conditional move co-occurrence.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ObservedCooccurrenceEntry {
+    pub species: String,
+    pub level: u8,
+    #[serde(default)]
+    pub gender: String,
+    #[serde(default = "default_true")]
+    pub has_item: bool,
+    pub moves: Vec<String>,
+    #[serde(default)]
+    pub item: Option<String>,
+    #[serde(default = "default_hp_mask")]
+    pub hp_type_mask: u16,
+    #[serde(default)]
+    pub observed_maxhp: Option<i32>,
+    #[serde(default = "default_one")]
+    pub games: usize,
+    #[serde(default)]
+    pub sessions: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -101,9 +144,11 @@ struct RawObservedMeta {
     observed_teams: Vec<ObservedTeamEntry>,
     #[serde(default)]
     verified_sets: Vec<VerifiedSetEntry>,
+    #[serde(default)]
+    observed_cooccurrences: Vec<ObservedCooccurrenceEntry>,
 }
 
-/// Cached carrier record synthesized from a strictly 4-move `VerifiedSetEntry`.
+/// Cached carrier record synthesized from a strictly verified single-match entry.
 /// When `item_unknown == true`, `set.item` is `"?"` (sentinel whose `toid` is empty)
 /// and `Belief` fills the held item dynamically from the species item distribution
 /// + Item Clause rather than assuming a fabricated item.
@@ -117,8 +162,11 @@ pub(crate) struct VerifiedCarrier {
 pub struct ObservedMetaPool {
     observed_teams: Vec<ObservedTeamEntry>,
     verified_sets: Vec<VerifiedSetEntry>,
+    observed_cooccurrences: Vec<ObservedCooccurrenceEntry>,
     castle_carriers: OnceLock<Vec<VerifiedCarrier>>,
     ps_carriers: OnceLock<Vec<VerifiedCarrier>>,
+    castle_cooc_carriers: OnceLock<Vec<VerifiedCarrier>>,
+    ps_cooc_carriers: OnceLock<Vec<VerifiedCarrier>>,
 }
 
 impl std::fmt::Debug for ObservedMetaPool {
@@ -126,6 +174,7 @@ impl std::fmt::Debug for ObservedMetaPool {
         f.debug_struct("ObservedMetaPool")
             .field("observed_teams", &self.observed_teams.len())
             .field("verified_sets", &self.verified_sets.len())
+            .field("observed_cooccurrences", &self.observed_cooccurrences.len())
             .finish()
     }
 }
@@ -364,216 +413,263 @@ impl ObservedTeamEntry {
     }
 }
 
-impl VerifiedSetEntry {
-    fn to_carrier(&self, dex: &Dex, ruleset: Ruleset) -> Option<VerifiedCarrier> {
-        if self.moves.len() != 4 || !(1..=100).contains(&self.level) {
+#[allow(clippy::too_many_arguments)]
+fn build_verified_carrier(
+    dex: &Dex,
+    ruleset: Ruleset,
+    species: &str,
+    level: u8,
+    gender_raw: &str,
+    has_item: bool,
+    raw_moves: &[String],
+    min_moves: usize,
+    max_moves: usize,
+    raw_item: Option<&str>,
+    raw_hp_mask: u16,
+    observed_maxhp: Option<i32>,
+    eff_sessions: usize,
+) -> Option<VerifiedCarrier> {
+    if raw_moves.len() < min_moves || raw_moves.len() > max_moves || !(1..=100).contains(&level) {
+        return None;
+    }
+    let sp_id = dex.species.id(&toid(species))?;
+    let sp_data = dex.species.get(sp_id);
+    let sp_key = dex.species.key(sp_id);
+    let gender = parse_gender(gender_raw);
+
+    // Enforce strictly distinct canonical base moves (no case duplicates or
+    // generic+typed Hidden Power duplicates).
+    let mut moves: Vec<String> = Vec::with_capacity(raw_moves.len());
+    let mut seen_base: Vec<String> = Vec::with_capacity(raw_moves.len());
+    let mut explicit_hp_mask = u16::MAX;
+    for raw_mv in raw_moves {
+        let key = toid(raw_mv);
+        if key.is_empty() || !format_move_legal_at_level_for(sp_key, &key, level, ruleset) {
             return None;
         }
-        let sp_id = dex.species.id(&toid(&self.species))?;
-        let sp_data = dex.species.get(sp_id);
-        let sp_key = dex.species.key(sp_id);
-        let gender = parse_gender(&self.gender);
-
-        // Enforce 4 strictly distinct canonical base moves (no case duplicates or
-        // generic+typed Hidden Power duplicates).
-        let mut moves: Vec<String> = Vec::with_capacity(4);
-        let mut seen_base: Vec<String> = Vec::with_capacity(4);
-        let mut explicit_hp_mask = u16::MAX;
-        for raw_mv in &self.moves {
-            let key = toid(raw_mv);
-            if key.is_empty() || !format_move_legal_at_level_for(sp_key, &key, self.level, ruleset)
-            {
-                return None;
-            }
-            let mv_id = dex.moves.id(&key)?;
-            let base = if key.starts_with("hiddenpower") {
-                "hiddenpower".to_string()
-            } else {
-                key.clone()
-            };
-            if seen_base.contains(&base) {
-                return None;
-            }
-            if let Some(bit) = explicit_hp_bit(dex, mv_id) {
-                explicit_hp_mask &= bit;
-                if explicit_hp_mask == 0 {
-                    return None;
-                }
-            }
-            seen_base.push(base);
-            moves.push(key);
-        }
-        if moves.len() != 4 {
+        let mv_id = dex.moves.id(&key)?;
+        let base = if key.starts_with("hiddenpower") {
+            "hiddenpower".to_string()
+        } else {
+            key.clone()
+        };
+        if seen_base.contains(&base) {
             return None;
         }
+        if let Some(bit) = explicit_hp_bit(dex, mv_id) {
+            explicit_hp_mask &= bit;
+            if explicit_hp_mask == 0 {
+                return None;
+            }
+        }
+        seen_base.push(base);
+        moves.push(key);
+    }
+    if moves.len() < min_moves || moves.len() > max_moves {
+        return None;
+    }
 
-        let has_hp_move = moves.iter().any(|m| m.starts_with("hiddenpower"));
-        let mut hp_mask = self.hp_type_mask & explicit_hp_mask;
+    let has_hp_move = moves.iter().any(|m| m.starts_with("hiddenpower"));
+    let mut hp_mask = raw_hp_mask & explicit_hp_mask;
+    if hp_mask == 0 {
+        return None;
+    }
+    if moves.len() == 4 && !has_hp_move && hp_mask != u16::MAX {
+        return None;
+    }
+    if hp_mask != u16::MAX {
+        hp_mask &= hp_evidence::possible_types(dex, sp_id, gender);
         if hp_mask == 0 {
             return None;
         }
-        if !has_hp_move && hp_mask != u16::MAX {
-            return None;
-        }
-        if hp_mask != u16::MAX {
-            hp_mask &= hp_evidence::possible_types(dex, sp_id, gender);
-            if hp_mask == 0 {
-                return None;
-            }
-        }
+    }
 
-        // Only narrow generic "hiddenpower" to typed move when hp_mask proves a single type.
-        if hp_mask.count_ones() == 1 {
-            let idx = hp_mask.trailing_zeros() as usize;
-            if let Some(&ty_name) = hp_evidence::TYPES.get(idx) {
-                let typed = format!("hiddenpower{}", ty_name.to_ascii_lowercase());
-                if dex.moves.id(&typed).is_some() {
-                    for mv in &mut moves {
-                        if mv == "hiddenpower" {
-                            *mv = typed.clone();
-                        }
+    // Only narrow generic "hiddenpower" to typed move when hp_mask proves a single type.
+    if hp_mask.count_ones() == 1 {
+        let idx = hp_mask.trailing_zeros() as usize;
+        if let Some(&ty_name) = hp_evidence::TYPES.get(idx) {
+            let typed = format!("hiddenpower{}", ty_name.to_ascii_lowercase());
+            if dex.moves.id(&typed).is_some() {
+                for mv in &mut moves {
+                    if mv == "hiddenpower" {
+                        *mv = typed.clone();
                     }
                 }
             }
         }
+    }
 
-        let has_item_str = self.item.as_deref().is_some_and(|s| !s.trim().is_empty());
-        if !self.has_item && has_item_str {
-            return None;
-        }
-        let item_unknown = self.has_item && !has_item_str;
-        let item = if !self.has_item {
+    let has_item_str = raw_item.is_some_and(|s| !s.trim().is_empty());
+    if !has_item && has_item_str {
+        return None;
+    }
+    let item_unknown = has_item && !has_item_str;
+    let item = if !has_item {
+        String::new()
+    } else if item_unknown {
+        // Sentinel unknown-item tag (toid("?") == "") so Belief distinguishes
+        // unrevealed items from true itemless sets and fills them dynamically
+        // via the species item distribution + Item Clause.
+        "?".to_string()
+    } else {
+        let iid = dex.items.id(&toid(raw_item.unwrap_or("")))?;
+        dex.items.key(iid).to_string()
+    };
+
+    let gender_opt = match gender {
+        Gender::M => Some("M".to_string()),
+        Gender::F => Some("F".to_string()),
+        Gender::N => Some("N".to_string()),
+    };
+
+    // Construct via the real engine + exact Gen 2 gender/HP/maxHP projection so
+    // the cached carrier's IVs and EVs match engine physics bit-for-bit.
+    let mut probe_set = PokemonSet {
+        name: sp_data.name.clone(),
+        species: sp_data.name.clone(),
+        item: if item_unknown {
             String::new()
-        } else if item_unknown {
-            // Sentinel unknown-item tag (toid("?") == "") so Belief distinguishes
-            // unrevealed items from true itemless sets and fills them dynamically
-            // via the species item distribution + Item Clause.
-            "?".to_string()
         } else {
-            let iid = dex.items.id(&toid(self.item.as_deref().unwrap_or("")))?;
-            dex.items.key(iid).to_string()
-        };
+            item.clone()
+        },
+        ability: "No Ability".to_string(),
+        moves: moves.clone(),
+        evs: Some(default_max_evs()),
+        gender: gender_opt.clone(),
+        ivs: None,
+        level,
+        happiness: Some(255),
+    };
+    apply_castle_gender_ivs(dex, &mut probe_set, gender, Ruleset::castle_free());
 
-        let gender_opt = match gender {
-            Gender::M => Some("M".to_string()),
-            Gender::F => Some("F".to_string()),
-            Gender::N => Some("N".to_string()),
-        };
+    let built = Battle::from_fixture_with_ruleset(
+        dex,
+        "1,2,3,4",
+        std::slice::from_ref(&probe_set),
+        std::slice::from_ref(&probe_set),
+        ruleset,
+    )
+    .ok()?;
+    let mut mon = built.sides[0].roster[0].clone();
 
-        // Construct via the real engine + exact Gen 2 gender/HP/maxHP projection so
-        // the cached carrier's IVs and EVs match engine physics bit-for-bit.
-        let mut probe_set = PokemonSet {
-            name: sp_data.name.clone(),
-            species: sp_data.name.clone(),
-            item: if item_unknown {
-                String::new()
-            } else {
-                item.clone()
-            },
-            ability: "No Ability".to_string(),
-            moves: moves.clone(),
-            evs: Some(default_max_evs()),
-            gender: gender_opt.clone(),
-            ivs: None,
-            level: self.level,
-            happiness: Some(255),
-        };
-        // Always apply Gen 2 gender DV constraints (works identically on Castle and PS).
-        apply_castle_gender_ivs(dex, &mut probe_set, gender, Ruleset::castle_free());
-
-        let built = Battle::from_fixture_with_ruleset(
-            dex,
-            "1,2,3,4",
-            std::slice::from_ref(&probe_set),
-            std::slice::from_ref(&probe_set),
-            ruleset,
-        )
-        .ok()?;
-        let mut mon = built.sides[0].roster[0].clone();
-
-        // Project onto hp_mask + observed_maxhp while preserving gender.
-        let needs_proj = mon.gender != gender
-            || self.observed_maxhp.is_some_and(|m| mon.base_maxhp != m)
-            || (has_hp_move
-                && hp_mask != u16::MAX
-                && !pokemon_hp_type_bit(dex, &mon).is_some_and(|bit| hp_mask & bit != 0));
-        if needs_proj {
-            // Note: hp_evidence::project_deterministic_with_maxhp checks `modeled_type`
-            // which for a typed `hiddenpower<ty>` reads the move's type rather than
-            // `base_hp_type`. Project using a generic `"hiddenpower"` slot when checking
-            // IV-derived `base_hp_type`, so `set_ivs` always produce the proven `base_hp_type`.
-            let mut proj_input = mon.clone();
-            if has_hp_move {
-                if let Some(generic_hp) = dex.moves.id("hiddenpower") {
-                    for slot in &mut proj_input.base_move_slots {
-                        if dex.moves.key(slot.id).starts_with("hiddenpower") {
-                            slot.id = generic_hp;
-                        }
-                    }
-                    proj_input.move_slots = proj_input.base_move_slots;
-                }
-            }
-            if let Some(projected) = hp_evidence::project_deterministic_with_maxhp(
-                dex,
-                &proj_input,
-                gender,
-                hp_mask,
-                self.observed_maxhp,
-            ) {
-                mon = projected;
-            }
-        }
-
-        let final_set = PokemonSet {
-            name: sp_data.name.clone(),
-            species: sp_data.name.clone(),
-            item,
-            ability: "No Ability".to_string(),
-            moves,
-            evs: Some(extract_evs_map(&mon)),
-            gender: gender_opt,
-            ivs: Some(extract_ivs_map(&mon)),
-            level: self.level,
-            happiness: Some(255),
-        };
-
-        // Round-trip physical verification against the engine.
-        let mut verify_set = final_set.clone();
-        if item_unknown {
-            verify_set.item.clear();
-        }
-        let verified_b = Battle::from_fixture_with_ruleset(
-            dex,
-            "1,2,3,4",
-            std::slice::from_ref(&verify_set),
-            std::slice::from_ref(&verify_set),
-            ruleset,
-        )
-        .ok()?;
-        let vp = &verified_b.sides[0].roster[0];
-        if vp.gender != gender {
-            return None;
-        }
-        if let Some(expected_hp) = self.observed_maxhp {
-            if vp.base_maxhp != expected_hp {
-                return None;
-            }
-        }
-        if has_hp_move
+    let needs_proj = mon.gender != gender
+        || observed_maxhp.is_some_and(|m| mon.base_maxhp != m)
+        || (has_hp_move
             && hp_mask != u16::MAX
-            && !pokemon_hp_type_bit(dex, vp).is_some_and(|bit| hp_mask & bit != 0)
-        {
+            && !pokemon_hp_type_bit(dex, &mon).is_some_and(|bit| hp_mask & bit != 0));
+    if needs_proj {
+        let mut proj_input = mon.clone();
+        if has_hp_move {
+            if let Some(generic_hp) = dex.moves.id("hiddenpower") {
+                for slot in &mut proj_input.base_move_slots {
+                    if dex.moves.key(slot.id).starts_with("hiddenpower") {
+                        slot.id = generic_hp;
+                    }
+                }
+                proj_input.move_slots = proj_input.base_move_slots;
+            }
+        }
+        if let Some(projected) = hp_evidence::project_deterministic_with_maxhp(
+            dex,
+            &proj_input,
+            gender,
+            hp_mask,
+            observed_maxhp,
+        ) {
+            mon = projected;
+        }
+    }
+
+    let final_set = PokemonSet {
+        name: sp_data.name.clone(),
+        species: sp_data.name.clone(),
+        item,
+        ability: "No Ability".to_string(),
+        moves,
+        evs: Some(extract_evs_map(&mon)),
+        gender: gender_opt,
+        ivs: Some(extract_ivs_map(&mon)),
+        level,
+        happiness: Some(255),
+    };
+
+    // Round-trip physical verification against the engine.
+    let mut verify_set = final_set.clone();
+    if item_unknown {
+        verify_set.item.clear();
+    }
+    let verified_b = Battle::from_fixture_with_ruleset(
+        dex,
+        "1,2,3,4",
+        std::slice::from_ref(&verify_set),
+        std::slice::from_ref(&verify_set),
+        ruleset,
+    )
+    .ok()?;
+    let vp = &verified_b.sides[0].roster[0];
+    if vp.gender != gender {
+        return None;
+    }
+    if let Some(expected_hp) = observed_maxhp {
+        if vp.base_maxhp != expected_hp {
             return None;
         }
+    }
+    if has_hp_move
+        && hp_mask != u16::MAX
+        && !pokemon_hp_type_bit(dex, vp).is_some_and(|bit| hp_mask & bit != 0)
+    {
+        return None;
+    }
 
-        // Tempered prior weight: strong enough to surface real human 4-move sets in
-        // Tier-A bayesian_loadout_draw without overwhelming belief-pool-v3.
-        let weight = 0.25 * (1.0 + (self.games.max(1) as f64).ln()).min(2.5);
-        Some(VerifiedCarrier {
-            set: final_set,
-            weight,
-            item_unknown,
-        })
+    // Tempered session-based prior weight (independent players/sessions, never raw rematch count).
+    let weight = 0.25 * (1.0 + (eff_sessions.max(1) as f64).ln()).min(2.0);
+    Some(VerifiedCarrier {
+        set: final_set,
+        weight,
+        item_unknown,
+    })
+}
+
+impl VerifiedSetEntry {
+    fn to_carrier(&self, dex: &Dex, ruleset: Ruleset) -> Option<VerifiedCarrier> {
+        let eff_sessions = self.sessions.unwrap_or(self.games).max(1);
+        build_verified_carrier(
+            dex,
+            ruleset,
+            &self.species,
+            self.level,
+            &self.gender,
+            self.has_item,
+            &self.moves,
+            4,
+            4,
+            self.item.as_deref(),
+            self.hp_type_mask,
+            self.observed_maxhp,
+            eff_sessions,
+        )
+    }
+}
+
+impl ObservedCooccurrenceEntry {
+    fn to_carrier(&self, dex: &Dex, ruleset: Ruleset) -> Option<VerifiedCarrier> {
+        let eff_sessions = self.sessions.unwrap_or(self.games).max(1);
+        build_verified_carrier(
+            dex,
+            ruleset,
+            &self.species,
+            self.level,
+            &self.gender,
+            self.has_item,
+            &self.moves,
+            2,
+            3,
+            self.item.as_deref(),
+            self.hp_type_mask,
+            self.observed_maxhp,
+            eff_sessions,
+        )
     }
 }
 
@@ -582,8 +678,11 @@ impl ObservedMetaPool {
         Arc::new(Self {
             observed_teams: Vec::new(),
             verified_sets: Vec::new(),
+            observed_cooccurrences: Vec::new(),
             castle_carriers: OnceLock::new(),
             ps_carriers: OnceLock::new(),
+            castle_cooc_carriers: OnceLock::new(),
+            ps_cooc_carriers: OnceLock::new(),
         })
     }
 
@@ -606,8 +705,11 @@ impl ObservedMetaPool {
         Ok(Self {
             observed_teams: raw.observed_teams,
             verified_sets: raw.verified_sets,
+            observed_cooccurrences: raw.observed_cooccurrences,
             castle_carriers: OnceLock::new(),
             ps_carriers: OnceLock::new(),
+            castle_cooc_carriers: OnceLock::new(),
+            ps_cooc_carriers: OnceLock::new(),
         })
     }
 
@@ -624,7 +726,9 @@ impl ObservedMetaPool {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.observed_teams.is_empty() && self.verified_sets.is_empty()
+        self.observed_teams.is_empty()
+            && self.verified_sets.is_empty()
+            && self.observed_cooccurrences.is_empty()
     }
 
     pub fn observed_teams(&self) -> &[ObservedTeamEntry] {
@@ -633,6 +737,10 @@ impl ObservedMetaPool {
 
     pub fn verified_sets(&self) -> &[VerifiedSetEntry] {
         &self.verified_sets
+    }
+
+    pub fn observed_cooccurrences(&self) -> &[ObservedCooccurrenceEntry] {
+        &self.observed_cooccurrences
     }
 
     pub(crate) fn verified_carriers_for(&self, dex: &Dex, ruleset: Ruleset) -> &[VerifiedCarrier] {
@@ -648,6 +756,29 @@ impl ObservedMetaPool {
                 Ruleset::PsStadium2
             };
             self.verified_sets
+                .iter()
+                .filter_map(|v| v.to_carrier(dex, eff_ruleset))
+                .collect()
+        })
+    }
+
+    pub(crate) fn cooccurrence_carriers_for(
+        &self,
+        dex: &Dex,
+        ruleset: Ruleset,
+    ) -> &[VerifiedCarrier] {
+        let slot = if ruleset.learnset_policy() == LearnsetPolicy::CastleJpEvents {
+            &self.castle_cooc_carriers
+        } else {
+            &self.ps_cooc_carriers
+        };
+        slot.get_or_init(|| {
+            let eff_ruleset = if ruleset.learnset_policy() == LearnsetPolicy::CastleJpEvents {
+                Ruleset::castle_free()
+            } else {
+                Ruleset::PsStadium2
+            };
+            self.observed_cooccurrences
                 .iter()
                 .filter_map(|v| v.to_carrier(dex, eff_ruleset))
                 .collect()

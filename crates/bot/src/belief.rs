@@ -847,9 +847,9 @@ pub const DEFAULT_REMATCH_SAME_PROB: f64 = 0.75;
 /// Maximum mixture weight assigned to observed-meta partial team hypotheses
 /// when the opponent's 6-mon shell is off-pool (`alive.is_empty()`), leaving at
 /// least `1 - MAX_META_PROB_OFFPOOL` support on generic fallback worlds.
-pub const MAX_META_PROB_OFFPOOL: f64 = 0.65;
-/// Maximum mixture weight assigned to observed-meta human variants when the
-/// opponent's 6-mon shell already matches a canonical `belief-pool` team.
+pub const MAX_META_PROB_OFFPOOL: f64 = 0.55;
+/// Maximum mixture weight assigned to observed-meta human variants when an
+/// in-pool 6-mon shell falls back after canonical moves/items are refuted.
 pub const MAX_META_PROB_IN_POOL_VARIANT: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2981,7 +2981,11 @@ impl Belief {
     }
 
     fn sync_observed_meta(&mut self, dex: &Dex, obs: &Observer) {
-        if self.pinned || !self.allow_meta_children {
+        // Tier-1 monotonicity law: while canonical `belief-pool` candidates remain
+        // consistent (`!self.alive.is_empty()`), never dilute Turn-0 / in-pool search
+        // with partial human variants. Tier 2 activates strictly on fallback
+        // (off-pool shells, or in-pool shells after canonical moves are refuted).
+        if self.pinned || !self.allow_meta_children || !self.alive.is_empty() {
             self.meta_children.clear();
             self.meta_total_prob = 0.0;
             return;
@@ -2998,7 +3002,7 @@ impl Belief {
         }
         let mut prev_children = std::mem::take(&mut self.meta_children);
         let mut next_children: Vec<ObservedMetaChild> = Vec::new();
-        let mut g_eff_total = 0.0f64;
+        let mut eff_n_total = 0.0f64;
         let mut raw_w_sum = 0.0f64;
         for (entry_idx, entry) in meta.observed_teams().iter().enumerate() {
             let Some(meta_obs) = entry.to_observer(dex, obs.side(), self.ruleset) else {
@@ -3040,15 +3044,11 @@ impl Belief {
             child.pick_draws = self.pick_draws.clone();
             child.observed_meta = self.observed_meta.clone();
             child.refilter(dex, &merged);
-            // If canonical belief-pool already subsumes this merged hypothesis,
-            // skip it so we never double-count `self.alive`.
-            if !self.alive.is_empty() && !child.alive.is_empty() {
-                continue;
-            }
-            let games = entry.games.max(1);
-            let w = (games as f64).sqrt();
-            let g_eff = (games.min(10)) as f64;
-            g_eff_total += g_eff;
+            // Empirical-Bayes shrinkage on independent sessions/players (never raw rematch counts).
+            let sessions = entry.effective_sessions();
+            let w = (sessions as f64).sqrt();
+            let eff_n = (sessions.min(4)) as f64;
+            eff_n_total += eff_n;
             raw_w_sum += w;
             next_children.push(ObservedMetaChild {
                 entry_idx,
@@ -3065,17 +3065,16 @@ impl Belief {
         for mc in &mut next_children {
             mc.weight /= raw_w_sum;
         }
-        // Keep the in-pool variant cap whenever the preview shell belongs to the
-        // candidate pool (even after canonical moves are refuted mid-game).
-        let is_in_pool_shell = !self.alive.is_empty()
-            || self.cands.iter().any(|c| c.refs.is_some())
+        // Keep the tighter variant cap whenever the preview shell belongs to the
+        // canonical candidate pool (even after canonical moves are refuted mid-game).
+        let is_in_pool_shell = self.cands.iter().any(|c| c.refs.is_some())
             || next_children
                 .iter()
                 .any(|mc| meta.observed_teams()[mc.entry_idx].matches_pool_shell);
         self.meta_total_prob = if !is_in_pool_shell {
-            (g_eff_total / (g_eff_total + 2.0)).min(MAX_META_PROB_OFFPOOL)
+            (eff_n_total / (eff_n_total + 2.0)).min(MAX_META_PROB_OFFPOOL)
         } else {
-            (g_eff_total / (g_eff_total + 4.0)).min(MAX_META_PROB_IN_POOL_VARIANT)
+            (eff_n_total / (eff_n_total + 3.0)).min(MAX_META_PROB_IN_POOL_VARIANT)
         };
         self.meta_children = next_children;
     }
@@ -3619,6 +3618,65 @@ impl Belief {
         out
     }
 
+    /// Tier-3 single-match 2–3 move co-occurrence carriers (zero padded moves).
+    /// Consumed ONLY by Tier-B conditional move co-occurrence when no 4-move
+    /// Tier-A set matches `mo.revealed_moves`, leaving standard sets 0-ULP untouched.
+    fn bayesian_cooccurrence_carriers<'a>(
+        &'a self,
+        dex: &Dex,
+        mo: &MonObs,
+        slot: usize,
+        obs_mons: &[MonObs],
+    ) -> Vec<(&'a PokemonSet, f64)> {
+        let Some(meta) = self.observed_meta.as_deref() else {
+            return Vec::new();
+        };
+        let level_aware = self.fallback_policy == FallbackPolicy::Bayesian;
+        let poss_hp = mo.hp_type_mask
+            & crate::hp_evidence::possible_types_with_maxhp(
+                dex,
+                mo.species,
+                mo.level,
+                mo.gender,
+                mo.observed_maxhp,
+            );
+        let mut out = Vec::new();
+        for vc in meta.cooccurrence_carriers_for(dex, self.ruleset) {
+            if dex.species.id(&toid(&vc.set.species)) != Some(mo.species) {
+                continue;
+            }
+            let level_mult = if level_aware && vc.set.level != mo.level {
+                0.25
+            } else {
+                1.0
+            };
+            let hp_mult = if vc
+                .set
+                .moves
+                .iter()
+                .any(|m| explicit_hp_contradicted(dex, m, poss_hp, mo.hp_type_mask))
+            {
+                0.02
+            } else {
+                1.0
+            };
+            let item_mult = if vc.item_unknown {
+                1.0
+            } else {
+                let carrier_item = dex.items.id(&toid(&vc.set.item));
+                if carrier_item.is_some() == mo.preview_has_item
+                    && !Observer::is_item_excluded_for_slot(dex, obs_mons, slot, carrier_item)
+                {
+                    1.5
+                } else {
+                    1.0
+                }
+            };
+            out.push((&vc.set, vc.weight * level_mult * hp_mult * item_mult));
+        }
+        out
+    }
+
     fn resolve_non_excluded_item(
         &self,
         dex: &Dex,
@@ -3910,18 +3968,23 @@ impl Belief {
         // Conditional move co-occurrence + non-dominated learnset backoff for any remaining open slots
         // (fires when a novel move combination was revealed or when a template move
         // was level-filtered).
-        if moves.len() < 4 && !carriers.is_empty() {
+        let cooc_carriers = if moves.len() < 4 {
+            self.bayesian_cooccurrence_carriers(dex, mo, slot, obs_mons)
+        } else {
+            Vec::new()
+        };
+        if moves.len() < 4 && (!carriers.is_empty() || !cooc_carriers.is_empty()) {
             let mut move_scores: Vec<(MoveId, String, f64, f64, f64)> = Vec::new();
             let mut max_overlap = 0usize;
             let mut total_carrier_w = 0.0f64;
             let mut max_overlap_w = 0.0f64;
             let castle_filter_hp_carriers = self.ruleset.is_castle()
-                && carriers.iter().any(|(s, _)| {
+                && carriers.iter().chain(cooc_carriers.iter()).any(|(s, _)| {
                     !s.moves
                         .iter()
                         .any(|m| explicit_hp_contradicted(dex, m, poss_hp, mo.hp_type_mask))
                 });
-            for &(s, w) in &carriers {
+            for &(s, w) in carriers.iter().chain(cooc_carriers.iter()) {
                 if castle_filter_hp_carriers
                     && s.moves
                         .iter()
@@ -3947,7 +4010,7 @@ impl Belief {
                     max_overlap_w += w;
                 }
             }
-            for &(s, w) in &carriers {
+            for &(s, w) in carriers.iter().chain(cooc_carriers.iter()) {
                 if castle_filter_hp_carriers
                     && s.moves
                         .iter()
@@ -4923,7 +4986,9 @@ impl Belief {
             }
         } else if mo.revealed_moves.len() < 4 {
             // Tier B: Novel move combination (or unseen prior species) — conditional
-            // move co-occurrence + non-dominated learnset backoff over open slots.
+            // move co-occurrence (including single-match 2–3 move Tier-3 observations)
+            // + non-dominated learnset backoff over open slots.
+            let cooc_carriers = self.bayesian_cooccurrence_carriers(dex, mo, slot, obs_mons);
             let base_moves: Vec<String> = distinct_revealed_moves(dex, mo)
                 .into_iter()
                 .map(|m| dex.moves.key(m).to_string())
@@ -4933,12 +4998,12 @@ impl Belief {
             let mut total_carrier_w = 0.0f64;
             let mut max_overlap_w = 0.0f64;
             let castle_filter_hp_carriers = self.ruleset.is_castle()
-                && carriers.iter().any(|(s, _)| {
+                && carriers.iter().chain(cooc_carriers.iter()).any(|(s, _)| {
                     !s.moves
                         .iter()
                         .any(|m| explicit_hp_contradicted(dex, m, poss_hp, mo.hp_type_mask))
                 });
-            for &(s, w) in &carriers {
+            for &(s, w) in carriers.iter().chain(cooc_carriers.iter()) {
                 if castle_filter_hp_carriers
                     && s.moves
                         .iter()
@@ -4967,7 +5032,7 @@ impl Belief {
 
             // (MoveId, display_name, co_occurrence_score, w_in_max_overlap, w_in_all)
             let mut move_scores: Vec<(MoveId, String, f64, f64, f64)> = Vec::new();
-            for &(s, w) in &carriers {
+            for &(s, w) in carriers.iter().chain(cooc_carriers.iter()) {
                 if castle_filter_hp_carriers
                     && s.moves
                         .iter()
