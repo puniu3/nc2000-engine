@@ -1533,6 +1533,18 @@ impl Observer {
             if cur.revealed_moves.len() > 4 {
                 return None;
             }
+            // Sketch overlay forbids duplicate moves in Gen 2: if a live Sketch
+            // copied `copied`, any historical hypothesis that already knew `copied`
+            // is contradicted.
+            if let Some(copied) = cur.sketch_overlay {
+                if pm
+                    .revealed_moves
+                    .iter()
+                    .any(|&m| move_matches(dex, m, copied))
+                {
+                    return None;
+                }
+            }
 
             // 2. Original held item + deductive exclusions.
             match (cur.item.original, pm.item.original) {
@@ -1565,8 +1577,17 @@ impl Observer {
                 _ => {}
             }
 
-            // 4. Hidden Power type mask intersection (+ max HP realizability).
-            let hp_mask = cur.hp_type_mask & pm.hp_type_mask;
+            // 4. Hidden Power type mask intersection (+ explicit typed HP moves + max HP realizability).
+            let mut hp_mask = cur.hp_type_mask & pm.hp_type_mask;
+            for &m in &cur.revealed_moves {
+                let key = dex.moves.key(m);
+                if key != "hiddenpower" && key.starts_with("hiddenpower") {
+                    let ty = dex.moves.get(m).move_type.as_str();
+                    if let Some(idx) = crate::hp_evidence::TYPES.iter().position(|t| *t == ty) {
+                        hp_mask &= 1u16 << idx;
+                    }
+                }
+            }
             if hp_mask == 0 {
                 return None;
             }

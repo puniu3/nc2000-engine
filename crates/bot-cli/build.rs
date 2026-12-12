@@ -34,6 +34,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../data/search-profiles.json");
     println!("cargo:rerun-if-changed=../../data/team-pool-v5/team-pool.json");
     println!("cargo:rerun-if-changed=../../data/belief-pool-v3/belief-pool.json");
+    println!("cargo:rerun-if-changed=../../data/observed-meta-v1/observed-meta.json");
     println!("cargo:rerun-if-changed=../../data/gen2stadium2.json");
     println!("cargo:rerun-if-changed=../../data/learnsets-gen2.json");
     println!("cargo:rerun-if-changed=assets/alphared-icon.png");

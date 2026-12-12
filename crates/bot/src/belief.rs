@@ -93,6 +93,7 @@ use nc2000_engine::state::{
 use nc2000_engine::validate::{validate_team_with_ruleset, CastleRules, Learnsets};
 
 use crate::observe::{move_matches, MonObs, Observer};
+use crate::observed_meta::ObservedMetaPool;
 use crate::preview::MetaPool;
 use crate::pick_prior::{PickDistribution, PickPrior, PreviewMon};
 use crate::prior::{BeliefPrior, SpeciesPrior};
@@ -843,15 +844,26 @@ impl LoadoutDraw {
 /// Default prior probability `P(same team | same opponent & same preview shell)`
 /// when a rematch observer from the previous match is installed.
 pub const DEFAULT_REMATCH_SAME_PROB: f64 = 0.75;
+/// Maximum mixture weight assigned to observed-meta partial team hypotheses
+/// when the opponent's 6-mon shell is off-pool (`alive.is_empty()`), leaving at
+/// least `1 - MAX_META_PROB_OFFPOOL` support on generic fallback worlds.
+pub const MAX_META_PROB_OFFPOOL: f64 = 0.65;
+/// Maximum mixture weight assigned to observed-meta human variants when the
+/// opponent's 6-mon shell already matches a canonical `belief-pool` team.
+pub const MAX_META_PROB_IN_POOL_VARIANT: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TeamPlanPick {
     Pool(usize),
     FallbackCand(usize),
     FallbackDefault,
+    MetaFallbackCand(u16, usize),
+    MetaFallbackDefault(u16),
     RematchPool(usize),
     RematchFallbackCand(usize),
     RematchFallbackDefault,
+    RematchMetaFallbackCand(u16, usize),
+    RematchMetaFallbackDefault(u16),
 }
 
 impl TeamPlanPick {
@@ -861,8 +873,12 @@ impl TeamPlanPick {
             TeamPlanPick::Pool(idx) | TeamPlanPick::RematchPool(idx) => Some(idx),
             TeamPlanPick::FallbackCand(_)
             | TeamPlanPick::FallbackDefault
+            | TeamPlanPick::MetaFallbackCand(_, _)
+            | TeamPlanPick::MetaFallbackDefault(_)
             | TeamPlanPick::RematchFallbackCand(_)
-            | TeamPlanPick::RematchFallbackDefault => None,
+            | TeamPlanPick::RematchFallbackDefault
+            | TeamPlanPick::RematchMetaFallbackCand(_, _)
+            | TeamPlanPick::RematchMetaFallbackDefault(_) => None,
         }
     }
 
@@ -873,6 +889,8 @@ impl TeamPlanPick {
             TeamPlanPick::RematchPool(_)
                 | TeamPlanPick::RematchFallbackCand(_)
                 | TeamPlanPick::RematchFallbackDefault
+                | TeamPlanPick::RematchMetaFallbackCand(_, _)
+                | TeamPlanPick::RematchMetaFallbackDefault(_)
         )
     }
 
@@ -885,6 +903,12 @@ impl TeamPlanPick {
             }
             TeamPlanPick::FallbackDefault | TeamPlanPick::RematchFallbackDefault => {
                 TeamPlanPick::RematchFallbackDefault
+            }
+            TeamPlanPick::MetaFallbackCand(h, i) | TeamPlanPick::RematchMetaFallbackCand(h, i) => {
+                TeamPlanPick::RematchMetaFallbackCand(h, i)
+            }
+            TeamPlanPick::MetaFallbackDefault(h) | TeamPlanPick::RematchMetaFallbackDefault(h) => {
+                TeamPlanPick::RematchMetaFallbackDefault(h)
             }
         }
     }
@@ -899,8 +923,21 @@ impl TeamPlanPick {
             TeamPlanPick::FallbackDefault | TeamPlanPick::RematchFallbackDefault => {
                 TeamPlanPick::FallbackDefault
             }
+            TeamPlanPick::MetaFallbackCand(h, i) | TeamPlanPick::RematchMetaFallbackCand(h, i) => {
+                TeamPlanPick::MetaFallbackCand(h, i)
+            }
+            TeamPlanPick::MetaFallbackDefault(h) | TeamPlanPick::RematchMetaFallbackDefault(h) => {
+                TeamPlanPick::MetaFallbackDefault(h)
+            }
         }
     }
+}
+
+struct ObservedMetaChild {
+    entry_idx: usize,
+    weight: f64,
+    merged_obs: Observer,
+    belief: Belief,
 }
 
 struct RematchHypothesis {
@@ -994,6 +1031,17 @@ pub struct Belief {
     /// Optional two-hypothesis Bayesian rematch mixture (`S` = same team as
     /// prior match with probability `same_prob`, `¬S` = independent draw).
     rematch: Option<Box<RematchHypothesis>>,
+    /// Zero-imagination observed human meta-knowledge pool (`observed-meta-v1`).
+    /// Never applied on pinned/open-sheet beliefs.
+    observed_meta: Option<Arc<ObservedMetaPool>>,
+    /// False on `meta_children` so partial-team children still consult
+    /// `verified_sets` without spawning nested `meta_children`.
+    allow_meta_children: bool,
+    /// Compatible observed-meta partial-team hypotheses merged with live `obs`
+    /// via `Observer::merge_prior_match` (automatically refuted on contradiction).
+    meta_children: Vec<ObservedMetaChild>,
+    /// Total calibrated mixture weight assigned to `meta_children` (`0.0` when empty).
+    meta_total_prob: f64,
 }
 
 impl Belief {
@@ -1003,6 +1051,9 @@ impl Belief {
             if let Some(child) = rm.child.as_mut() {
                 child.hp_observations = self.hp_observations.clone();
             }
+        }
+        for mc in &mut self.meta_children {
+            mc.belief.hp_observations = self.hp_observations.clone();
         }
     }
     /// Build the candidate set and apply the preview filter. Call at team
@@ -1034,6 +1085,8 @@ impl Belief {
                 }
             })
             .collect();
+        let enable_observed_meta =
+            cands.iter().any(|c| c.weight.is_some()) || cands.len() >= 20;
         let mut b = Belief {
             ruleset,
             hp_observations: None,
@@ -1051,6 +1104,10 @@ impl Belief {
             fallback_cands: None,
             synced: None,
             rematch: None,
+            observed_meta: enable_observed_meta.then(ObservedMetaPool::embedded),
+            allow_meta_children: true,
+            meta_children: Vec::new(),
+            meta_total_prob: 0.0,
         };
         b.refilter(dex, obs);
         b
@@ -1136,6 +1193,10 @@ impl Belief {
             fallback_cands: None,
             synced: Some(obs.revision()),
             rematch: None,
+            observed_meta: None,
+            allow_meta_children: false,
+            meta_children: Vec::new(),
+            meta_total_prob: 0.0,
         })
     }
 
@@ -1182,6 +1243,10 @@ impl Belief {
             fallback_cands: None,
             synced: Some(obs.revision()),
             rematch: None,
+            observed_meta: None,
+            allow_meta_children: false,
+            meta_children: Vec::new(),
+            meta_total_prob: 0.0,
         })
     }
 
@@ -1229,6 +1294,10 @@ impl Belief {
             fallback_cands: None,
             synced: Some(obs.revision()),
             rematch: None,
+            observed_meta: None,
+            allow_meta_children: false,
+            meta_children: Vec::new(),
+            meta_total_prob: 0.0,
         }
     }
 
@@ -1296,6 +1365,48 @@ impl Belief {
         self.rematch = None;
     }
 
+    /// Override or disable the embedded zero-imagination observed human meta
+    /// pool (`None` disables it for clean A/B ablations and holdout audits).
+    pub fn set_observed_meta(&mut self, meta: Option<Arc<ObservedMetaPool>>) {
+        if self.pinned {
+            self.observed_meta = None;
+            self.meta_children.clear();
+            self.meta_total_prob = 0.0;
+            return;
+        }
+        self.observed_meta = meta.filter(|m| !m.is_empty());
+        self.meta_children.clear();
+        self.meta_total_prob = 0.0;
+        self.synced = None;
+        if let Some(rm) = self.rematch.as_mut() {
+            if let Some(child) = rm.child.as_mut() {
+                child.set_observed_meta(self.observed_meta.clone());
+            }
+        }
+    }
+
+    pub fn observed_meta_active(&self) -> bool {
+        !self.pinned && !self.meta_children.is_empty() && self.meta_total_prob > 0.0
+    }
+
+    pub fn observed_meta_prob(&self) -> f64 {
+        if self.observed_meta_active() {
+            self.meta_total_prob
+        } else {
+            0.0
+        }
+    }
+
+    pub fn observed_meta_ids(&self) -> Vec<String> {
+        let Some(meta) = self.observed_meta.as_deref() else {
+            return Vec::new();
+        };
+        self.meta_children
+            .iter()
+            .filter_map(|mc| meta.observed_teams().get(mc.entry_idx).map(|e| e.id.clone()))
+            .collect()
+    }
+
     pub fn rematch_active(&self) -> bool {
         self.active_rematch().is_some()
     }
@@ -1345,10 +1456,15 @@ impl Belief {
                 fallback_cands: None,
                 synced: None,
                 rematch: None,
+                observed_meta: self.observed_meta.clone(),
+                allow_meta_children: self.allow_meta_children,
+                meta_children: Vec::new(),
+                meta_total_prob: 0.0,
             });
             child.hp_observations = self.hp_observations.clone();
             child.prior = self.prior.clone();
             child.pick_draws = self.pick_draws.clone();
+            child.observed_meta = self.observed_meta.clone();
             child.refilter(dex, &merged);
             rm.child = Some(child);
             rm.active = true;
@@ -1398,8 +1514,11 @@ impl Belief {
         self.synced = None;
         if let Some(rm) = self.rematch.as_mut() {
             if let Some(child) = rm.child.as_mut() {
-                child.set_prior(prior);
+                child.set_prior(prior.clone());
             }
+        }
+        for mc in &mut self.meta_children {
+            mc.belief.set_prior(prior.clone());
         }
     }
 
@@ -1437,6 +1556,9 @@ impl Belief {
                 child.pick_draws = self.pick_draws.clone();
             }
         }
+        for mc in &mut self.meta_children {
+            mc.belief.pick_draws = self.pick_draws.clone();
+        }
     }
 
     pub fn clear_pick_draws(&mut self) {
@@ -1445,6 +1567,9 @@ impl Belief {
             if let Some(child) = rm.child.as_mut() {
                 child.pick_draws = None;
             }
+        }
+        for mc in &mut self.meta_children {
+            mc.belief.pick_draws = None;
         }
     }
 
@@ -1635,9 +1760,24 @@ impl Belief {
         opp_order_matters: bool,
     ) -> Option<Vec<f64>> {
         let source = if plan_pick.is_rematch() {
-            self.active_rematch().map_or(self, |(child, _)| child)
+            let base = self.active_rematch().map_or(self, |(child, _)| child);
+            match plan_pick.as_base() {
+                TeamPlanPick::MetaFallbackCand(h, _) | TeamPlanPick::MetaFallbackDefault(h) => {
+                    base.meta_children
+                        .get(h as usize)
+                        .map_or(base, |mc| &mc.belief)
+                }
+                _ => base,
+            }
         } else {
-            self
+            match plan_pick {
+                TeamPlanPick::MetaFallbackCand(h, _) | TeamPlanPick::MetaFallbackDefault(h) => {
+                    self.meta_children
+                        .get(h as usize)
+                        .map_or(self, |mc| &mc.belief)
+                }
+                _ => self,
+            }
         };
         let legal_probs = source.preview_prior_probs(plan_pick.pool_index(), obs, opp_legal)?;
         if opp_canon.is_empty() {
@@ -1744,7 +1884,7 @@ impl Belief {
         self.alive.last().copied()
     }
 
-    fn base_world_distribution(&self) -> Vec<(TeamPlanPick, f64)> {
+    fn base_world_distribution_raw(&self) -> Vec<(TeamPlanPick, f64)> {
         if !self.alive.is_empty() {
             let mut items: Vec<(TeamPlanPick, f64)> = self
                 .alive
@@ -1791,27 +1931,98 @@ impl Belief {
         vec![(TeamPlanPick::FallbackDefault, 1.0)]
     }
 
-    fn mixed_world_distribution(&self) -> Option<Vec<(TeamPlanPick, f64)>> {
-        let (child, p_same) = self.active_rematch()?;
-        let p_diff = (1.0 - p_same).max(0.0);
-        let mut combined = Vec::new();
-        if p_same > 0.0 {
-            for (pick, w) in child.base_world_distribution() {
-                let sw = w * p_same;
-                if sw > 0.0 {
-                    combined.push((pick.into_rematch(), sw));
-                }
-            }
+    fn base_world_distribution(&self) -> Vec<(TeamPlanPick, f64)> {
+        let base = self.base_world_distribution_raw();
+        if !self.observed_meta_active() {
+            return base;
         }
-        if p_diff > 0.0 {
-            for (pick, w) in self.base_world_distribution() {
-                let sw = w * p_diff;
+        let p_meta = self.meta_total_prob.clamp(0.0, 1.0);
+        let p_base = (1.0 - p_meta).max(0.0);
+        let mut combined = Vec::with_capacity(base.len() + self.meta_children.len() * 8);
+        if p_base > 0.0 {
+            for (pick, w) in base {
+                let sw = w * p_base;
                 if sw > 0.0 {
                     combined.push((pick, sw));
                 }
             }
         }
-        (!combined.is_empty()).then_some(combined)
+        for (h_idx, mc) in self.meta_children.iter().enumerate() {
+            let hyp_w = p_meta * mc.weight;
+            if !(hyp_w > 0.0) {
+                continue;
+            }
+            let h = h_idx as u16;
+            for (child_pick, cw) in mc.belief.base_world_distribution_raw() {
+                let sw = hyp_w * cw;
+                if !(sw > 0.0) {
+                    continue;
+                }
+                let mapped = match child_pick {
+                    TeamPlanPick::FallbackCand(ci) => TeamPlanPick::MetaFallbackCand(h, ci),
+                    _ => TeamPlanPick::MetaFallbackDefault(h),
+                };
+                combined.push((mapped, sw));
+            }
+        }
+        if combined.is_empty() {
+            vec![(TeamPlanPick::FallbackDefault, 1.0)]
+        } else {
+            combined
+        }
+    }
+
+    fn mixed_world_distribution(&self) -> Option<Vec<(TeamPlanPick, f64)>> {
+        if let Some((child, p_same)) = self.active_rematch() {
+            let p_diff = (1.0 - p_same).max(0.0);
+            let mut combined = Vec::new();
+            if p_same > 0.0 {
+                for (pick, w) in child.base_world_distribution() {
+                    let sw = w * p_same;
+                    if sw > 0.0 {
+                        combined.push((pick.into_rematch(), sw));
+                    }
+                }
+            }
+            if p_diff > 0.0 {
+                for (pick, w) in self.base_world_distribution() {
+                    let sw = w * p_diff;
+                    if sw > 0.0 {
+                        combined.push((pick, sw));
+                    }
+                }
+            }
+            return (!combined.is_empty()).then_some(combined);
+        }
+        if self.observed_meta_active() {
+            let dist = self.base_world_distribution();
+            return (!dist.is_empty()).then_some(dist);
+        }
+        None
+    }
+
+    /// Draw a single `TeamPlanPick` from the full mixed world distribution
+    /// (including active rematch and observed-meta hypotheses) when active,
+    /// falling back to `self.sample(rng)` bit-identically otherwise.
+    pub(crate) fn sample_plan_pick(&self, rng: &mut SplitMix64) -> TeamPlanPick {
+        if let Some(dist) = self.mixed_world_distribution() {
+            let total: f64 = dist.iter().map(|&(_, w)| w.max(0.0)).sum();
+            if total > 0.0 {
+                let mut u = rng.next_f64() * total;
+                for &(pick, w) in &dist {
+                    u -= w.max(0.0);
+                    if u < 0.0 {
+                        return pick;
+                    }
+                }
+                if let Some(&(pick, _)) = dist.last() {
+                    return pick;
+                }
+            }
+        }
+        self.sample(rng)
+            .map(TeamPlanPick::Pool)
+            .unwrap_or(TeamPlanPick::FallbackDefault)
     }
 
     pub(crate) fn root_sampling_plan(&self, k: usize, rng: &mut SplitMix64) -> Vec<TeamPlanPick> {
@@ -1996,8 +2207,22 @@ impl Belief {
     ) -> Battle {
         if let Some((child, p_same)) = self.active_rematch() {
             if rng.next_f64() < p_same {
-                return child.determinize_with(dex, battle, obs, child.sample(rng), rng);
+                return child.determinize(dex, battle, obs, rng);
             }
+        }
+        if self.observed_meta_active() && rng.next_f64() < self.meta_total_prob {
+            let mut u = rng.next_f64();
+            let mut chosen = &self.meta_children[self.meta_children.len() - 1];
+            for mc in &self.meta_children {
+                u -= mc.weight;
+                if u < 0.0 {
+                    chosen = mc;
+                    break;
+                }
+            }
+            return chosen
+                .belief
+                .determinize_with(dex, battle, &chosen.merged_obs, chosen.belief.sample(rng), rng);
         }
         self.determinize_with(dex, battle, obs, self.sample(rng), rng)
     }
@@ -2076,11 +2301,33 @@ impl Belief {
                 let refs = &self.fallback_cands.as_ref().unwrap().entries[idx].0;
                 self.determinize_with_refs_in_place(dex, out, obs, None, refs, rng);
             }
+            TeamPlanPick::MetaFallbackCand(h, idx) => {
+                if let Some(mc) = self.meta_children.get(h as usize) {
+                    mc.belief.determinize_in_place_planned(
+                        dex,
+                        out,
+                        &mc.merged_obs,
+                        TeamPlanPick::FallbackCand(idx),
+                        rng,
+                    );
+                } else {
+                    self.determinize_in_place(dex, out, obs, None, rng);
+                }
+            }
+            TeamPlanPick::MetaFallbackDefault(h) => {
+                if let Some(mc) = self.meta_children.get(h as usize) {
+                    mc.belief.determinize_in_place(dex, out, &mc.merged_obs, None, rng);
+                } else {
+                    self.determinize_in_place(dex, out, obs, None, rng);
+                }
+            }
             TeamPlanPick::FallbackCand(_)
             | TeamPlanPick::FallbackDefault
             | TeamPlanPick::RematchPool(_)
             | TeamPlanPick::RematchFallbackCand(_)
-            | TeamPlanPick::RematchFallbackDefault => {
+            | TeamPlanPick::RematchFallbackDefault
+            | TeamPlanPick::RematchMetaFallbackCand(_, _)
+            | TeamPlanPick::RematchMetaFallbackDefault(_) => {
                 self.determinize_in_place(dex, out, obs, None, rng);
             }
         }
@@ -2729,7 +2976,108 @@ impl Belief {
             self.loadout_draws = None;
             self.fallback_cands = None;
         }
+        self.sync_observed_meta(dex, obs);
         self.synced = Some(obs.revision());
+    }
+
+    fn sync_observed_meta(&mut self, dex: &Dex, obs: &Observer) {
+        if self.pinned || !self.allow_meta_children {
+            self.meta_children.clear();
+            self.meta_total_prob = 0.0;
+            return;
+        }
+        let Some(meta) = self.observed_meta.clone() else {
+            self.meta_children.clear();
+            self.meta_total_prob = 0.0;
+            return;
+        };
+        if meta.observed_teams().is_empty() {
+            self.meta_children.clear();
+            self.meta_total_prob = 0.0;
+            return;
+        }
+        let mut prev_children = std::mem::take(&mut self.meta_children);
+        let mut next_children: Vec<ObservedMetaChild> = Vec::new();
+        let mut g_eff_total = 0.0f64;
+        let mut raw_w_sum = 0.0f64;
+        for (entry_idx, entry) in meta.observed_teams().iter().enumerate() {
+            let Some(meta_obs) = entry.to_observer(dex, obs.side(), self.ruleset) else {
+                continue;
+            };
+            let Some(merged) = obs.merge_prior_match(dex, &meta_obs) else {
+                continue;
+            };
+            let mut child = if let Some(pos) =
+                prev_children.iter().position(|c| c.entry_idx == entry_idx)
+            {
+                prev_children.swap_remove(pos).belief
+            } else {
+                Belief {
+                    ruleset: self.ruleset,
+                    hp_observations: self.hp_observations.clone(),
+                    cands: self.cands.clone(),
+                    alive: Vec::new(),
+                    fallback: None,
+                    fallback_visible: None,
+                    pinned: false,
+                    fallback_policy: self.fallback_policy,
+                    prior: self.prior.clone(),
+                    pick_draws: self.pick_draws.clone(),
+                    prior_governed_slots: Vec::new(),
+                    fallback_lead_weights: None,
+                    loadout_draws: None,
+                    fallback_cands: None,
+                    synced: None,
+                    rematch: None,
+                    observed_meta: self.observed_meta.clone(),
+                    allow_meta_children: false,
+                    meta_children: Vec::new(),
+                    meta_total_prob: 0.0,
+                }
+            };
+            child.hp_observations = self.hp_observations.clone();
+            child.prior = self.prior.clone();
+            child.pick_draws = self.pick_draws.clone();
+            child.observed_meta = self.observed_meta.clone();
+            child.refilter(dex, &merged);
+            // If canonical belief-pool already subsumes this merged hypothesis,
+            // skip it so we never double-count `self.alive`.
+            if !self.alive.is_empty() && !child.alive.is_empty() {
+                continue;
+            }
+            let games = entry.games.max(1);
+            let w = (games as f64).sqrt();
+            let g_eff = (games.min(10)) as f64;
+            g_eff_total += g_eff;
+            raw_w_sum += w;
+            next_children.push(ObservedMetaChild {
+                entry_idx,
+                weight: w,
+                merged_obs: merged,
+                belief: child,
+            });
+        }
+        if next_children.is_empty() || !(raw_w_sum > 0.0) {
+            self.meta_children.clear();
+            self.meta_total_prob = 0.0;
+            return;
+        }
+        for mc in &mut next_children {
+            mc.weight /= raw_w_sum;
+        }
+        // Keep the in-pool variant cap whenever the preview shell belongs to the
+        // candidate pool (even after canonical moves are refuted mid-game).
+        let is_in_pool_shell = !self.alive.is_empty()
+            || self.cands.iter().any(|c| c.refs.is_some())
+            || next_children
+                .iter()
+                .any(|mc| meta.observed_teams()[mc.entry_idx].matches_pool_shell);
+        self.meta_total_prob = if !is_in_pool_shell {
+            (g_eff_total / (g_eff_total + 2.0)).min(MAX_META_PROB_OFFPOOL)
+        } else {
+            (g_eff_total / (g_eff_total + 4.0)).min(MAX_META_PROB_IN_POOL_VARIANT)
+        };
+        self.meta_children = next_children;
     }
 
     // ------------------------------------------------- M18 marginal sampling
@@ -2852,11 +3200,32 @@ impl Belief {
             {
                 Some((idx as u64) + 1)
             }
+            TeamPlanPick::MetaFallbackCand(h, idx) => {
+                if let Some(mc) = self.meta_children.get(h as usize) {
+                    mc.belief.predict_plan_draws(
+                        TeamPlanPick::FallbackCand(idx),
+                        battle,
+                        opp,
+                        rng,
+                    )
+                } else {
+                    self.predict_fallback_draws(None, battle, opp, rng)
+                }
+            }
+            TeamPlanPick::MetaFallbackDefault(h) => {
+                if let Some(mc) = self.meta_children.get(h as usize) {
+                    mc.belief.predict_fallback_draws(None, battle, opp, rng)
+                } else {
+                    self.predict_fallback_draws(None, battle, opp, rng)
+                }
+            }
             TeamPlanPick::FallbackCand(_)
             | TeamPlanPick::FallbackDefault
             | TeamPlanPick::RematchPool(_)
             | TeamPlanPick::RematchFallbackCand(_)
-            | TeamPlanPick::RematchFallbackDefault => {
+            | TeamPlanPick::RematchFallbackDefault
+            | TeamPlanPick::RematchMetaFallbackCand(_, _)
+            | TeamPlanPick::RematchMetaFallbackDefault(_) => {
                 self.predict_fallback_draws(None, battle, opp, rng)
             }
         }
@@ -3237,6 +3606,16 @@ impl Belief {
                 }
             }
         }
+        if let Some(meta) = self.observed_meta.as_deref() {
+            for vc in meta.verified_carriers_for(dex, self.ruleset) {
+                if dex.species.id(&toid(&vc.set.species)) == Some(mo.species) {
+                    out.push((
+                        &vc.set,
+                        team_soft_weight(std::slice::from_ref(&vc.set), vc.weight, &vc.set),
+                    ));
+                }
+            }
+        }
         out
     }
 
@@ -3288,7 +3667,11 @@ impl Belief {
         if let Some(k) = allowed(preferred) {
             return k;
         }
-        preferred.to_string()
+        if preferred == "?" {
+            String::new()
+        } else {
+            preferred.to_string()
+        }
     }
 
     fn bayesian_fallback_set(
@@ -3325,6 +3708,9 @@ impl Belief {
                 })
         };
         let matches_item = |s: &PokemonSet| {
+            if s.item == "?" {
+                return true;
+            }
             let item = dex.items.id(&toid(&s.item));
             item.is_some() == mo.preview_has_item
                 && match mo.item.original {
@@ -3787,6 +4173,9 @@ impl Belief {
 
         let carriers = self.bayesian_prior_carriers(dex, mo, slot, obs_mons);
         let strict_item = |source: &PokemonSet| {
+            if source.item == "?" {
+                return true;
+            }
             let item = dex.items.id(&toid(&source.item));
             item.is_some() == mo.preview_has_item
                 && mo.item.original.is_none_or(|known| known == item)
@@ -4289,6 +4678,9 @@ impl Belief {
         }
         let species_key = dex.species.key(mo.species);
         let strict_item = |source: &PokemonSet| {
+            if source.item == "?" {
+                return true;
+            }
             let item = dex.items.id(&toid(&source.item));
             item.is_some() == mo.preview_has_item
                 && mo.item.original.is_none_or(|known| known == item)
@@ -5458,7 +5850,7 @@ fn with_reduced_speed_spread(dex: &Dex, mon: &Pokemon) -> Pokemon {
 /// for a set's move (`64` for base-40 PP moves on Castle PBS vs `61` on PS Stadium 2).
 /// On Castle PBS, gender is derived solely from species ratio + Atk DV (ignoring `set.gender`).
 /// Adjust Atk DV (and recompute HP DV) to the highest DV consistent with observed `gender`.
-fn apply_castle_gender_ivs(dex: &Dex, set: &mut PokemonSet, gender: Gender, ruleset: Ruleset) {
+pub(crate) fn apply_castle_gender_ivs(dex: &Dex, set: &mut PokemonSet, gender: Gender, ruleset: Ruleset) {
     if !ruleset.is_castle() || gender == Gender::N {
         return;
     }
@@ -5525,7 +5917,7 @@ fn fresh_move_slot(dex: &Dex, id: MoveId, is_castle: bool) -> MoveSlot {
 /// that is illegal at the observed level. Filter every filler through the
 /// active ruleset's acceptance table (`CastleRules` on Castle PBS, else
 /// `format_learnsets()`).
-fn format_move_legal_at_level_for(
+pub(crate) fn format_move_legal_at_level_for(
     species_id: &str,
     move_id: &str,
     level: u8,
@@ -6064,6 +6456,10 @@ mod fallback_tests {
             fallback_cands: None,
             synced: None,
             rematch: None,
+            observed_meta: None,
+            allow_meta_children: false,
+            meta_children: Vec::new(),
+            meta_total_prob: 0.0,
         }
     }
 

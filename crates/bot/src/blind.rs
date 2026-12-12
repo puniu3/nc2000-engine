@@ -1974,10 +1974,7 @@ impl BlindSearch {
         let target_k = self.target_worlds();
         if self.is_preview() || self.world_pool.len() < target_k {
             let plan_pick = if self.is_preview() {
-                belief
-                    .sample(&mut self.rng)
-                    .map(TeamPlanPick::Pool)
-                    .unwrap_or(TeamPlanPick::FallbackDefault)
+                belief.sample_plan_pick(&mut self.rng)
             } else {
                 if self.planned_obs_rev != Some(obs_rev) || self.planned_team_picks.len() != target_k
                 {
