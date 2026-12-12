@@ -66,3 +66,6 @@ pub use prior::{BeliefPrior, SpeciesPrior};
 pub use rng::SplitMix64;
 pub use runner::{play_game, GameResult};
 pub use smmcts::{RmConfig, SkuctSearch};
+
+#[cfg(test)]
+mod observed_meta_adversarial;
