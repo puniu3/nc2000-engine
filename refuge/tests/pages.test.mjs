@@ -286,9 +286,15 @@ test("the staged evaluator finishes both 1P and 2P seats across a forced replace
     defender, { species: "Sunkern", level: 1, moves: ["Splash"] },
   ]);
   for (const [p1, p2, playerSide] of [[strong, weak, 0], [weak, strong, 1]]) {
-    assert.deepEqual(await runEvaluatorGame(call, p1, p2, playerSide, 4), {
-      gameIndex: 7, playerSide, opponentId: "fixture", outcome: "win", turns: 2,
-    });
+    const res = await runEvaluatorGame(call, p1, p2, playerSide, 4);
+    assert.deepEqual(
+      { gameIndex: res.gameIndex, playerSide: res.playerSide, opponentId: res.opponentId, outcome: res.outcome, turns: res.turns },
+      { gameIndex: 7, playerSide, opponentId: "fixture", outcome: "win", turns: 2 }
+    );
+    assert.ok(Array.isArray(res.log) && res.log.some(l => l.startsWith("|win|")));
+    assert.ok(typeof res.kifu === "string" && res.kifu.startsWith("NC2-"));
+    assert.ok(Array.isArray(res.rounds) && res.rounds.length >= 2);
+    assert.ok(res.selections && Array.isArray(res.selections.player) && res.selections.player.length >= 1);
   }
 });
 

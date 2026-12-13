@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use nc2000_bot::belief::DEFAULT_REMATCH_SAME_PROB;
+use nc2000_bot::player::{find_choice, PlayerChannel};
 use nc2000_bot::preview::MetaPool;
-use nc2000_bot::{Agent, BlindAgent, Observer, ProtocolTracker, RmConfig, SplitMix64};
+use nc2000_bot::{Agent, BlindAgent, Observer, ProtocolAgent, ProtocolTracker, RmConfig, SplitMix64};
 use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
 use nc2000_engine::dex::{toid, Dex, MoveId};
+use nc2000_engine::replay::Replay;
 use nc2000_engine::rules::Ruleset;
 use nc2000_engine::state::{Battle, Gender, RequestKind, Status};
 use nc2000_engine::validate::{canonicalize_team_with_ruleset, Learnsets};
@@ -2581,6 +2583,33 @@ pub struct EvalMatch {
     pending_side: Option<usize>,
     pending_choices: [Option<SearchChoice>; 2],
     outcome: Option<&'static str>,
+    seed_str: String,
+    p1_sets: Vec<PokemonSet>,
+    p2_sets: Vec<PokemonSet>,
+    has_custom_ppups: bool,
+    selections: [Option<Vec<u8>>; 2],
+    rounds: Vec<[Option<String>; 2]>,
+    replay_rounds: Vec<[Option<SearchChoice>; 2]>,
+    win_rate_trace: Vec<Value>,
+}
+
+fn has_non_default_ppups(dex: &Dex, sets: &[PokemonSet], ppups: &[Vec<u8>]) -> bool {
+    for (slot, row) in ppups.iter().enumerate() {
+        let Some(set) = sets.get(slot) else {
+            continue;
+        };
+        for (m_idx, &p) in row.iter().enumerate() {
+            let Some(mv_name) = set.moves.get(m_idx) else {
+                continue;
+            };
+            let mv_id = dex.moves.id(&toid(mv_name));
+            let no_boosts = mv_id.is_some_and(|id| dex.move_static(id).no_pp_boosts);
+            if !no_boosts && p < 3 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl EvalMatch {
@@ -2647,6 +2676,9 @@ impl EvalMatch {
             apply_side_ppups(&a.dex, &mut battle, 1, &p2_ppups);
         }
 
+        let has_custom_ppups = has_non_default_ppups(&a.dex, &p1_sets, &p1_ppups)
+            || has_non_default_ppups(&a.dex, &p2_sets, &p2_ppups);
+
         let use_adaptive = battle_iters == 0;
         let effective_battle_iters = if battle_iters == 0 {
             a.prod_battle_adaptive_cap
@@ -2681,6 +2713,14 @@ impl EvalMatch {
             pending_side: None,
             pending_choices: [None, None],
             outcome: None,
+            seed_str,
+            p1_sets,
+            p2_sets,
+            has_custom_ppups,
+            selections: [None, None],
+            rounds: Vec::new(),
+            replay_rounds: Vec::new(),
+            win_rate_trace: Vec::new(),
         })
     }
 
@@ -2693,31 +2733,62 @@ impl EvalMatch {
         }
     }
 
+    fn encode_kifu(&self) -> Option<String> {
+        if self.has_custom_ppups {
+            return None;
+        }
+        let a = assets();
+        let replay = Replay {
+            teams: [self.p1_sets.clone(), self.p2_sets.clone()],
+            seed: self.seed_str.clone(),
+            caps: self.battle.preview_level_caps,
+            open: false,
+            bot_side: 1 - self.player_side,
+            ruleset: self.battle.ruleset,
+            rounds: self.replay_rounds.clone(),
+        };
+        replay.encode(&a.dex).ok()
+    }
+
+    fn finish_json(&self, outcome: &'static str, turns: u32) -> Value {
+        let p_sel = self.selections[self.player_side].clone();
+        let o_sel = self.selections[1 - self.player_side].clone();
+        json!({
+            "done": true,
+            "outcome": outcome,
+            "turns": turns,
+            "seedStr": self.seed_str,
+            "log": self.battle.log,
+            "selections": {
+                "p1": self.selections[0],
+                "p2": self.selections[1],
+                "player": p_sel,
+                "opponent": o_sel,
+            },
+            "winRateTrace": self.win_rate_trace,
+            "rounds": self.rounds,
+            "kifu": self.encode_kifu(),
+        })
+    }
+
     fn step_inner(&mut self, slice_iters: u32) -> Result<Value, String> {
         let a = assets();
         if let Some(outcome) = self.outcome {
-            return Ok(json!({
-                "done": true,
-                "outcome": outcome,
-                "turns": self.battle.turn,
-            }));
+            let turns = if outcome == "cap" {
+                self.turn_limit
+            } else {
+                self.battle.turn as u32
+            };
+            return Ok(self.finish_json(outcome, turns));
         }
         if let Some(o) = self.battle.outcome() {
             let outcome = self.map_outcome(o);
             self.outcome = Some(outcome);
-            return Ok(json!({
-                "done": true,
-                "outcome": outcome,
-                "turns": self.battle.turn,
-            }));
+            return Ok(self.finish_json(outcome, self.battle.turn as u32));
         }
         if (self.battle.turn as u32) > self.turn_limit {
             self.outcome = Some("cap");
-            return Ok(json!({
-                "done": true,
-                "outcome": "cap",
-                "turns": self.turn_limit,
-            }));
+            return Ok(self.finish_json("cap", self.turn_limit));
         }
 
         if self.pending_side.is_none() {
@@ -2751,6 +2822,20 @@ impl EvalMatch {
 
         let legal = self.battle.legal_choices(&a.dex, s);
         let chosen = self.agents[s].choose(&self.battle, &a.dex, s, &legal);
+        if let SearchChoice::Team(slots) = chosen {
+            let picked: Vec<u8> = slots.into_iter().filter(|&x| x != 0).collect();
+            self.selections[s] = Some(picked);
+        }
+        if s == self.player_side {
+            self.win_rate_trace.push(json!({
+                "turn": self.battle.turn,
+                "round": self.rounds.len(),
+                "isPreview": st.is_preview,
+                "choice": chosen.to_input(&a.dex),
+                "winRate": self.agents[s].last_decision_value(),
+                "iterations": self.agents[s].last_decision_iterations(),
+            }));
+        }
         self.pending_choices[s] = Some(chosen);
         self.pending_side = None;
 
@@ -2760,25 +2845,22 @@ impl EvalMatch {
         if !another_needed {
             let choices = self.pending_choices;
             self.pending_choices = [None, None];
+            self.replay_rounds.push(choices);
+            self.rounds.push([
+                choices[0].map(|c| c.to_input(&a.dex)),
+                choices[1].map(|c| c.to_input(&a.dex)),
+            ]);
             self.battle
                 .apply_choices(&a.dex, choices)
                 .map_err(|e| format!("ターンの進行に失敗しました: {e:?}"))?;
             if let Some(o) = self.battle.outcome() {
                 let outcome = self.map_outcome(o);
                 self.outcome = Some(outcome);
-                return Ok(json!({
-                    "done": true,
-                    "outcome": outcome,
-                    "turns": self.battle.turn,
-                }));
+                return Ok(self.finish_json(outcome, self.battle.turn as u32));
             }
             if (self.battle.turn as u32) > self.turn_limit {
                 self.outcome = Some("cap");
-                return Ok(json!({
-                    "done": true,
-                    "outcome": "cap",
-                    "turns": self.turn_limit,
-                }));
+                return Ok(self.finish_json("cap", self.turn_limit));
             }
         }
 
@@ -2834,6 +2916,592 @@ impl EvalMatch {
         self.step_inner(slice_iters)
             .map(|v| v.to_string())
             .map_err(|e| JsValue::from_str(&e))
+    }
+}
+
+/// Render a raw PS protocol log JSON array (`string[]`) into Japanese Castle HTML
+/// using the authoritative `CastleLogRenderer`.
+#[wasm_bindgen]
+pub fn eval_render_log_html(log_json: String, p1_name: String, p2_name: String) -> Result<String, JsValue> {
+    eval_render_log_html_inner(&log_json, &p1_name, &p2_name).map_err(|e| JsValue::from_str(&e))
+}
+
+fn eval_render_log_html_inner(log_json: &str, p1_name: &str, p2_name: &str) -> Result<String, String> {
+    let a = assets();
+    let lines: Vec<String> =
+        serde_json::from_str(log_json).map_err(|e| format!("ログ配列の読み込みに失敗しました: {e}"))?;
+    let mut renderer = CastleLogRenderer::new(p1_name.to_string(), p2_name.to_string());
+    Ok(renderer.consume_new_lines(&lines, &a.dex, &a.i18n))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaySpecInput {
+    kifu: Option<String>,
+    p1_sets: Option<Vec<PokemonSet>>,
+    p2_sets: Option<Vec<PokemonSet>>,
+    #[serde(default)]
+    p1_ppups: Vec<Vec<u8>>,
+    #[serde(default)]
+    p2_ppups: Vec<Vec<u8>>,
+    #[serde(default)]
+    p1_relaxed: bool,
+    #[serde(default)]
+    p2_relaxed: bool,
+    battle_seed: Option<u32>,
+    seed_str: Option<String>,
+    #[serde(default)]
+    rounds: Vec<[Option<String>; 2]>,
+    player_side: Option<usize>,
+    p1_name: Option<String>,
+    p2_name: Option<String>,
+}
+
+struct PreparedReplay {
+    p1_sets: Vec<PokemonSet>,
+    p2_sets: Vec<PokemonSet>,
+    p1_ppups: Vec<Vec<u8>>,
+    p2_ppups: Vec<Vec<u8>>,
+    caps: [Option<u32>; 2],
+    seed_str: String,
+    ruleset: Ruleset,
+    player_side: usize,
+    kifu: Option<String>,
+    rounds_raw: Vec<[Option<String>; 2]>,
+    rounds_typed: Option<Vec<[Option<SearchChoice>; 2]>>,
+    p1_name: String,
+    p2_name: String,
+}
+
+fn prepare_replay(spec_json: &str) -> Result<PreparedReplay, String> {
+    let a = assets();
+    let input: ReplaySpecInput =
+        serde_json::from_str(spec_json).map_err(|e| format!("リプレイ指定の解析に失敗しました: {e}"))?;
+
+    if let Some(code) = input.kifu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let replay = Replay::decode(&a.dex, code)
+            .map_err(|e| format!("棋譜コードの復元に失敗しました: {e}"))?;
+        let player_side = input.player_side.unwrap_or(1 - replay.bot_side.min(1));
+        let p1_name = input
+            .p1_name
+            .unwrap_or_else(|| if player_side == 0 { "自分(1P)".into() } else { "相手(1P)".into() });
+        let p2_name = input
+            .p2_name
+            .unwrap_or_else(|| if player_side == 1 { "自分(2P)".into() } else { "相手(2P)".into() });
+        let rounds_raw: Vec<[Option<String>; 2]> = replay
+            .rounds
+            .iter()
+            .map(|r| [r[0].map(|c| c.to_input(&a.dex)), r[1].map(|c| c.to_input(&a.dex))])
+            .collect();
+        let [p1_sets, p2_sets] = replay.teams;
+        return Ok(PreparedReplay {
+            p1_sets,
+            p2_sets,
+            p1_ppups: Vec::new(),
+            p2_ppups: Vec::new(),
+            caps: replay.caps,
+            seed_str: replay.seed,
+            ruleset: replay.ruleset,
+            player_side,
+            kifu: Some(code.to_string()),
+            rounds_raw,
+            rounds_typed: Some(replay.rounds),
+            p1_name,
+            p2_name,
+        });
+    }
+
+    let mut p1_sets = input
+        .p1_sets
+        .ok_or_else(|| "1P側パーティまたは棋譜コードが必要です。".to_string())?;
+    let mut p2_sets = input
+        .p2_sets
+        .ok_or_else(|| "2P側パーティまたは棋譜コードが必要です。".to_string())?;
+    disambiguate_duplicate_nicks(&a.dex, &mut p1_sets);
+    disambiguate_duplicate_nicks(&a.dex, &mut p2_sets);
+
+    let seed_str = if let Some(s) = input.seed_str.filter(|s| !s.trim().is_empty()) {
+        s
+    } else if let Some(w) = input.battle_seed {
+        let mut seed_rng = SplitMix64::new((w as u64) ^ 0x9e3779b97f4a7c15);
+        seed_rng.battle_seed()
+    } else {
+        return Err("battleSeed または seedStr が必要です。".into());
+    };
+    let player_side = input.player_side.unwrap_or(0).min(1);
+    let p1_name = input
+        .p1_name
+        .unwrap_or_else(|| if player_side == 0 { "自分(1P)".into() } else { "相手(1P)".into() });
+    let p2_name = input
+        .p2_name
+        .unwrap_or_else(|| if player_side == 1 { "自分(2P)".into() } else { "相手(2P)".into() });
+
+    Ok(PreparedReplay {
+        p1_sets,
+        p2_sets,
+        p1_ppups: input.p1_ppups,
+        p2_ppups: input.p2_ppups,
+        caps: [
+            if input.p1_relaxed { None } else { Some(MAX_TOTAL_LEVEL_CAP) },
+            if input.p2_relaxed { None } else { Some(MAX_TOTAL_LEVEL_CAP) },
+        ],
+        seed_str,
+        ruleset: Ruleset::castle_free(),
+        player_side,
+        kifu: None,
+        rounds_raw: input.rounds,
+        rounds_typed: None,
+        p1_name,
+        p2_name,
+    })
+}
+
+impl PreparedReplay {
+    fn init_battle(&self, dex: &Dex) -> Result<Battle, String> {
+        let mut battle = Battle::from_fixture_with_ruleset(
+            dex,
+            &self.seed_str,
+            &self.p1_sets,
+            &self.p2_sets,
+            self.ruleset,
+        )
+        .map_err(|e| format!("リプレイの初期化に失敗しました: {e:?}"))?;
+        battle.preview_level_caps = self.caps;
+        if !self.p1_ppups.is_empty() {
+            apply_side_ppups(dex, &mut battle, 0, &self.p1_ppups);
+        }
+        if !self.p2_ppups.is_empty() {
+            apply_side_ppups(dex, &mut battle, 1, &self.p2_ppups);
+        }
+        Ok(battle)
+    }
+
+    fn resolve_round(&self, dex: &Dex, battle: &mut Battle, round_idx: usize) -> Result<[Option<SearchChoice>; 2], String> {
+        if let Some(ref typed) = self.rounds_typed {
+            return typed
+                .get(round_idx)
+                .copied()
+                .ok_or_else(|| format!("ラウンド {round_idx} が範囲外です。"));
+        }
+        let raw = self
+            .rounds_raw
+            .get(round_idx)
+            .ok_or_else(|| format!("ラウンド {round_idx} が範囲外です。"))?;
+        let mut out = [None, None];
+        for side in 0..2 {
+            let legal = battle.legal_choices(dex, side);
+            match (&raw[side], legal.is_empty()) {
+                (Some(inp), false) => {
+                    let found = find_choice(dex, &legal, inp).ok_or_else(|| {
+                        format!("ラウンド {round_idx} (side {side}) の行動 '{inp}' が合法手に見つかりません。")
+                    })?;
+                    out[side] = Some(found);
+                }
+                (None, false) => {
+                    return Err(format!("ラウンド {round_idx} (side {side}) の必須行動が欠落しています。"));
+                }
+                (Some(inp), true) => {
+                    return Err(format!("ラウンド {round_idx} (side {side}) は待機ターンですが行動 '{inp}' が指定されています。"));
+                }
+                (None, true) => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn round_count(&self) -> usize {
+        self.rounds_typed
+            .as_ref()
+            .map_or(self.rounds_raw.len(), Vec::len)
+    }
+}
+
+fn eval_battle_state_json(battle: &Battle, dex: &Dex, i18n: &RawI18nJa) -> Value {
+    let weather = battle.field.weather.map(|w| dex.conds.key(w).to_string());
+    let sides: Vec<Value> = (0..2)
+        .map(|s| {
+            let sd = &battle.sides[s];
+            let active_idx = sd
+                .active
+                .and_then(|slot| sd.party.iter().position(|&p| p == slot));
+            let side_conds: Vec<Value> = sd
+                .side_conditions
+                .iter()
+                .map(|(cid, st)| {
+                    json!({
+                        "id": dex.conds.key(*cid),
+                        "duration": st.duration,
+                    })
+                })
+                .collect();
+            let party: Vec<Value> = sd
+                .party
+                .iter()
+                .map(|&slot| {
+                    let p = &sd.roster[slot as usize];
+                    let sp_key = dex.species.key(p.species);
+                    let item_key = p.item.map(|id| dex.items.key(id)).unwrap_or("");
+                    let boosts = json!({
+                        "atk": p.boosts[0],
+                        "def": p.boosts[1],
+                        "spa": p.boosts[2],
+                        "spd": p.boosts[3],
+                        "spe": p.boosts[4],
+                        "acc": p.boosts[5],
+                        "eva": p.boosts[6],
+                    });
+                    let volatiles: Vec<String> = p
+                        .volatiles
+                        .iter()
+                        .map(|(cid, _)| dex.conds.key(*cid).to_string())
+                        .collect();
+                    let moves: Vec<Value> = p
+                        .move_slots
+                        .iter()
+                        .map(|m| {
+                            let mk = dex.moves.key(m.id);
+                            json!({
+                                "id": mk,
+                                "jp": jp_move(i18n, dex, mk),
+                                "pp": m.pp,
+                                "maxPp": m.maxpp,
+                            })
+                        })
+                        .collect();
+                    let item_jp = if item_key.is_empty() {
+                        String::new()
+                    } else {
+                        jp_item(i18n, dex, item_key)
+                    };
+                    json!({
+                        "slot": slot,
+                        "species": sp_key,
+                        "speciesJp": jp_species(i18n, dex, sp_key),
+                        "level": p.level,
+                        "hp": p.hp.max(0),
+                        "maxHp": p.maxhp,
+                        "fainted": p.fainted || p.hp <= 0,
+                        "status": if p.fainted { "fnt" } else { p.status.as_str() },
+                        "item": item_key,
+                        "itemJp": item_jp,
+                        "boosts": boosts,
+                        "volatiles": volatiles,
+                        "moves": moves,
+                    })
+                })
+                .collect();
+            json!({
+                "active": active_idx,
+                "pokemonLeft": sd.pokemon_left,
+                "sideConditions": side_conds,
+                "party": party,
+            })
+        })
+        .collect();
+    json!({
+        "turn": battle.turn,
+        "weather": weather,
+        "weatherDuration": battle.field.weather_state.duration,
+        "sides": sides,
+    })
+}
+
+fn eval_replay_scenes_inner(spec_json: &str) -> Result<Value, String> {
+    let a = assets();
+    let prep = prepare_replay(spec_json)?;
+    let mut battle = prep.init_battle(&a.dex)?;
+    let mut renderer = CastleLogRenderer::new(prep.p1_name.clone(), prep.p2_name.clone());
+    let mut prev_log_len = 0usize;
+    let mut scenes: Vec<Value> = Vec::new();
+    let mut p1_selection: Option<Vec<u8>> = None;
+    let mut p2_selection: Option<Vec<u8>> = None;
+
+    let n_rounds = prep.round_count();
+    let mut last_executed_turn: u16 = 0;
+    for r in 0..n_rounds {
+        if battle.outcome().is_some() {
+            return Err(format!(
+                "対戦終了後に余分な行動ラウンド（round {r}）が含まれています。"
+            ));
+        }
+        let needs = [
+            !battle.legal_choices(&a.dex, 0).is_empty(),
+            !battle.legal_choices(&a.dex, 1).is_empty(),
+        ];
+        let is_preview = battle.request_state == nc2000_engine::state::RequestState::TeamPreview;
+        let state_before = eval_battle_state_json(&battle, &a.dex, &a.i18n);
+        let turn_before = battle.turn;
+        if !is_preview {
+            last_executed_turn = last_executed_turn.max(turn_before);
+        }
+        let choices = prep.resolve_round(&a.dex, &mut battle, r)?;
+        if let Some(SearchChoice::Team(slots)) = choices[0] {
+            p1_selection = Some(slots.into_iter().filter(|&x| x != 0).collect());
+        }
+        if let Some(SearchChoice::Team(slots)) = choices[1] {
+            p2_selection = Some(slots.into_iter().filter(|&x| x != 0).collect());
+        }
+        let played = [
+            choices[0].map(|c| c.to_input(&a.dex)),
+            choices[1].map(|c| c.to_input(&a.dex)),
+        ];
+        battle
+            .apply_choices(&a.dex, choices)
+            .map_err(|e| format!("ラウンド {r} の再生に失敗しました: {e:?}"))?;
+        let raw_slice: Vec<String> = battle.log[prev_log_len..].to_vec();
+        prev_log_len = battle.log.len();
+        let turn_html = renderer.consume_new_lines(&battle.log, &a.dex, &a.i18n);
+        scenes.push(json!({
+            "round": r,
+            "turn": turn_before,
+            "isPreview": is_preview,
+            "needsChoice": needs,
+            "played": played,
+            "state": state_before,
+            "turnLogHtml": turn_html,
+            "rawLogSlice": raw_slice,
+        }));
+    }
+
+    let final_state = eval_battle_state_json(&battle, &a.dex, &a.i18n);
+    let outcome = battle.outcome().map(|o| match o {
+        Outcome::P1Win => "p1",
+        Outcome::P2Win => "p2",
+        Outcome::Tie => "tie",
+    });
+    let completed_turns = if outcome.is_some() {
+        battle.turn
+    } else {
+        last_executed_turn
+    };
+
+    let roster_view = |sets: &[PokemonSet]| -> Vec<Value> {
+        sets.iter()
+            .map(|s| {
+                let sp_key = toid(&s.species);
+                let it_key = toid(&s.item);
+                let moves: Vec<Value> = s
+                    .moves
+                    .iter()
+                    .map(|m| {
+                        let mk = toid(m);
+                        json!({ "id": mk, "jp": jp_move(&a.i18n, &a.dex, &mk) })
+                    })
+                    .collect();
+                let item_jp = if it_key.is_empty() {
+                    String::new()
+                } else {
+                    jp_item(&a.i18n, &a.dex, &it_key)
+                };
+                json!({
+                    "species": s.species,
+                    "speciesId": sp_key,
+                    "speciesJp": jp_species(&a.i18n, &a.dex, &sp_key),
+                    "level": s.level,
+                    "item": s.item,
+                    "itemJp": item_jp,
+                    "moves": moves,
+                })
+            })
+            .collect()
+    };
+
+    let mut full_renderer = CastleLogRenderer::new(prep.p1_name.clone(), prep.p2_name.clone());
+    let full_castle_html = full_renderer.consume_new_lines(&battle.log, &a.dex, &a.i18n);
+
+    Ok(json!({
+        "meta": {
+            "turns": completed_turns,
+            "outcome": outcome,
+            "playerSide": prep.player_side,
+            "kifu": prep.kifu,
+            "p1Name": prep.p1_name,
+            "p2Name": prep.p2_name,
+            "p1Roster": roster_view(&prep.p1_sets),
+            "p2Roster": roster_view(&prep.p2_sets),
+            "p1Selection": p1_selection,
+            "p2Selection": p2_selection,
+        },
+        "scenes": scenes,
+        "finalState": final_state,
+        "fullLog": battle.log,
+        "fullCastleLogHtml": full_castle_html,
+    }))
+}
+
+/// Replay a recorded evaluation match or `NC2-...` kifu code into per-round decision scenes.
+#[wasm_bindgen]
+pub fn eval_replay_scenes(spec_json: String) -> Result<String, JsValue> {
+    eval_replay_scenes_inner(&spec_json)
+        .map(|v| v.to_string())
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Steppable position analyzer restoring `nc2000_bot::analysis::report` for any round
+/// of an evaluation match or `NC2-...` kifu code (blind or open-sheet mode).
+#[wasm_bindgen]
+pub struct EvalAnalyzer {
+    agent: ProtocolAgent,
+    target_iters: u32,
+    done: bool,
+    open_info: bool,
+    side: usize,
+    round: usize,
+    turn: u16,
+}
+
+impl EvalAnalyzer {
+    fn new_inner(
+        spec_json: &str,
+        target_round: usize,
+        side: usize,
+        open_info: bool,
+        iterations: u32,
+        seed_word: u32,
+    ) -> Result<Self, String> {
+        if side > 1 {
+            return Err("side は 0 または 1 を指定してください。".into());
+        }
+        let a = assets();
+        let prep = prepare_replay(spec_json)?;
+        let n_rounds = prep.round_count();
+        if target_round >= n_rounds {
+            return Err(format!("対象ラウンド {target_round} が範囲外です（全{n_rounds}ラウンド）。"));
+        }
+
+        let mut battle = prep.init_battle(&a.dex)?;
+        let mut channel = PlayerChannel::new(side);
+
+        let effective_iters = iterations.clamp(200, 300_000);
+        let rm_cfg = RmConfig {
+            c: a.prod_search_c,
+            iterations: effective_iters,
+            ..RmConfig::default()
+        };
+        let seed = (seed_word as u64) ^ 0x517cc1b727220a95;
+        let mut agent = ProtocolAgent::new_with_ruleset(
+            &a.dex,
+            side,
+            (*a.meta_pool).clone(),
+            rm_cfg,
+            seed,
+            prep.ruleset,
+        );
+        let own_sets = if side == 0 {
+            prep.p1_sets.clone()
+        } else {
+            prep.p2_sets.clone()
+        };
+        let opp_sets = if side == 0 {
+            prep.p2_sets.clone()
+        } else {
+            prep.p1_sets.clone()
+        };
+        agent.set_own_team(own_sets);
+        if open_info {
+            agent.pin_opponent_from_sets(&a.dex, opp_sets)?;
+        }
+
+        for r in 0..target_round {
+            let frame = channel.frame(&mut battle, &a.dex)?;
+            for line in &frame.lines {
+                agent.push_line(&a.dex, line);
+            }
+            let choices = prep.resolve_round(&a.dex, &mut battle, r)?;
+            battle
+                .apply_choices(&a.dex, choices)
+                .map_err(|e| format!("ラウンド {r} の再生に失敗しました: {e:?}"))?;
+        }
+
+        let frame = channel.frame(&mut battle, &a.dex)?;
+        for line in &frame.lines {
+            agent.push_line(&a.dex, line);
+        }
+        let req_str = frame.request.to_string();
+        let needs_decision = agent.on_request(&a.dex, &req_str)?;
+        if !needs_decision {
+            return Err("このラウンドでは指定サイドに行動選択がありません（待機ターンです）。".into());
+        }
+        let done = agent.search().is_none();
+        let turn = battle.turn;
+
+        Ok(Self {
+            agent,
+            target_iters: effective_iters,
+            done,
+            open_info,
+            side,
+            round: target_round,
+            turn,
+        })
+    }
+
+    fn step_inner(&mut self, slice_iters: u32) -> Result<Value, String> {
+        let a = assets();
+        if !self.done {
+            let cur = self.agent.iterations();
+            let rem = self.target_iters.saturating_sub(cur);
+            if rem == 0 {
+                self.done = true;
+            } else {
+                let n = slice_iters.max(1).min(rem);
+                let after = self.agent.step(&a.dex, n)?;
+                if after >= self.target_iters || after == cur {
+                    self.done = true;
+                }
+            }
+        }
+        Ok(json!({
+            "done": self.done,
+            "iterations": self.agent.iterations(),
+            "target": self.target_iters,
+            "turn": self.turn,
+            "round": self.round,
+            "side": self.side,
+            "openInfo": self.open_info,
+        }))
+    }
+
+    fn report_inner(&self, line_plies: usize, line_seed: u32) -> Value {
+        let a = assets();
+        let mut rep = nc2000_bot::analysis::report(
+            &self.agent,
+            &a.dex,
+            line_plies.min(10),
+            line_seed as u64,
+        );
+        if let Some(obj) = rep.as_object_mut() {
+            obj.insert("openInfo".into(), json!(self.open_info));
+            obj.insert("round".into(), json!(self.round));
+            obj.insert("best".into(), json!(self.agent.search().and_then(|s| s.best()).map(|c| c.to_input(&a.dex))));
+        }
+        rep
+    }
+}
+
+#[wasm_bindgen]
+impl EvalAnalyzer {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        spec_json: String,
+        target_round: usize,
+        side: usize,
+        open_info: bool,
+        iterations: u32,
+        seed_word: u32,
+    ) -> Result<EvalAnalyzer, JsValue> {
+        Self::new_inner(&spec_json, target_round, side, open_info, iterations, seed_word)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn step(&mut self, slice_iters: u32) -> Result<String, JsValue> {
+        self.step_inner(slice_iters)
+            .map(|v| v.to_string())
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn report(&self, line_plies: usize, line_seed: u32) -> String {
+        self.report_inner(line_plies, line_seed).to_string()
     }
 }
 

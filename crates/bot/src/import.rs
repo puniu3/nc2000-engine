@@ -295,6 +295,7 @@ pub struct ProtocolTracker {
     /// Our side (0 = p1).
     side: usize,
     ruleset: Ruleset,
+    own_names: Vec<String>,
     sides: [TrackSide; 2],
     /// (weather key, upkeeps seen since set).
     weather: Option<(String, u16)>,
@@ -328,6 +329,7 @@ impl ProtocolTracker {
         ProtocolTracker {
             side,
             ruleset,
+            own_names: Vec::new(),
             sides: [TrackSide::default(), TrackSide::default()],
             weather: None,
             turn: 0,
@@ -351,6 +353,17 @@ impl ProtocolTracker {
 
     pub fn set_ruleset(&mut self, ruleset: Ruleset) {
         self.ruleset = ruleset;
+    }
+
+    pub fn set_own_names(&mut self, names: Vec<String>) {
+        self.own_names = names;
+        for (i, m) in self.sides[self.side].mons.iter_mut().enumerate() {
+            if m.name.is_empty() {
+                if let Some(n) = self.own_names.get(i).filter(|s| !s.is_empty()) {
+                    m.name = n.clone();
+                }
+            }
+        }
     }
 
     pub fn turn(&self) -> u16 {
@@ -617,7 +630,14 @@ impl ProtocolTracker {
             "poke" => {
                 let Some(side) = Self::side_subject(arg(1)) else { return };
                 if let Some((sp, lv, g)) = Self::parse_details(dex, arg(2)) {
-                    self.sides[side].mons.push(TrackMon::new(sp, lv, g, arg(3) == "item"));
+                    let idx = self.sides[side].mons.len();
+                    let mut tm = TrackMon::new(sp, lv, g, arg(3) == "item");
+                    if side == self.side {
+                        if let Some(n) = self.own_names.get(idx).filter(|s| !s.is_empty()) {
+                            tm.name = n.clone();
+                        }
+                    }
+                    self.sides[side].mons.push(tm);
                 }
             }
             "teamsize" => {
@@ -2053,6 +2073,8 @@ pub struct ReqMon {
     pub fainted: bool,
     pub active: bool,
     pub item: String,
+    pub name: String,
+    pub moves: Vec<MoveId>,
 }
 
 impl Request {
@@ -2096,6 +2118,19 @@ impl Request {
                     .ok_or_else(|| format!("request details: {details}"))?;
                 let cond = p["condition"].as_str().unwrap_or("");
                 let (hp, maxhp, status) = ProtocolTracker::parse_hp(cond);
+                let ident = p["ident"].as_str().unwrap_or("");
+                let name = ident
+                    .split_once(": ")
+                    .map(|(_, n)| n.trim().to_string())
+                    .unwrap_or_default();
+                let moves = p["moves"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m.as_str().and_then(|s| dex.moves.id(s)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 req.pokemon.push(ReqMon {
                     species,
                     level,
@@ -2106,6 +2141,8 @@ impl Request {
                     fainted: status == "fnt",
                     active: p["active"].as_bool().unwrap_or(false),
                     item: p["item"].as_str().unwrap_or("").to_string(),
+                    name,
+                    moves,
                 });
             }
         }
@@ -2221,12 +2258,47 @@ impl ProtocolTracker {
         // own: the request lists the picked mons in display order
         let mut own_party: Vec<u8> = Vec::new();
         for rm in &req.pokemon {
+            let moves_match = |p: &nc2000_engine::state::Pokemon| -> bool {
+                !rm.moves.is_empty()
+                    && p.base_move_slots.len() == rm.moves.len()
+                    && p.base_move_slots
+                        .iter()
+                        .zip(rm.moves.iter())
+                        .all(|(ms, &mid)| ms.id == mid)
+            };
+            let name_match = |p: &nc2000_engine::state::Pokemon| -> bool {
+                !rm.name.is_empty() && p.name.as_str() == rm.name
+            };
+            let base_match = |(slot, p): &(usize, &nc2000_engine::state::Pokemon)| -> bool {
+                !own_party.contains(&(*slot as u8)) && p.species == rm.species && p.level == rm.level
+            };
             let slot = b.sides[me]
                 .roster
                 .iter()
                 .enumerate()
-                .find(|(slot,p)| !own_party.contains(&(*slot as u8)) && p.species == rm.species && p.level == rm.level)
-                .map(|(slot,_)|slot)
+                .find(|entry| base_match(entry) && name_match(entry.1) && moves_match(entry.1))
+                .or_else(|| {
+                    b.sides[me]
+                        .roster
+                        .iter()
+                        .enumerate()
+                        .find(|entry| base_match(entry) && moves_match(entry.1))
+                })
+                .or_else(|| {
+                    b.sides[me]
+                        .roster
+                        .iter()
+                        .enumerate()
+                        .find(|entry| base_match(entry) && name_match(entry.1))
+                })
+                .or_else(|| {
+                    b.sides[me]
+                        .roster
+                        .iter()
+                        .enumerate()
+                        .find(|entry| base_match(entry))
+                })
+                .map(|(slot, _)| slot)
                 .ok_or_else(|| "request mon not in own roster".to_string())?;
             own_party.push(slot as u8);
             let p = &mut b.sides[me].roster[slot];
@@ -3316,6 +3388,7 @@ pub struct ProtocolAgent {
     pool: MetaPool,
     own_sets: Vec<PokemonSet>,
     pinned_sets: Option<Vec<PokemonSet>>,
+    pinned_relaxed: bool,
     /// M18 community belief prior for the hidden-team fallback imputation.
     /// `None` (the default) leaves it exactly as shipped.
     prior: Option<std::sync::Arc<crate::prior::BeliefPrior>>,
@@ -3365,6 +3438,7 @@ impl ProtocolAgent {
             pool,
             own_sets: Vec::new(),
             pinned_sets: None,
+            pinned_relaxed: false,
             prior: None,
             pick_prior: None,
             rematch: None,
@@ -3396,16 +3470,32 @@ impl ProtocolAgent {
     }
 
     pub fn set_own_team(&mut self, sets: Vec<PokemonSet>) {
+        let names = sets.iter().map(|s| s.name.clone()).collect();
+        self.tracker.set_own_names(names);
         self.own_sets = sets;
     }
 
     /// Open-team-sheet mode: the opponent's true sets are public.
     pub fn pin_opponent(&mut self, dex: &Dex, sets: Vec<PokemonSet>) -> Result<(), String> {
+        self.pin_opponent_impl(dex, sets, false)
+    }
+
+    /// Open-team-sheet mode for replay-verified teams (including evaluator-approved
+    /// relaxed rosters such as 1–2 member opponents that already ran in the engine).
+    pub fn pin_opponent_from_sets(&mut self, dex: &Dex, sets: Vec<PokemonSet>) -> Result<(), String> {
+        self.pin_opponent_impl(dex, sets, true)
+    }
+
+    fn pin_opponent_impl(&mut self, dex: &Dex, sets: Vec<PokemonSet>, relaxed: bool) -> Result<(), String> {
         if sets.is_empty() {
             return Err("pinned opponent team is empty".to_string());
         }
         if let Some(obs) = self.observer.as_ref() {
-            let mut new_belief = Belief::pinned_checked(dex, "opponent", &sets, obs)?;
+            let mut new_belief = if relaxed {
+                Belief::pinned_from_sets(dex, "opponent", &sets, obs)?
+            } else {
+                Belief::pinned_checked(dex, "opponent", &sets, obs)?
+            };
             if let Some(req) = self.request.clone() {
                 new_belief.sync_checked(dex, obs)?;
                 let mut new_rng = self.rng.clone();
@@ -3419,6 +3509,7 @@ impl ProtocolAgent {
                 )?;
                 self.belief = Some(new_belief);
                 self.pinned_sets = Some(sets);
+                self.pinned_relaxed = relaxed;
                 self.pick_prior = None;
                 self.rematch = None;
                 self.rng = new_rng;
@@ -3428,6 +3519,7 @@ impl ProtocolAgent {
             self.belief = Some(new_belief);
         }
         self.pinned_sets = Some(sets);
+        self.pinned_relaxed = relaxed;
         self.pick_prior = None;
         self.rematch = None;
         Ok(())
@@ -3561,6 +3653,9 @@ impl ProtocolAgent {
                 obs.ingest_line(&line, dex);
             }
             let mut belief = match &self.pinned_sets {
+                Some(sets) if self.pinned_relaxed => {
+                    Belief::pinned_from_sets(dex, "opponent", sets, &obs)?
+                }
                 Some(sets) => Belief::pinned_checked(dex, "opponent", sets, &obs)?,
                 None => Belief::with_fallback_policy(dex, &self.pool, &obs, self.fallback_policy),
             };

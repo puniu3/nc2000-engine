@@ -1,8 +1,11 @@
 // Web Worker running symmetric nc2000-engine (castle-free) + nc2000-bot (BlindAgent)
 // party strength evaluation matches in WASM.
 import init, {
+  EvalAnalyzer,
   EvalMatch,
   eval_default_opponents,
+  eval_render_log_html,
+  eval_replay_scenes,
   eval_validate_team,
   warmup_assets,
 } from "./pkg/refuge_wasm.js";
@@ -32,6 +35,11 @@ async function ensureReady() {
 }
 
 function isFatalWasmError(err, msg) {
+  // Application errors returned from Rust via `Result::Err(JsValue::from_str(...))`
+  // arrive as plain JS strings and are always recoverable.
+  if (typeof err === "string") {
+    return false;
+  }
   if (typeof WebAssembly !== "undefined") {
     if (
       err instanceof WebAssembly.RuntimeError ||
@@ -108,8 +116,17 @@ async function runGameJob(id, payload, token) {
             gameIndex,
             playerSide,
             opponentId,
+            battleSeed: battleSeed >>> 0,
+            agent0Seed: agent0Seed >>> 0,
+            agent1Seed: agent1Seed >>> 0,
+            seedStr: st.seedStr || null,
             outcome: st.outcome,
             turns: st.turns,
+            selections: st.selections || null,
+            winRateTrace: Array.isArray(st.winRateTrace) ? st.winRateTrace : [],
+            rounds: Array.isArray(st.rounds) ? st.rounds : [],
+            kifu: st.kifu || null,
+            log: Array.isArray(st.log) ? st.log : [],
           },
         });
         return;
@@ -143,6 +160,84 @@ async function runGameJob(id, payload, token) {
   } finally {
     try {
       match.free();
+    } catch (_) {}
+  }
+}
+
+async function runAnalyzeJob(id, payload, token) {
+  const {
+    spec,
+    targetRound,
+    side,
+    openInfo,
+    iterations,
+    seedWord,
+    linePlies,
+    lineSeed,
+  } = payload || {};
+  const specJson = typeof spec === "string" ? spec : JSON.stringify(spec || {});
+  const effectiveSeed =
+    seedWord === undefined || seedWord === null ? 1 : seedWord >>> 0;
+  const effectiveLineSeed =
+    lineSeed === undefined || lineSeed === null ? 1 : lineSeed >>> 0;
+  const analyzer = new EvalAnalyzer(
+    specJson,
+    (targetRound || 0) >>> 0,
+    (side || 0) >>> 0,
+    Boolean(openInfo),
+    (iterations || 30000) >>> 0,
+    effectiveSeed
+  );
+
+  let slice = INITIAL_SLICE;
+  let lastProgress = 0;
+  try {
+    while (true) {
+      if (token !== activeRunToken) {
+        self.postMessage({ id, ok: false, cancelled: true, error: "解析を中止しました。" });
+        return;
+      }
+      const t0 = performance.now();
+      const st = JSON.parse(analyzer.step(slice >>> 0));
+      const dt = performance.now() - t0;
+
+      if (st.done) {
+        const report = JSON.parse(
+          analyzer.report(
+            (linePlies === undefined ? 6 : linePlies) >>> 0,
+            effectiveLineSeed
+          )
+        );
+        self.postMessage({ id, ok: true, result: report });
+        return;
+      }
+
+      if (dt > 0.5) {
+        const scaled = Math.round((slice * TARGET_SLICE_MS) / dt);
+        slice = Math.max(MIN_SLICE, Math.min(MAX_SLICE, scaled));
+      } else {
+        slice = Math.min(MAX_SLICE, slice * 2);
+      }
+
+      const now = performance.now();
+      if (now - lastProgress >= 200) {
+        lastProgress = now;
+        self.postMessage({
+          type: "progress",
+          kind: "analyze",
+          id,
+          iterations: st.iterations,
+          target: st.target,
+          turn: st.turn,
+          round: st.round,
+          side: st.side,
+        });
+      }
+      await yieldTick();
+    }
+  } finally {
+    try {
+      analyzer.free();
     } catch (_) {}
   }
 }
@@ -193,6 +288,52 @@ self.onmessage = async (event) => {
     if (type === "runGame") {
       const token = ++activeRunToken;
       await runGameJob(id, payload, token);
+      return;
+    }
+
+    if (type === "renderLogHtml") {
+      const logJson =
+        typeof (payload && payload.logJson) === "string"
+          ? payload.logJson
+          : JSON.stringify((payload && payload.log) || []);
+      const html = eval_render_log_html(
+        logJson,
+        (payload && payload.p1Name) || "1P",
+        (payload && payload.p2Name) || "2P"
+      );
+      self.postMessage({ id, ok: true, result: { html } });
+      return;
+    }
+
+    if (type === "renderLogsHtmlBatch") {
+      const items = Array.isArray(payload && payload.items) ? payload.items : [];
+      const out = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const html = eval_render_log_html(
+          JSON.stringify(it.log || []),
+          it.p1Name || "1P",
+          it.p2Name || "2P"
+        );
+        out.push({ gameIndex: it.gameIndex, html });
+      }
+      self.postMessage({ id, ok: true, result: { items: out } });
+      return;
+    }
+
+    if (type === "replayScenes") {
+      const specJson =
+        typeof (payload && payload.specJson) === "string"
+          ? payload.specJson
+          : JSON.stringify(payload || {});
+      const data = JSON.parse(eval_replay_scenes(specJson));
+      self.postMessage({ id, ok: true, result: data });
+      return;
+    }
+
+    if (type === "analyzeScene") {
+      const token = ++activeRunToken;
+      await runAnalyzeJob(id, payload, token);
       return;
     }
 

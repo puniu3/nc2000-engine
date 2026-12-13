@@ -3,7 +3,7 @@
 本館（`psense.lib.net`）の部屋が混雑している際のバックアップとして案内する、`PS.cgi` / `PDINPUT.cgi` / `PDINPUT2.cgi` 忠実クローン UI です。ブラウザ上の Web Worker で `nc2000-engine`（`castle-free`）と `nc2000-bot`（`BlindAgent` / `AlphaRed`）の本番フルパワー WASM を直接動かします。
 
 - **GitHub Pages 公開先**：`https://puniu3.github.io/nc2000-engine/`（`.github/workflows/pages-refuge.yml` で自動ビルド・配信）
-  - **パーティ強さ計測**：`https://puniu3.github.io/nc2000-engine/?evaluate`（`evaluate.js` / `evaluate-core.js` / `evaluate-worker.js`、城フリー・`policy-v13` 本番予算・マルチワーカー並列・1P/2P交互均等＆独立シード計測・CSV 出力）
+  - **パーティ強さ計測・対戦ログ解析**：`https://puniu3.github.io/nc2000-engine/?evaluate`（`evaluate.js` / `evaluate-core.js` / `evaluate-analysis.js` / `evaluate-worker.js` / `evaluate.css`、城フリー・`policy-v13` 本番予算・並列数/シード/思考予算指定・PSテキスト/JSON貼付・生プロトコルログ `.jsonl` / 完全 `.json` ダンプ入出力・自己完結 HTML ログ・拡張 CSV・選出/技/KO/イベント集計・`NC2` 棋譜リプレイ＆`nc2000-analysis-v1` 局面AI解析）
 - **Fail Loud 原則**：非対応ブラウザ・`file://` 直開き・通信失敗・メモリ不足等の環境問題時は簡易モックへフォールバックせず、平易な日本語で原因と対処法を明示して停止します。
 
 ## 設計原則

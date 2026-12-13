@@ -63,11 +63,13 @@
 
 use std::sync::Arc;
 
+use nc2000_engine::battle::enumerate::enumerate_step_with_damage_mode;
 #[cfg(test)]
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::battle::SearchChoice;
-use nc2000_engine::dex::Dex;
+use nc2000_engine::dex::{Dex, SpeciesId};
 use nc2000_engine::fxhash::FxHashMap;
+use nc2000_engine::prng::DamageRollMode;
 use nc2000_engine::state::{Battle, PokeId, Pokemon, Status, DK};
 
 use crate::agent::{Agent, RootSearchStats};
@@ -79,7 +81,7 @@ use crate::prior::BeliefPrior;
 use crate::rng::SplitMix64;
 #[cfg(test)]
 use crate::smmcts::key_of;
-use crate::smmcts::{key_of_cached, run_iteration_cached, Node, RmConfig};
+use crate::smmcts::{key_of_cached, run_iteration_cached, Node, RmConfig, SkuctSearch};
 
 struct PlayerGameState {
     local: LocalPlayer,
@@ -216,6 +218,7 @@ enum PendingState {
     Ready {
         choice: SearchChoice,
         policy: Option<Vec<f64>>,
+        value: Option<f64>,
         rng_after: SplitMix64,
         iterations: u32,
         target: u32,
@@ -272,6 +275,8 @@ struct ImperfectInfoCore {
     adaptive_mixture: Option<AdaptiveMixture>,
     adaptive_battle_budget: bool,
     decision_policy: Option<Vec<f64>>,
+    last_decision_value: Option<f64>,
+    last_decision_iterations: u32,
     root_stats: RootSearchStats,
     pending: Option<PendingDecision>,
 }
@@ -298,6 +303,8 @@ impl ImperfectInfoCore {
             adaptive_mixture: None,
             adaptive_battle_budget: false,
             decision_policy: None,
+            last_decision_value: None,
+            last_decision_iterations: 0,
             root_stats: RootSearchStats::default(),
             pending: None,
         }
@@ -349,7 +356,7 @@ impl ImperfectInfoCore {
     fn extract_search_outcome(
         bs: &BlindSearch,
         choices: &[SearchChoice],
-    ) -> (SearchChoice, Option<Vec<f64>>) {
+    ) -> (SearchChoice, Option<Vec<f64>>, Option<f64>) {
         let picked = bs
             .best()
             .expect("search called with a non-empty choice list");
@@ -367,7 +374,31 @@ impl ImperfectInfoCore {
                     })
                     .collect::<Vec<f64>>()
             });
-        (picked, policy_vec)
+        let value = if bs.iterations() == 0 {
+            None
+        } else {
+            let acts = bs.actions();
+            let visits = bs.visits();
+            let means = bs.means();
+            let from_policy = policy_vec.as_ref().and_then(|pv| {
+                let mut wsum = 0.0f64;
+                let mut psum = 0.0f64;
+                for (i, &p) in pv.iter().enumerate() {
+                    if p > 0.0 && i < visits.len() && visits[i] > 0 {
+                        wsum += p * means[i];
+                        psum += p;
+                    }
+                }
+                (psum > 0.0).then_some((wsum / psum).clamp(0.0, 1.0))
+            });
+            from_policy.or_else(|| {
+                acts.iter()
+                    .position(|c| *c == picked)
+                    .filter(|&i| visits[i] > 0)
+                    .map(|i| means[i].clamp(0.0, 1.0))
+            })
+        };
+        (picked, policy_vec, value)
     }
 
     fn sync_game(&mut self, battle: &Battle, dex: &Dex, side: usize, is_preview: bool) {
@@ -470,6 +501,7 @@ impl ImperfectInfoCore {
                 state: PendingState::Ready {
                     choice: choices[0],
                     policy: None,
+                    value: None,
                     rng_after: self.rng.clone(),
                     iterations: 0,
                     target: 0,
@@ -519,6 +551,7 @@ impl ImperfectInfoCore {
                             state: PendingState::Ready {
                                 choice,
                                 policy: Some(policy),
+                                value: None,
                                 rng_after,
                                 iterations: 0,
                                 target: 0,
@@ -635,7 +668,7 @@ impl ImperfectInfoCore {
                 ..
             } = &pending.state
             {
-                let (choice, policy) = Self::extract_search_outcome(search, &pending.key.choices);
+                let (choice, policy, value) = Self::extract_search_outcome(search, &pending.key.choices);
                 let rng_after = search.rng.clone();
                 let iterations = search.iterations();
                 let target = *target;
@@ -643,6 +676,7 @@ impl ImperfectInfoCore {
                 pending.state = PendingState::Ready {
                     choice,
                     policy,
+                    value,
                     rng_after,
                     iterations,
                     target,
@@ -731,6 +765,8 @@ impl ImperfectInfoCore {
     ) -> SearchChoice {
         let is_preview = matches!(choices[0], SearchChoice::Team(_));
         self.decision_policy = None;
+        self.last_decision_value = None;
+        self.last_decision_iterations = 0;
         if !is_preview && self.adaptive_mixture.is_some() {
             self.cancel_pending();
             self.sync_game(battle, dex, side, false);
@@ -746,12 +782,16 @@ impl ImperfectInfoCore {
             PendingState::Ready {
                 choice,
                 policy,
+                value,
                 rng_after,
+                iterations,
                 counted_search,
                 ..
             } => {
                 self.rng = rng_after;
                 self.decision_policy = policy;
+                self.last_decision_value = value;
+                self.last_decision_iterations = iterations;
                 if counted_search {
                     self.root_stats.searches += 1;
                 }
@@ -775,9 +815,11 @@ impl ImperfectInfoCore {
                         search.step(dex, &g.belief, &g.observer, rem);
                     }
                 }
-                let (choice, policy) = Self::extract_search_outcome(&search, choices);
+                let (choice, policy, value) = Self::extract_search_outcome(&search, choices);
                 self.rng = search.rng.clone();
                 self.decision_policy = policy;
+                self.last_decision_value = value;
+                self.last_decision_iterations = search.iterations();
                 if counted_search {
                     self.root_stats.searches += 1;
                 }
@@ -971,6 +1013,17 @@ impl BlindAgent {
 
     pub fn observer(&self) -> Option<&Observer> {
         self.core.game.as_ref().map(|g| &g.observer)
+    }
+
+    /// Read-only estimated win probability (`[0, 1]`, own perspective) of the most recent
+    /// committed `choose()` decision, or `None` when no search ran (e.g. forced single action).
+    pub fn last_decision_value(&self) -> Option<f64> {
+        self.core.last_decision_value
+    }
+
+    /// Iterations spent on the most recent committed `choose()` decision.
+    pub fn last_decision_iterations(&self) -> u32 {
+        self.core.last_decision_iterations
     }
 }
 
@@ -2826,7 +2879,97 @@ impl BlindSearch {
     ///   can see how typical it is.
     /// - **It stops rather than guess.** No leaves under the cap, nothing
     ///   left to choose, or the game over — the line ends there.
-    ///
+    pub fn principal_line(
+        &self,
+        dex: &Dex,
+        belief: &Belief,
+        obs: &Observer,
+        seed: u64,
+        plies: usize,
+        iters: u32,
+        from: Option<SearchChoice>,
+    ) -> PrincipalLine {
+        let mut rng = SplitMix64::new(seed);
+        let mut sim = belief.determinize(dex, &self.base, obs, &mut rng);
+        sim.set_log_enabled(false);
+        let assumed = sim.sides[1 - self.side]
+            .roster
+            .iter()
+            .map(|p| {
+                (
+                    p.species,
+                    p.base_move_slots.iter().map(|m| m.id).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let mut steps = Vec::new();
+        for ply in 0..plies {
+            if sim.outcome().is_some() {
+                break;
+            }
+            let mut search = SkuctSearch::new(
+                &sim,
+                dex,
+                self.cfg.clone(),
+                seed ^ (0x9E37_79B9 * (ply as u64 + 1)),
+            );
+            search.step(dex, iters);
+            let mut joint = [search.best(0), search.best(1)];
+            if ply == 0 {
+                if let Some(c) = from {
+                    if search.actions(self.side).contains(&c) {
+                        joint[self.side] = Some(c);
+                    }
+                }
+            }
+            if joint == [None, None] {
+                break;
+            }
+            let Some(step) = enumerate_step_with_damage_mode(
+                dex,
+                &sim,
+                joint,
+                LINE_ENUM_CAP,
+                DamageRollMode::Mean,
+            ) else {
+                break;
+            };
+            let Some(leaf) = step.leaves.into_iter().max_by(|a, b| {
+                a.prob
+                    .partial_cmp(&b.prob)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) else {
+                break;
+            };
+            let target = |side: usize, c: Option<SearchChoice>| -> Option<SpeciesId> {
+                match c {
+                    Some(SearchChoice::Switch(pos)) => sim.sides[side]
+                        .party
+                        .get(pos as usize - 1)
+                        .map(|&slot| sim.sides[side].roster[slot as usize].species),
+                    _ => None,
+                }
+            };
+            let mine_target = target(self.side, joint[self.side]);
+            let theirs_target = target(1 - self.side, joint[1 - self.side]);
+            let effects = diff_actives(&sim, &leaf.battle);
+            let mut next = leaf.battle;
+            next.reseed(rng.next());
+            steps.push(LineStep {
+                mine: joint[self.side],
+                theirs: joint[1 - self.side],
+                mine_target,
+                theirs_target,
+                iterations: iters,
+                prob: leaf.prob,
+                effects,
+                outcome: next.outcome(),
+            });
+            sim = next;
+        }
+        PrincipalLine { assumed, steps }
+    }
+
     /// Per opponent action, the number of iterations in which it was legal.
     /// Read next to `root_matrix`: a reply available in a third of the
     /// determinizations is a statement about a third of the candidate teams.
@@ -3979,6 +4122,76 @@ impl Agent for BlindAgent {
     ) -> SearchChoice {
         self.core.choose(battle, dex, side, choices)
     }
+}
+
+/// One turn of a [`PrincipalLine`].
+#[derive(Clone, Debug)]
+pub struct LineStep {
+    pub mine: Option<SearchChoice>,
+    pub theirs: Option<SearchChoice>,
+    pub mine_target: Option<SpeciesId>,
+    pub theirs_target: Option<SpeciesId>,
+    pub iterations: u32,
+    pub prob: f64,
+    pub effects: Vec<LineEffect>,
+    pub outcome: Option<nc2000_engine::battle::Outcome>,
+}
+
+/// One Pokémon the step moved.
+#[derive(Clone, Debug)]
+pub struct LineEffect {
+    pub side: usize,
+    pub slot: u8,
+    pub species: SpeciesId,
+    pub hp_before: i32,
+    pub hp_after: i32,
+    pub maxhp: i32,
+    pub status_before: Status,
+    pub status_after: Status,
+    pub active: bool,
+    pub switched_in: bool,
+}
+
+const LINE_ENUM_CAP: usize = 256;
+
+fn diff_actives(before: &Battle, after: &Battle) -> Vec<LineEffect> {
+    let mut out = Vec::new();
+    for side in 0..2 {
+        for slot in 0..after.sides[side].roster.len() {
+            let (b, a) = (
+                &before.sides[side].roster[slot],
+                &after.sides[side].roster[slot],
+            );
+            let active = after.sides[side].active == Some(slot as u8);
+            let switched_in = active && before.sides[side].active != Some(slot as u8);
+            if b.hp == a.hp && b.status == a.status && !switched_in {
+                continue;
+            }
+            if b.hp == 0 && a.hp == 0 && !switched_in {
+                continue;
+            }
+            out.push(LineEffect {
+                side,
+                slot: slot as u8,
+                species: a.species,
+                hp_before: b.hp,
+                hp_after: a.hp,
+                maxhp: a.maxhp,
+                status_before: b.status,
+                status_after: a.status,
+                active,
+                switched_in,
+            });
+        }
+    }
+    out
+}
+
+/// A searched continuation under one assumed opponent team.
+#[derive(Clone, Debug)]
+pub struct PrincipalLine {
+    pub assumed: Vec<(SpeciesId, Vec<nc2000_engine::dex::MoveId>)>,
+    pub steps: Vec<LineStep>,
 }
 
 #[inline]
