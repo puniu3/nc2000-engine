@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 
 /// Wire schema version shared with `refuge/wasm-backend.js` to fail loud on mixed cached releases.
-pub const REFUGE_SCHEMA_VERSION: u32 = 3;
+pub const REFUGE_SCHEMA_VERSION: u32 = 4;
 
 const MAX_TOTAL_LEVEL_CAP: u32 = 155;
 
@@ -1303,10 +1303,68 @@ fn export_p1_protocol_lines(log: &[String]) -> Vec<String> {
     out
 }
 
+fn build_js_party_sets(
+    a: &SharedAssets,
+    mons: &[JsMonSpec],
+    party_label: &str,
+) -> Result<(Vec<PokemonSet>, Vec<Vec<u8>>, Vec<String>), String> {
+    if mons.len() < 3 || mons.len() > 6 {
+        return Err(format!(
+            "{party_label}は3〜6匹で指定してください ({}匹)",
+            mons.len()
+        ));
+    }
+
+    // Count species frequency so duplicate-species teams get distinct internal nicknames
+    // for ProtocolTracker while CastleLogRenderer continues showing clean species names.
+    let mut sp_counts: HashMap<String, usize> = HashMap::new();
+    for m in mons {
+        *sp_counts.entry(toid(&m.species_id)).or_insert(0) += 1;
+    }
+    let mut sp_seen: HashMap<String, usize> = HashMap::new();
+
+    let mut sets = Vec::with_capacity(mons.len());
+    let mut ppups_list: Vec<Vec<u8>> = Vec::with_capacity(mons.len());
+    let mut item_ids = Vec::with_capacity(mons.len());
+    for m in mons {
+        let sid = toid(&m.species_id);
+        let nick = if sp_counts.get(&sid).copied().unwrap_or(0) > 1 {
+            let occ = sp_seen.entry(sid.clone()).or_insert(0);
+            *occ += 1;
+            let base_name = a
+                .dex
+                .species
+                .id(&sid)
+                .map(|id| a.dex.species.get(id).name.as_str())
+                .unwrap_or(m.species_id.as_str());
+            Some(format!("{base_name}#{occ}"))
+        } else {
+            None
+        };
+        let (set, ppups, raw_item_id) = js_mon_to_pokemon_set(&a.dex, m, nick)?;
+        sets.push(set);
+        ppups_list.push(ppups);
+        item_ids.push(raw_item_id);
+    }
+
+    // Verify at least one legal 3-mon selection exists under the 155 total-level cap.
+    let mut sorted_levels: Vec<u32> = sets.iter().map(|s| s.level as u32).collect();
+    sorted_levels.sort_unstable();
+    let min_triple_sum: u32 = sorted_levels.iter().take(3).sum();
+    if min_triple_sum > MAX_TOTAL_LEVEL_CAP {
+        return Err(format!(
+            "{party_label}はどの3匹を選んでもレベル合計が{MAX_TOTAL_LEVEL_CAP}を超えてしまいます（最小3匹合計：{min_triple_sum}）。"
+        ));
+    }
+
+    Ok((sets, ppups_list, item_ids))
+}
+
 /// Core match controller (shared by WASM export and native Rust unit tests).
 pub struct RefugeCore {
     bot_name: String,
     player_name: String,
+    custom_bot_team: bool,
     bot_sets: Vec<PokemonSet>,
     player_sets: Vec<PokemonSet>,
     player_item_ids: Vec<String>,
@@ -1327,59 +1385,38 @@ impl RefugeCore {
         battle_iters: u32,
         preview_iters: u32,
     ) -> Result<Self, String> {
-        if player_mons.len() < 3 || player_mons.len() > 6 {
-            return Err(format!(
-                "パーティは3〜6匹で指定してください ({}匹)",
-                player_mons.len()
-            ));
-        }
+        Self::new_with_bot_mons(
+            bot_name,
+            player_name,
+            player_mons,
+            None,
+            seed,
+            battle_iters,
+            preview_iters,
+        )
+    }
 
+    pub fn new_with_bot_mons(
+        bot_name: String,
+        player_name: String,
+        player_mons: Vec<JsMonSpec>,
+        bot_mons: Option<Vec<JsMonSpec>>,
+        seed: u64,
+        battle_iters: u32,
+        preview_iters: u32,
+    ) -> Result<Self, String> {
         let a = assets();
-
-        // Count species frequency so duplicate-species teams get distinct internal nicknames
-        // for ProtocolTracker while CastleLogRenderer continues showing clean species names.
-        let mut sp_counts: HashMap<String, usize> = HashMap::new();
-        for m in &player_mons {
-            *sp_counts.entry(toid(&m.species_id)).or_insert(0) += 1;
-        }
-        let mut sp_seen: HashMap<String, usize> = HashMap::new();
-
-        let mut player_sets = Vec::with_capacity(player_mons.len());
-        let mut player_ppups: Vec<Vec<u8>> = Vec::with_capacity(player_mons.len());
-        let mut player_item_ids = Vec::with_capacity(player_mons.len());
-        for m in &player_mons {
-            let sid = toid(&m.species_id);
-            let nick = if sp_counts.get(&sid).copied().unwrap_or(0) > 1 {
-                let occ = sp_seen.entry(sid.clone()).or_insert(0);
-                *occ += 1;
-                let base_name = a
-                    .dex
-                    .species
-                    .id(&sid)
-                    .map(|id| a.dex.species.get(id).name.as_str())
-                    .unwrap_or(m.species_id.as_str());
-                Some(format!("{base_name}#{occ}"))
-            } else {
-                None
-            };
-            let (set, ppups, raw_item_id) = js_mon_to_pokemon_set(&a.dex, m, nick)?;
-            player_sets.push(set);
-            player_ppups.push(ppups);
-            player_item_ids.push(raw_item_id);
-        }
-
-        // Verify at least one legal 3-mon selection exists under the 155 total-level cap.
-        let mut sorted_levels: Vec<u32> = player_sets.iter().map(|s| s.level as u32).collect();
-        sorted_levels.sort_unstable();
-        let min_triple_sum: u32 = sorted_levels.iter().take(3).sum();
-        if min_triple_sum > MAX_TOTAL_LEVEL_CAP {
-            return Err(format!(
-                "どの3匹を選んでもレベル合計が{MAX_TOTAL_LEVEL_CAP}を超えてしまいます（最小3匹合計：{min_triple_sum}）。"
-            ));
-        }
+        let (player_sets, player_ppups, player_item_ids) =
+            build_js_party_sets(a, &player_mons, "パーティ")?;
 
         let mut rng = SplitMix64::new(seed ^ 0x9e3779b97f4a7c15);
-        let (_bot_team_id, bot_sets) = draw_bot_team(&a.team_pool, &mut rng)?;
+        let (custom_bot_team, bot_sets, bot_ppups) = if let Some(ref bmons) = bot_mons {
+            let (sets, ppups, _item_ids) = build_js_party_sets(a, bmons, "相手パーティ")?;
+            (true, sets, Some(ppups))
+        } else {
+            let (_bot_team_id, sets) = draw_bot_team(&a.team_pool, &mut rng)?;
+            (false, sets, None)
+        };
         let seed_str = rng.battle_seed();
 
         let mut battle = Battle::from_fixture_with_ruleset(
@@ -1391,29 +1428,11 @@ impl RefugeCore {
         )
         .map_err(|e| format!("対戦の初期化に失敗しました: {e:?}"))?;
 
-        // Apply each player mon's configured PP Ups (0..=3) consistently with PD0 / Castle PBS.
-        for (slot_idx, ppups) in player_ppups.iter().enumerate() {
-            if let Some(mon) = battle.sides[1].roster.get_mut(slot_idx) {
-                for (m_idx, &pp_up) in ppups.iter().enumerate() {
-                    if m_idx < mon.base_move_slots.len() {
-                        let move_id = mon.base_move_slots[m_idx].id;
-                        let ms = a.dex.move_static(move_id);
-                        let eff_up = if ms.no_pp_boosts { 0 } else { (pp_up.min(3)) as i32 };
-                        let pp = ms.pp * (5 + eff_up) / 5;
-                        mon.base_move_slots[m_idx].pp = pp;
-                        mon.base_move_slots[m_idx].maxpp = pp;
-                    }
-                    if m_idx < mon.move_slots.len() {
-                        let move_id = mon.move_slots[m_idx].id;
-                        let ms = a.dex.move_static(move_id);
-                        let eff_up = if ms.no_pp_boosts { 0 } else { (pp_up.min(3)) as i32 };
-                        let pp = ms.pp * (5 + eff_up) / 5;
-                        mon.move_slots[m_idx].pp = pp;
-                        mon.move_slots[m_idx].maxpp = pp;
-                    }
-                }
-            }
+        // Apply configured PP Ups (0..=3) consistently with PD0 / Castle PBS.
+        if let Some(ref ppups) = bot_ppups {
+            apply_side_ppups(&a.dex, &mut battle, 0, ppups);
         }
+        apply_side_ppups(&a.dex, &mut battle, 1, &player_ppups);
 
         let use_adaptive = battle_iters == 0;
         let effective_battle_iters = if battle_iters == 0 {
@@ -1442,6 +1461,7 @@ impl RefugeCore {
         Ok(Self {
             bot_name,
             player_name,
+            custom_bot_team,
             bot_sets,
             player_sets,
             player_item_ids,
@@ -1941,6 +1961,7 @@ impl RefugeCore {
             "engine": "wasm-castle-free",
             "policyEpoch": nc2000_bot::compiled_preview::POLICY_EPOCH,
             "rematchActive": self.rematch_active(),
+            "customBotTeam": self.custom_bot_team,
             "botName": self.bot_name,
             "playerName": self.player_name,
             "turn": display_turn,
@@ -1990,14 +2011,24 @@ impl RefugeSession {
         seed_hi: u32,
         battle_iters: u32,
         preview_iters: u32,
+        bot_mons_json: Option<String>,
     ) -> Result<RefugeSession, JsValue> {
         let player_mons: Vec<JsMonSpec> = serde_json::from_str(&player_mons_json)
             .map_err(|e| JsValue::from_str(&format!("パーティデータの形式が不正です: {e}")))?;
+        let bot_mons: Option<Vec<JsMonSpec>> = match bot_mons_json {
+            Some(ref raw) if !raw.trim().is_empty() => Some(
+                serde_json::from_str(raw).map_err(|e| {
+                    JsValue::from_str(&format!("相手パーティデータの形式が不正です: {e}"))
+                })?,
+            ),
+            _ => None,
+        };
         let seed = ((seed_hi as u64) << 32) | (seed_lo as u64);
-        let core = RefugeCore::new(
+        let core = RefugeCore::new_with_bot_mons(
             bot_name,
             player_name,
             player_mons,
+            bot_mons,
             seed,
             battle_iters,
             preview_iters,

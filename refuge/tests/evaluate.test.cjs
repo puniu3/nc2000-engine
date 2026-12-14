@@ -89,7 +89,7 @@ async function loadEvaluator({ bypassMissingFormatter = false, validate } = {}) 
         return;
       }
       const responses = {
-        warmup: { ok: true, schemaVersion: 3, workerSchemaVersion: 3 },
+        warmup: { ok: true, schemaVersion: 4, workerSchemaVersion: 4 },
         defaultOpponents: distribution("default"),
         validateTeam: validate && type === "validateTeam" ? validate(payload) : {
           ok: true, relaxed: false, warnings: [],

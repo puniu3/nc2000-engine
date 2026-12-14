@@ -10,7 +10,7 @@ import init, {
   warmup_assets,
 } from "./pkg/refuge_wasm.js";
 
-const WORKER_SCHEMA_VERSION = 3;
+const WORKER_SCHEMA_VERSION = 4;
 const TARGET_SLICE_MS = 35;
 const INITIAL_SLICE = 256;
 const MIN_SLICE = 64;

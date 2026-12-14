@@ -104,6 +104,9 @@
     // PS battle state
     playerParty: null,
     botParty: null,
+    // Session-only custom bot party override (never persisted; reload always resets to normal)
+    // null | { kind: "saved", idx: number } | { kind: "rental", idx: number }
+    botPartyOverride: null,
     pendingPickOrder: null,
     checkDraft: null,
     match: null,
@@ -380,10 +383,65 @@
     return "";
   }
 
+  function getBotPartyOverrideInfo() {
+    const ov = app.botPartyOverride;
+    if (!ov) return null;
+    if (ov.kind === "saved") {
+      const mons = app.parties[ov.idx];
+      if (!Array.isArray(mons) || mons.length === 0) {
+        app.botPartyOverride = null;
+        return null;
+      }
+      return {
+        kind: "saved",
+        idx: ov.idx,
+        label: `登録パーティ No.${ov.idx + 1}`,
+        mons,
+      };
+    }
+    if (ov.kind === "rental") {
+      const r = DATA.rentals[ov.idx];
+      if (!r || !Array.isArray(r.mons) || r.mons.length === 0) {
+        app.botPartyOverride = null;
+        return null;
+      }
+      return {
+        kind: "rental",
+        idx: ov.idx,
+        label: `レンタル No.${ov.idx + 1}（${r.title}）`,
+        mons: r.mons,
+      };
+    }
+    app.botPartyOverride = null;
+    return null;
+  }
+
+  function renderBotOverrideBanner() {
+    const info = getBotPartyOverrideInfo();
+    if (!info) return "";
+    return (
+      `<p><font color="navy"><b>※相手（${esc(BOT_NAME)}）の使用パーティを指定中：${esc(info.label)}</b></font>` +
+      `　<a href="#" id="lnk-clear-bot-override">通常に戻す</a></p>`
+    );
+  }
+
+  function bindBotOverrideBanner() {
+    const el = document.getElementById("lnk-clear-bot-override");
+    if (!el) return;
+    el.addEventListener("click", (e) => {
+      e.preventDefault();
+      app.botPartyOverride = null;
+      app.errorMsg = "";
+      app.infoMsg = `相手（${BOT_NAME}）の使用パーティを通常（おまかせ）に戻しました。`;
+      render();
+    });
+  }
+
   async function startMatchWithParty(mons, returnScreen) {
     if (app.waitingBot) return;
     app.returnToPartyScreen = returnScreen || "PD_LIST";
     let normalized;
+    let normalizedBot = null;
     try {
       if (!Array.isArray(mons) || mons.length < 3) {
         throw new Error("対戦には3匹以上のポケモンが必要です。");
@@ -391,6 +449,20 @@
       normalized = mons.map((m) => PD0.normalizeMon(m, VOCAB));
       const ruleErr = checkPartyPlayable(normalized);
       if (ruleErr) throw new Error(ruleErr);
+
+      const botOv = getBotPartyOverrideInfo();
+      if (botOv) {
+        try {
+          normalizedBot = botOv.mons.map((m) => PD0.normalizeMon(m, VOCAB));
+          const botRuleErr = checkPartyPlayable(normalizedBot);
+          if (botRuleErr) throw new Error(botRuleErr);
+        } catch (botErr) {
+          const detail = botErr && botErr.message ? botErr.message : String(botErr);
+          throw new Error(
+            `相手パーティに指定中の「${botOv.label}」では対戦できません（${detail}）。「通常に戻す」か、パーティを修正してください。`
+          );
+        }
+      }
     } catch (err) {
       app.errorMsg = err && err.message ? err.message : String(err);
       render();
@@ -411,7 +483,8 @@
       const match = await BACKEND.createMatch(
         BOT_NAME,
         app.playerName || "プレイヤー",
-        app.playerParty
+        app.playerParty,
+        normalizedBot
       );
       if (seq !== app.matchSeq) {
         match.close().catch(() => {});
@@ -522,6 +595,7 @@
         `<br><br>` +
         `<div id="refuge-env-error"></div>` +
         renderNoticeBanner() +
+        renderBotOverrideBanner() +
         `<center>` +
         `<font size="+1">${esc(BOT_NAME)}さんがエントリーしています。</font><br>` +
         `<table border><tr><td>メッセージ</td><td>…… ……（本館混雑時の避難所です）</td></tr></table>` +
@@ -534,6 +608,7 @@
         `<div id="refuge-env-status"></div>`;
 
       updateTitleEnvUi();
+      bindBotOverrideBanner();
 
       document.getElementById("form-entry").addEventListener("submit", (e) => {
         e.preventDefault();
@@ -587,6 +662,7 @@
         `<h1 style="color:Goldenrod">ポケモンパーティ入力</h1>` +
         storageWarnHtml +
         renderNoticeBanner() +
+        renderBotOverrideBanner() +
         listHtml +
         `<b>※注意</b><br>` +
         `避難所は本館（psense.lib.net）とは別サーバーなため、本館のパーティは自動では引き継がれません。<br>` +
@@ -595,8 +671,11 @@
         `<a href="#" id="lnk-new">新規パーティ作成</a>／` +
         `<a href="#" id="lnk-rental">レンタルパーティの使用</a>／` +
         `<a href="#" id="lnk-import">保存用ＨＴＭＬから再現</a>／` +
-        `<a href="#" id="lnk-clear">ゴミデータのクリア</a>` +
+        `<a href="#" id="lnk-clear">ゴミデータのクリア</a>／` +
+        `<a href="#" id="lnk-bot-party">相手パーティ指定</a>` +
         `<br><br><a href="#" id="lnk-back-title">エントリー画面に戻る</a>`;
+
+      bindBotOverrideBanner();
 
       root.querySelectorAll('[data-action="view-party"]').forEach((el) => {
         el.addEventListener("click", (e) => {
@@ -613,11 +692,22 @@
           e.preventDefault();
           const idx = parseInt(el.dataset.idx, 10);
           if (!confirm(`No.${idx + 1} のパーティを削除しますか？`)) return;
+          let clearedOverride = false;
+          if (app.botPartyOverride && app.botPartyOverride.kind === "saved") {
+            if (app.botPartyOverride.idx === idx) {
+              app.botPartyOverride = null;
+              clearedOverride = true;
+            } else if (app.botPartyOverride.idx > idx) {
+              app.botPartyOverride.idx -= 1;
+            }
+          }
           app.parties.splice(idx, 1);
           const saved = persistParties();
           if (saved.ok) {
             app.errorMsg = "";
-            app.infoMsg = `No.${idx + 1} を削除しました。`;
+            app.infoMsg = clearedOverride
+              ? `No.${idx + 1} を削除しました（相手パーティ指定は通常に戻りました）。`
+              : `No.${idx + 1} を削除しました。`;
           } else {
             app.infoMsg = "";
             app.errorMsg = saved.error;
@@ -651,7 +741,19 @@
       });
       document.getElementById("lnk-clear").addEventListener("click", (e) => {
         e.preventDefault();
+        const prevBotRef =
+          app.botPartyOverride && app.botPartyOverride.kind === "saved"
+            ? app.parties[app.botPartyOverride.idx]
+            : null;
         app.parties = app.parties.filter((m) => Array.isArray(m) && m.length > 0);
+        if (app.botPartyOverride && app.botPartyOverride.kind === "saved") {
+          const newIdx = prevBotRef ? app.parties.indexOf(prevBotRef) : -1;
+          if (newIdx >= 0) {
+            app.botPartyOverride.idx = newIdx;
+          } else {
+            app.botPartyOverride = null;
+          }
+        }
         app.unreadableRaw = [];
         app.malformedStorage = false;
         const saved = persistParties();
@@ -662,6 +764,13 @@
           app.infoMsg = "";
           app.errorMsg = saved.error;
         }
+        render();
+      });
+      document.getElementById("lnk-bot-party").addEventListener("click", (e) => {
+        e.preventDefault();
+        app.errorMsg = "";
+        app.infoMsg = "";
+        app.screen = "PD_BOT_LIST";
         render();
       });
       document.getElementById("lnk-back-title").addEventListener("click", (e) => {
@@ -701,6 +810,7 @@
       root.innerHTML =
         `<h1 style="color:Goldenrod">登録パーティナンバー.${app.currentCban + 1}</h1>` +
         renderNoticeBanner() +
+        renderBotOverrideBanner() +
         `<table border>` +
         `<tr align="center"><td> </td><td>ＬＶ</td><td>　種族　　</td><td>　　技１　　　</td><td>　　技２　　　</td><td>　　技３　　　</td><td>　　技４　　　</td><td>　　アイテム　　</td></tr>` +
         rowsHtml +
@@ -711,6 +821,8 @@
         `<input type="button" id="btn-saved-html" value="保存用ＨＴＭＬ表示"><br>` +
         `<input type="button" id="btn-back" value="戻る">` +
         `</p>`;
+
+      bindBotOverrideBanner();
 
       root.querySelectorAll("[data-edit-slot]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1236,8 +1348,11 @@
 
       root.innerHTML =
         `<h1 style="color:Goldenrod">ポケモンパーティ入力</h1>` +
+        renderBotOverrideBanner() +
         listHtml +
         `<a href="#" id="lnk-rental-back">戻る</a>`;
+
+      bindBotOverrideBanner();
 
       root.querySelectorAll("[data-rental]").forEach((el) => {
         el.addEventListener("click", (e) => {
@@ -1277,6 +1392,7 @@
       root.innerHTML =
         `<h1 style="color:Goldenrod">レンタルパーティ名：${esc(r.title)}</h1>` +
         renderNoticeBanner() +
+        renderBotOverrideBanner() +
         `<table border>` +
         `<tr align="center"><td> </td><td>ＬＶ</td><td>　種族　　</td><td>　　技１　　　</td><td>　　技２　　　</td><td>　　技３　　　</td><td>　　技４　　　</td><td>　　アイテム　　</td></tr>` +
         rowsHtml +
@@ -1286,6 +1402,8 @@
         `<input type="button" id="btn-rental-save" value="自分のパーティに保存"><br>` +
         `<input type="button" id="btn-rental-view-back" value="戻る">` +
         `</p>`;
+
+      bindBotOverrideBanner();
 
       document.getElementById("btn-rental-decide").addEventListener("click", () => {
         startMatchWithParty(r.mons, "PD_RENTAL_VIEW");
@@ -1308,6 +1426,142 @@
       document.getElementById("btn-rental-view-back").addEventListener("click", () => {
         app.errorMsg = "";
         app.screen = "PD_RENTAL_LIST";
+        render();
+      });
+      return;
+    }
+
+    if (app.screen === "PD_BOT_LIST") {
+      setTitle("相手パーティ指定");
+      const currentOv = getBotPartyOverrideInfo();
+      const statusHtml = currentOv
+        ? `<p><b>現在の設定：${esc(currentOv.label)}</b>　<a href="#" id="lnk-bot-reset">通常（おまかせ）に戻す</a></p>`
+        : `<p><b>現在の設定：通常（おまかせ）</b></p>`;
+
+      const savedListHtml =
+        app.parties.length > 0
+          ? app.parties
+              .map((mons, idx) => {
+                const { line1, line2 } = formatPartySummaryLines(mons);
+                const secondLine = line2 ? `\n　　   　${esc(line2)}` : "";
+                const mark =
+                  currentOv && currentOv.kind === "saved" && currentOv.idx === idx
+                    ? "　【指定中】"
+                    : "";
+                return (
+                  `<tt><pre>　　<a href="#" data-bot-saved="${idx}">No.${idx + 1}</a> ` +
+                  `${esc(line1)}${secondLine}${mark}</pre></tt><br>`
+                );
+              })
+              .join("")
+          : `<p>（まだ登録パーティがありません。先に「新規パーティ作成」や「保存用ＨＴＭＬから再現」で登録すると、ここから選べます。）</p>`;
+
+      root.innerHTML =
+        `<h1 style="color:Goldenrod">相手パーティ指定</h1>` +
+        renderNoticeBanner() +
+        `${esc(BOT_NAME)}が使うパーティを選べます（普段どおり登録したパーティをそのまま使えます）。<br>` +
+        `ページを開き直すと「通常（おまかせ）」に戻ります。<br>` +
+        statusHtml +
+        savedListHtml +
+        `<a href="#" id="lnk-bot-rental">レンタルパーティから選ぶ</a>／` +
+        `<a href="#" id="lnk-bot-back">戻る</a>`;
+
+      const resetEl = document.getElementById("lnk-bot-reset");
+      if (resetEl) {
+        resetEl.addEventListener("click", (e) => {
+          e.preventDefault();
+          app.botPartyOverride = null;
+          app.errorMsg = "";
+          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを通常（おまかせ）に戻しました。`;
+          app.screen = "PD_LIST";
+          render();
+        });
+      }
+      root.querySelectorAll("[data-bot-saved]").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          e.preventDefault();
+          const idx = parseInt(el.dataset.botSaved, 10);
+          const mons = app.parties[idx];
+          try {
+            if (!Array.isArray(mons) || mons.length < 3) {
+              throw new Error("対戦には3匹以上のポケモンが必要です。");
+            }
+            const normalized = mons.map((m) => PD0.normalizeMon(m, VOCAB));
+            const ruleErr = checkPartyPlayable(normalized);
+            if (ruleErr) throw new Error(ruleErr);
+          } catch (err) {
+            app.infoMsg = "";
+            app.errorMsg = `No.${idx + 1} は相手パーティに指定できません（${err && err.message ? err.message : String(err)}）。`;
+            render();
+            return;
+          }
+          app.botPartyOverride = { kind: "saved", idx };
+          app.errorMsg = "";
+          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを「登録パーティ No.${idx + 1}」に指定しました。自分のパーティを選んで対戦してください。`;
+          app.screen = "PD_LIST";
+          render();
+        });
+      });
+      document.getElementById("lnk-bot-rental").addEventListener("click", (e) => {
+        e.preventDefault();
+        app.errorMsg = "";
+        app.infoMsg = "";
+        app.screen = "PD_BOT_RENTAL_LIST";
+        render();
+      });
+      document.getElementById("lnk-bot-back").addEventListener("click", (e) => {
+        e.preventDefault();
+        app.errorMsg = "";
+        app.infoMsg = "";
+        app.screen = "PD_LIST";
+        render();
+      });
+      return;
+    }
+
+    if (app.screen === "PD_BOT_RENTAL_LIST") {
+      setTitle("相手パーティ指定（レンタル）");
+      const currentOv = getBotPartyOverrideInfo();
+      const listHtml = DATA.rentals
+        .map((r, idx) => {
+          const { line1, line2 } = formatPartySummaryLines(r.mons);
+          const mark =
+            currentOv && currentOv.kind === "rental" && currentOv.idx === idx
+              ? "　【指定中】"
+              : "";
+          return (
+            `${esc(r.title)}${mark}<br>` +
+            `<tt><pre>　　<a href="#" data-bot-rental="${idx}">No.${idx + 1}</a> ${esc(line1)}\n` +
+            `　　   　${esc(line2)}</pre></tt><br>`
+          );
+        })
+        .join("");
+
+      root.innerHTML =
+        `<h1 style="color:Goldenrod">相手パーティ指定（レンタル）</h1>` +
+        renderNoticeBanner() +
+        `${esc(BOT_NAME)}に使わせるレンタルパーティを選んでください。<br><br>` +
+        listHtml +
+        `<a href="#" id="lnk-bot-rental-back">戻る</a>`;
+
+      root.querySelectorAll("[data-bot-rental]").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          e.preventDefault();
+          const idx = parseInt(el.dataset.botRental, 10);
+          const r = DATA.rentals[idx];
+          if (!r) return;
+          app.botPartyOverride = { kind: "rental", idx };
+          app.errorMsg = "";
+          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを「レンタル No.${idx + 1}（${r.title}）」に指定しました。自分のパーティを選んで対戦してください。`;
+          app.screen = "PD_LIST";
+          render();
+        });
+      });
+      document.getElementById("lnk-bot-rental-back").addEventListener("click", (e) => {
+        e.preventDefault();
+        app.errorMsg = "";
+        app.infoMsg = "";
+        app.screen = "PD_BOT_LIST";
         render();
       });
       return;

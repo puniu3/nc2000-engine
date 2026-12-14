@@ -2,7 +2,7 @@
 // Never falls back silently to a mock engine; surfaces explicit Japanese environment diagnostics.
 (function (root) {
   const PUBLIC_URL = "https://puniu3.github.io/nc2000-engine/";
-  const EXPECTED_SCHEMA_VERSION = 3;
+  const EXPECTED_SCHEMA_VERSION = 4;
 
   // 0 = embedded production live-search.json / search-profiles.json full-power config
   // (adaptive battle cap 243,000 + unknownPreview 720,000 + blind c = 0.4).
@@ -56,6 +56,7 @@
   function reportFinishedMatch(snap, protocolLog) {
     try {
       if (!snap || snap.phase !== "FINISHED") return false;
+      if (snap.customBotTeam) return false;
       if (typeof location === "undefined" || location.hostname !== MATCH_LOG_FORM.allowedHost) {
         return false;
       }
@@ -413,7 +414,7 @@
     return [arr[0], arr[1]];
   }
 
-  async function createMatch(botName, playerName, playerMons) {
+  async function createMatch(botName, playerName, playerMons, botMons) {
     const st = await initWorker();
     if (st.mode !== "wasm" || !worker) {
       throw makeBackendError(
@@ -429,6 +430,7 @@
     activeMatchId = matchId;
     const myGen = generation;
     const [seedLo, seedHi] = randomSeedPair();
+    const hasCustomBotTeam = Array.isArray(botMons) && botMons.length > 0;
     const prevProtocolLog = loadRematchLog(playerName);
     const res = await callWorker(
       "newMatch",
@@ -437,6 +439,7 @@
         botName,
         playerName,
         playerMons,
+        botMons: hasCustomBotTeam ? botMons : null,
         seedLo,
         seedHi,
         battleIters: DEFAULT_BATTLE_ITERS,
@@ -482,7 +485,9 @@
         }
         if (currentSnap && currentSnap.phase === "FINISHED" && !matchReported) {
           matchReported = true;
-          reportFinishedMatch(currentSnap, out.protocolLog);
+          if (!hasCustomBotTeam && !currentSnap.customBotTeam) {
+            reportFinishedMatch(currentSnap, out.protocolLog);
+          }
         }
         console.info(
           `[refuge] turn=${currentSnap.turn} thinkMs=${out.thinkMs} ponderedIters=${out.ponderedIters || 0} rematchActive=${Boolean(currentSnap.rematchActive)}`
