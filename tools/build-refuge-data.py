@@ -395,9 +395,15 @@ def build_js() -> tuple[str, list, list, list, list]:
             }
         )
 
-    # Expose AlphaRed's full live team pool (public species + level roster only; no hidden moves/items).
+    # Expose AlphaRed's unique live team-pool shells (public species + level only;
+    # camo variants sharing a variantCluster are drawn by weight inside WASM).
+    seen_bot_clusters = set()
     bot_pool = []
     for t in pool["teams"]:
+        cluster = t.get("variantCluster") or t["id"]
+        if cluster in seen_bot_clusters:
+            continue
+        seen_bot_clusters.add(cluster)
         pool_mons = [
             {
                 "speciesId": toid(s["species"]),
@@ -407,8 +413,7 @@ def build_js() -> tuple[str, list, list, list, list]:
         ]
         bot_pool.append(
             {
-                "id": t["id"],
-                "drawWeight": float(t.get("drawWeight", 0.0)),
+                "id": cluster,
                 "mons": pool_mons,
             }
         )

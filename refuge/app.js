@@ -107,6 +107,7 @@
     // Session-only custom bot party override (never persisted; reload always resets to normal)
     // null | { kind: "saved", idx: number } | { kind: "pool", teamId: string }
     botPartyOverride: null,
+    botReturnScreen: "PD_LIST",
     pendingPickOrder: null,
     checkDraft: null,
     match: null,
@@ -395,7 +396,7 @@
       return {
         kind: "saved",
         idx: ov.idx,
-        label: `登録パーティ No.${ov.idx + 1}`,
+        label: `登録 No.${ov.idx + 1}`,
         mons,
       };
     }
@@ -411,37 +412,44 @@
         kind: "pool",
         idx,
         teamId: entry.id,
-        label: `${BOT_NAME}プール No.${idx + 1}（${entry.id}）`,
+        label: `No.${idx + 1}`,
       };
     }
     app.botPartyOverride = null;
     return null;
   }
 
-  function formatWeightPct(w) {
-    const pct = Math.round((Number(w) || 0) * 1000) / 10;
-    return Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
-  }
-
   function renderBotOverrideBanner() {
     const info = getBotPartyOverrideInfo();
     if (!info) return "";
     return (
-      `<p><font color="navy"><b>※相手（${esc(BOT_NAME)}）の使用パーティを指定中：${esc(info.label)}</b></font>` +
-      `　<a href="#" id="lnk-clear-bot-override">通常に戻す</a></p>`
+      `<p>相手パーティ：<b>${esc(info.label)}</b>` +
+      `（<a href="#" id="lnk-change-bot-override">変更</a>／<a href="#" id="lnk-clear-bot-override">戻す</a>）</p>`
     );
   }
 
-  function bindBotOverrideBanner() {
-    const el = document.getElementById("lnk-clear-bot-override");
-    if (!el) return;
-    el.addEventListener("click", (e) => {
-      e.preventDefault();
-      app.botPartyOverride = null;
-      app.errorMsg = "";
-      app.infoMsg = `相手（${BOT_NAME}）の使用パーティを通常（おまかせ）に戻しました。`;
-      render();
-    });
+  function bindBotOverrideBanner(currentScreen) {
+    const changeEl = document.getElementById("lnk-change-bot-override");
+    if (changeEl) {
+      changeEl.addEventListener("click", (e) => {
+        e.preventDefault();
+        app.botReturnScreen = currentScreen || "PD_LIST";
+        app.errorMsg = "";
+        app.infoMsg = "";
+        app.screen = "PD_BOT_LIST";
+        render();
+      });
+    }
+    const clearEl = document.getElementById("lnk-clear-bot-override");
+    if (clearEl) {
+      clearEl.addEventListener("click", (e) => {
+        e.preventDefault();
+        app.botPartyOverride = null;
+        app.errorMsg = "";
+        app.infoMsg = "";
+        render();
+      });
+    }
   }
 
   async function startMatchWithParty(mons, returnScreen) {
@@ -620,7 +628,7 @@
         `<div id="refuge-env-status"></div>`;
 
       updateTitleEnvUi();
-      bindBotOverrideBanner();
+      bindBotOverrideBanner("TITLE");
 
       document.getElementById("form-entry").addEventListener("submit", (e) => {
         e.preventDefault();
@@ -687,7 +695,7 @@
         `<a href="#" id="lnk-bot-party">相手パーティ指定</a>` +
         `<br><br><a href="#" id="lnk-back-title">エントリー画面に戻る</a>`;
 
-      bindBotOverrideBanner();
+      bindBotOverrideBanner("PD_LIST");
 
       root.querySelectorAll('[data-action="view-party"]').forEach((el) => {
         el.addEventListener("click", (e) => {
@@ -780,6 +788,7 @@
       });
       document.getElementById("lnk-bot-party").addEventListener("click", (e) => {
         e.preventDefault();
+        app.botReturnScreen = "PD_LIST";
         app.errorMsg = "";
         app.infoMsg = "";
         app.screen = "PD_BOT_LIST";
@@ -834,7 +843,7 @@
         `<input type="button" id="btn-back" value="戻る">` +
         `</p>`;
 
-      bindBotOverrideBanner();
+      bindBotOverrideBanner("PD_VIEW");
 
       root.querySelectorAll("[data-edit-slot]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1364,7 +1373,7 @@
         listHtml +
         `<a href="#" id="lnk-rental-back">戻る</a>`;
 
-      bindBotOverrideBanner();
+      bindBotOverrideBanner("PD_RENTAL_LIST");
 
       root.querySelectorAll("[data-rental]").forEach((el) => {
         el.addEventListener("click", (e) => {
@@ -1415,7 +1424,7 @@
         `<input type="button" id="btn-rental-view-back" value="戻る">` +
         `</p>`;
 
-      bindBotOverrideBanner();
+      bindBotOverrideBanner("PD_RENTAL_VIEW");
 
       document.getElementById("btn-rental-decide").addEventListener("click", () => {
         startMatchWithParty(r.mons, "PD_RENTAL_VIEW");
@@ -1446,37 +1455,37 @@
     if (app.screen === "PD_BOT_LIST") {
       setTitle("相手パーティ指定");
       const currentOv = getBotPartyOverrideInfo();
-      const poolCount = Array.isArray(DATA.botPool) ? DATA.botPool.length : 0;
-      const statusHtml = currentOv
-        ? `<p><b>現在の設定：${esc(currentOv.label)}</b>　<a href="#" id="lnk-bot-reset">通常（おまかせ）に戻す</a></p>`
-        : `<p><b>現在の設定：通常（おまかせ）</b></p>`;
+      const pool = Array.isArray(DATA.botPool) ? DATA.botPool : [];
+      const defaultRowHtml = currentOv
+        ? `<tt><pre>　　<a href="#" id="lnk-bot-reset">おまかせ（通常）</a></pre></tt><br>`
+        : `<tt><pre>　　<b>おまかせ（通常）</b>　【指定中】</pre></tt><br>`;
 
-      const savedListHtml =
+      const poolListHtml = pool
+        .map((entry, idx) => {
+          const { line1, line2 } = formatPartySummaryLines(entry.mons);
+          const secondLine = line2 ? `\n　　   　${esc(line2)}` : "";
+          const mark =
+            currentOv && currentOv.kind === "pool" && currentOv.teamId === entry.id
+              ? "　【指定中】"
+              : "";
+          return (
+            `<tt><pre>　　<a href="#" data-bot-pool="${idx}">No.${idx + 1}</a> ` +
+            `${esc(line1)}${secondLine}${mark}</pre></tt><br>`
+          );
+        })
+        .join("");
+
+      const savedLinkHtml =
         app.parties.length > 0
-          ? app.parties
-              .map((mons, idx) => {
-                const { line1, line2 } = formatPartySummaryLines(mons);
-                const secondLine = line2 ? `\n　　   　${esc(line2)}` : "";
-                const mark =
-                  currentOv && currentOv.kind === "saved" && currentOv.idx === idx
-                    ? "　【指定中】"
-                    : "";
-                return (
-                  `<tt><pre>　　<a href="#" data-bot-saved="${idx}">No.${idx + 1}</a> ` +
-                  `${esc(line1)}${secondLine}${mark}</pre></tt><br>`
-                );
-              })
-              .join("")
-          : `<p>（まだ登録パーティがありません。先に「新規パーティ作成」や「保存用ＨＴＭＬから再現」で登録すると、ここから選べます。）</p>`;
+          ? `<a href="#" id="lnk-bot-saved-list">登録パーティから選ぶ</a>／`
+          : "";
 
       root.innerHTML =
         `<h1 style="color:Goldenrod">相手パーティ指定</h1>` +
         renderNoticeBanner() +
-        `${esc(BOT_NAME)}が使うパーティを選べます（登録パーティまたは${esc(BOT_NAME)}自身のパーティプールから選べます）。<br>` +
-        `ページを開き直すと「通常（おまかせ）」に戻ります。<br>` +
-        statusHtml +
-        savedListHtml +
-        `<a href="#" id="lnk-bot-pool">${esc(BOT_NAME)}のパーティプールから選ぶ（${poolCount}構築）</a>／` +
+        defaultRowHtml +
+        poolListHtml +
+        savedLinkHtml +
         `<a href="#" id="lnk-bot-back">戻る</a>`;
 
       const resetEl = document.getElementById("lnk-bot-reset");
@@ -1485,11 +1494,68 @@
           e.preventDefault();
           app.botPartyOverride = null;
           app.errorMsg = "";
-          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを通常（おまかせ）に戻しました。`;
-          app.screen = "PD_LIST";
+          app.infoMsg = "";
+          app.screen = app.botReturnScreen || "PD_LIST";
           render();
         });
       }
+      root.querySelectorAll("[data-bot-pool]").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          e.preventDefault();
+          const idx = parseInt(el.dataset.botPool, 10);
+          const entry = pool[idx];
+          if (!entry) return;
+          app.botPartyOverride = { kind: "pool", teamId: entry.id };
+          app.errorMsg = "";
+          app.infoMsg = "";
+          app.screen = app.botReturnScreen || "PD_LIST";
+          render();
+        });
+      });
+      const savedListEl = document.getElementById("lnk-bot-saved-list");
+      if (savedListEl) {
+        savedListEl.addEventListener("click", (e) => {
+          e.preventDefault();
+          app.errorMsg = "";
+          app.infoMsg = "";
+          app.screen = "PD_BOT_SAVED_LIST";
+          render();
+        });
+      }
+      document.getElementById("lnk-bot-back").addEventListener("click", (e) => {
+        e.preventDefault();
+        app.errorMsg = "";
+        app.infoMsg = "";
+        app.screen = app.botReturnScreen || "PD_LIST";
+        render();
+      });
+      return;
+    }
+
+    if (app.screen === "PD_BOT_SAVED_LIST") {
+      setTitle("相手パーティ指定");
+      const currentOv = getBotPartyOverrideInfo();
+      const savedListHtml = app.parties
+        .map((mons, idx) => {
+          const { line1, line2 } = formatPartySummaryLines(mons);
+          const secondLine = line2 ? `\n　　   　${esc(line2)}` : "";
+          const mark =
+            currentOv && currentOv.kind === "saved" && currentOv.idx === idx
+              ? "　【指定中】"
+              : "";
+          return (
+            `<tt><pre>　　<a href="#" data-bot-saved="${idx}">No.${idx + 1}</a> ` +
+            `${esc(line1)}${secondLine}${mark}</pre></tt><br>`
+          );
+        })
+        .join("");
+
+      root.innerHTML =
+        `<h1 style="color:Goldenrod">相手パーティ指定（登録パーティ）</h1>` +
+        renderNoticeBanner() +
+        savedListHtml +
+        `<a href="#" id="lnk-bot-saved-back">戻る</a>`;
+
       root.querySelectorAll("[data-bot-saved]").forEach((el) => {
         el.addEventListener("click", (e) => {
           e.preventDefault();
@@ -1510,70 +1576,12 @@
           }
           app.botPartyOverride = { kind: "saved", idx };
           app.errorMsg = "";
-          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを「登録パーティ No.${idx + 1}」に指定しました。自分のパーティを選んで対戦してください。`;
-          app.screen = "PD_LIST";
+          app.infoMsg = "";
+          app.screen = app.botReturnScreen || "PD_LIST";
           render();
         });
       });
-      document.getElementById("lnk-bot-pool").addEventListener("click", (e) => {
-        e.preventDefault();
-        app.errorMsg = "";
-        app.infoMsg = "";
-        app.screen = "PD_BOT_POOL_LIST";
-        render();
-      });
-      document.getElementById("lnk-bot-back").addEventListener("click", (e) => {
-        e.preventDefault();
-        app.errorMsg = "";
-        app.infoMsg = "";
-        app.screen = "PD_LIST";
-        render();
-      });
-      return;
-    }
-
-    if (app.screen === "PD_BOT_POOL_LIST") {
-      setTitle(`相手パーティ指定（${BOT_NAME}プール）`);
-      const currentOv = getBotPartyOverrideInfo();
-      const pool = Array.isArray(DATA.botPool) ? DATA.botPool : [];
-      const listHtml = pool
-        .map((entry, idx) => {
-          const { line1, line2 } = formatPartySummaryLines(entry.mons);
-          const secondLine = line2 ? `\n　　   　${esc(line2)}` : "";
-          const mark =
-            currentOv && currentOv.kind === "pool" && currentOv.teamId === entry.id
-              ? "　【指定中】"
-              : "";
-          const weightText =
-            entry.drawWeight > 0 ? `（出現率 ${formatWeightPct(entry.drawWeight)}%）` : "";
-          return (
-            `${esc(entry.id)}${esc(weightText)}${mark}<br>` +
-            `<tt><pre>　　<a href="#" data-bot-pool="${idx}">No.${idx + 1}</a> ${esc(line1)}${secondLine}</pre></tt><br>`
-          );
-        })
-        .join("");
-
-      root.innerHTML =
-        `<h1 style="color:Goldenrod">相手パーティ指定（${esc(BOT_NAME)}プール）</h1>` +
-        renderNoticeBanner() +
-        `${esc(BOT_NAME)}が普段使用しているパーティプールから選べます。<br><br>` +
-        listHtml +
-        `<a href="#" id="lnk-bot-pool-back">戻る</a>`;
-
-      root.querySelectorAll("[data-bot-pool]").forEach((el) => {
-        el.addEventListener("click", (e) => {
-          e.preventDefault();
-          const idx = parseInt(el.dataset.botPool, 10);
-          const entry = pool[idx];
-          if (!entry) return;
-          app.botPartyOverride = { kind: "pool", teamId: entry.id };
-          app.errorMsg = "";
-          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを「${BOT_NAME}プール No.${idx + 1}（${entry.id}）」に指定しました。自分のパーティを選んで対戦してください。`;
-          app.screen = "PD_LIST";
-          render();
-        });
-      });
-      document.getElementById("lnk-bot-pool-back").addEventListener("click", (e) => {
+      document.getElementById("lnk-bot-saved-back").addEventListener("click", (e) => {
         e.preventDefault();
         app.errorMsg = "";
         app.infoMsg = "";
