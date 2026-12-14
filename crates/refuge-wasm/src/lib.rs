@@ -1424,22 +1424,21 @@ impl RefugeCore {
             let (sets, ppups, _item_ids) = build_js_party_sets(a, bmons, "相手パーティ")?;
             (true, sets, Some(ppups))
         } else if let Some(ref tid) = bot_team_id {
-            let cluster_matches: Vec<RawPoolTeam> = a
-                .team_pool
-                .iter()
-                .filter(|t| t.cluster_key() == tid.as_str())
-                .cloned()
-                .collect();
-            if !cluster_matches.is_empty() {
-                let (_drawn_id, sets) = draw_bot_team(&cluster_matches, &mut rng)?;
-                (true, sets, None)
+            if let Some(found) = a.team_pool.iter().find(|t| t.id == *tid) {
+                (true, found.sets.clone(), None)
             } else {
-                let found = a
+                let cluster_matches: Vec<RawPoolTeam> = a
                     .team_pool
                     .iter()
-                    .find(|t| t.id == *tid)
-                    .ok_or_else(|| format!("指定された相手パーティが見つかりません: {tid}"))?;
-                (true, found.sets.clone(), None)
+                    .filter(|t| t.cluster_key() == tid.as_str())
+                    .cloned()
+                    .collect();
+                if !cluster_matches.is_empty() {
+                    let (_drawn_id, sets) = draw_bot_team(&cluster_matches, &mut rng)?;
+                    (true, sets, None)
+                } else {
+                    return Err(format!("指定された相手パーティが見つかりません: {tid}"));
+                }
             }
         } else {
             let (_bot_team_id, sets) = draw_bot_team(&a.team_pool, &mut rng)?;

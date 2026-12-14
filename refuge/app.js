@@ -412,7 +412,7 @@
         kind: "pool",
         idx,
         teamId: entry.id,
-        label: `No.${idx + 1}`,
+        label: entry.label || `No.${idx + 1}`,
       };
     }
     app.botPartyOverride = null;
@@ -1463,13 +1463,15 @@
       const poolListHtml = pool
         .map((entry, idx) => {
           const { line1, line2 } = formatPartySummaryLines(entry.mons);
-          const secondLine = line2 ? `\n　　   　${esc(line2)}` : "";
+          const label = entry.label || `No.${idx + 1}`;
+          const pad = " ".repeat(Math.max(1, 7 - label.length));
+          const secondLine = line2 ? `\n　　       ${esc(line2)}` : "";
           const mark =
             currentOv && currentOv.kind === "pool" && currentOv.teamId === entry.id
               ? "　【指定中】"
               : "";
           return (
-            `<tt><pre>　　<a href="#" data-bot-pool="${idx}">No.${idx + 1}</a> ` +
+            `<tt><pre>　　<a href="#" data-bot-pool="${idx}">${esc(label)}</a>${pad}` +
             `${esc(line1)}${secondLine}${mark}</pre></tt><br>`
           );
         })

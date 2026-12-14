@@ -395,15 +395,23 @@ def build_js() -> tuple[str, list, list, list, list]:
             }
         )
 
-    # Expose AlphaRed's unique live team-pool shells (public species + level only;
-    # camo variants sharing a variantCluster are drawn by weight inside WASM).
-    seen_bot_clusters = set()
+    # Expose AlphaRed's full live team pool (public species + level only; no hidden moves/items).
+    # Camo variants sharing a variantCluster receive concise A/B/... suffixes on the same shell number.
+    cluster_counts: dict[str, int] = {}
+    for t in pool["teams"]:
+        c = t.get("variantCluster") or t["id"]
+        cluster_counts[c] = cluster_counts.get(c, 0) + 1
+
+    cluster_no: dict[str, int] = {}
+    cluster_seen: dict[str, int] = {}
     bot_pool = []
     for t in pool["teams"]:
-        cluster = t.get("variantCluster") or t["id"]
-        if cluster in seen_bot_clusters:
-            continue
-        seen_bot_clusters.add(cluster)
+        c = t.get("variantCluster") or t["id"]
+        if c not in cluster_no:
+            cluster_no[c] = len(cluster_no) + 1
+        occ = cluster_seen.get(c, 0)
+        cluster_seen[c] = occ + 1
+        suffix = chr(ord("A") + occ) if cluster_counts[c] > 1 else ""
         pool_mons = [
             {
                 "speciesId": toid(s["species"]),
@@ -413,7 +421,8 @@ def build_js() -> tuple[str, list, list, list, list]:
         ]
         bot_pool.append(
             {
-                "id": cluster,
+                "id": t["id"],
+                "label": f"No.{cluster_no[c]}{suffix}",
                 "mons": pool_mons,
             }
         )
