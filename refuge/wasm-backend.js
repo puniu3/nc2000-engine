@@ -414,7 +414,7 @@
     return [arr[0], arr[1]];
   }
 
-  async function createMatch(botName, playerName, playerMons, botMons) {
+  async function createMatch(botName, playerName, playerMons, botSelection) {
     const st = await initWorker();
     if (st.mode !== "wasm" || !worker) {
       throw makeBackendError(
@@ -430,7 +430,18 @@
     activeMatchId = matchId;
     const myGen = generation;
     const [seedLo, seedHi] = randomSeedPair();
-    const hasCustomBotTeam = Array.isArray(botMons) && botMons.length > 0;
+    let botMons = null;
+    let botTeamId = null;
+    if (Array.isArray(botSelection) && botSelection.length > 0) {
+      botMons = botSelection;
+    } else if (botSelection && typeof botSelection === "object") {
+      if (Array.isArray(botSelection.botMons) && botSelection.botMons.length > 0) {
+        botMons = botSelection.botMons;
+      } else if (typeof botSelection.botTeamId === "string" && botSelection.botTeamId.trim()) {
+        botTeamId = botSelection.botTeamId.trim();
+      }
+    }
+    const hasCustomBotTeam = Boolean(botMons || botTeamId);
     const prevProtocolLog = loadRematchLog(playerName);
     const res = await callWorker(
       "newMatch",
@@ -439,7 +450,8 @@
         botName,
         playerName,
         playerMons,
-        botMons: hasCustomBotTeam ? botMons : null,
+        botMons,
+        botTeamId,
         seedLo,
         seedHi,
         battleIters: DEFAULT_BATTLE_ITERS,

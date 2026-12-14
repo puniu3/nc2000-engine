@@ -1385,10 +1385,11 @@ impl RefugeCore {
         battle_iters: u32,
         preview_iters: u32,
     ) -> Result<Self, String> {
-        Self::new_with_bot_mons(
+        Self::new_with_bot_selection(
             bot_name,
             player_name,
             player_mons,
+            None,
             None,
             seed,
             battle_iters,
@@ -1396,11 +1397,12 @@ impl RefugeCore {
         )
     }
 
-    pub fn new_with_bot_mons(
+    pub fn new_with_bot_selection(
         bot_name: String,
         player_name: String,
         player_mons: Vec<JsMonSpec>,
         bot_mons: Option<Vec<JsMonSpec>>,
+        bot_team_id: Option<String>,
         seed: u64,
         battle_iters: u32,
         preview_iters: u32,
@@ -1413,6 +1415,13 @@ impl RefugeCore {
         let (custom_bot_team, bot_sets, bot_ppups) = if let Some(ref bmons) = bot_mons {
             let (sets, ppups, _item_ids) = build_js_party_sets(a, bmons, "相手パーティ")?;
             (true, sets, Some(ppups))
+        } else if let Some(ref tid) = bot_team_id {
+            let found = a
+                .team_pool
+                .iter()
+                .find(|t| t.id == *tid)
+                .ok_or_else(|| format!("指定された相手パーティが見つかりません: {tid}"))?;
+            (true, found.sets.clone(), None)
         } else {
             let (_bot_team_id, sets) = draw_bot_team(&a.team_pool, &mut rng)?;
             (false, sets, None)
@@ -2012,6 +2021,7 @@ impl RefugeSession {
         battle_iters: u32,
         preview_iters: u32,
         bot_mons_json: Option<String>,
+        bot_team_id: Option<String>,
     ) -> Result<RefugeSession, JsValue> {
         let player_mons: Vec<JsMonSpec> = serde_json::from_str(&player_mons_json)
             .map_err(|e| JsValue::from_str(&format!("パーティデータの形式が不正です: {e}")))?;
@@ -2023,12 +2033,16 @@ impl RefugeSession {
             ),
             _ => None,
         };
+        let bot_team_id = bot_team_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let seed = ((seed_hi as u64) << 32) | (seed_lo as u64);
-        let core = RefugeCore::new_with_bot_mons(
+        let core = RefugeCore::new_with_bot_selection(
             bot_name,
             player_name,
             player_mons,
             bot_mons,
+            bot_team_id,
             seed,
             battle_iters,
             preview_iters,

@@ -395,6 +395,24 @@ def build_js() -> tuple[str, list, list, list, list]:
             }
         )
 
+    # Expose AlphaRed's full live team pool (public species + level roster only; no hidden moves/items).
+    bot_pool = []
+    for t in pool["teams"]:
+        pool_mons = [
+            {
+                "speciesId": toid(s["species"]),
+                "level": int(s.get("level", 50)),
+            }
+            for s in t["sets"][:6]
+        ]
+        bot_pool.append(
+            {
+                "id": t["id"],
+                "drawWeight": float(t.get("drawWeight", 0.0)),
+                "mons": pool_mons,
+            }
+        )
+
     payload = {
         "species": species_list,
         "moves": moves_list,
@@ -402,6 +420,7 @@ def build_js() -> tuple[str, list, list, list, list]:
         "moveAliases": MOVE_ALIASES,
         "itemAliases": ITEM_ALIASES,
         "rentals": rentals,
+        "botPool": bot_pool,
     }
 
     js = (

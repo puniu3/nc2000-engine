@@ -218,6 +218,7 @@ self.onmessage = async (event) => {
         playerName,
         playerMons,
         botMons,
+        botTeamId,
         seedLo,
         seedHi,
         battleIters,
@@ -226,6 +227,10 @@ self.onmessage = async (event) => {
       } = payload;
       const botMonsJson =
         Array.isArray(botMons) && botMons.length > 0 ? JSON.stringify(botMons) : undefined;
+      const botTeamIdArg =
+        typeof botTeamId === "string" && botTeamId.trim().length > 0
+          ? botTeamId.trim()
+          : undefined;
       session = new RefugeSession(
         botName,
         playerName,
@@ -234,7 +239,8 @@ self.onmessage = async (event) => {
         seedHi >>> 0,
         battleIters >>> 0,
         previewIters >>> 0,
-        botMonsJson
+        botMonsJson,
+        botTeamIdArg
       );
       let rematchInstalled = false;
       if (Array.isArray(prevProtocolLog) && prevProtocolLog.length > 0) {

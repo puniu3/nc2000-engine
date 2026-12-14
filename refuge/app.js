@@ -105,7 +105,7 @@
     playerParty: null,
     botParty: null,
     // Session-only custom bot party override (never persisted; reload always resets to normal)
-    // null | { kind: "saved", idx: number } | { kind: "rental", idx: number }
+    // null | { kind: "saved", idx: number } | { kind: "pool", teamId: string }
     botPartyOverride: null,
     pendingPickOrder: null,
     checkDraft: null,
@@ -399,21 +399,28 @@
         mons,
       };
     }
-    if (ov.kind === "rental") {
-      const r = DATA.rentals[ov.idx];
-      if (!r || !Array.isArray(r.mons) || r.mons.length === 0) {
+    if (ov.kind === "pool") {
+      const pool = Array.isArray(DATA.botPool) ? DATA.botPool : [];
+      const idx = pool.findIndex((t) => t.id === ov.teamId);
+      if (idx < 0) {
         app.botPartyOverride = null;
         return null;
       }
+      const entry = pool[idx];
       return {
-        kind: "rental",
-        idx: ov.idx,
-        label: `レンタル No.${ov.idx + 1}（${r.title}）`,
-        mons: r.mons,
+        kind: "pool",
+        idx,
+        teamId: entry.id,
+        label: `${BOT_NAME}プール No.${idx + 1}（${entry.id}）`,
       };
     }
     app.botPartyOverride = null;
     return null;
+  }
+
+  function formatWeightPct(w) {
+    const pct = Math.round((Number(w) || 0) * 1000) / 10;
+    return Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
   }
 
   function renderBotOverrideBanner() {
@@ -441,7 +448,7 @@
     if (app.waitingBot) return;
     app.returnToPartyScreen = returnScreen || "PD_LIST";
     let normalized;
-    let normalizedBot = null;
+    let botSelection = null;
     try {
       if (!Array.isArray(mons) || mons.length < 3) {
         throw new Error("対戦には3匹以上のポケモンが必要です。");
@@ -452,15 +459,20 @@
 
       const botOv = getBotPartyOverrideInfo();
       if (botOv) {
-        try {
-          normalizedBot = botOv.mons.map((m) => PD0.normalizeMon(m, VOCAB));
-          const botRuleErr = checkPartyPlayable(normalizedBot);
-          if (botRuleErr) throw new Error(botRuleErr);
-        } catch (botErr) {
-          const detail = botErr && botErr.message ? botErr.message : String(botErr);
-          throw new Error(
-            `相手パーティに指定中の「${botOv.label}」では対戦できません（${detail}）。「通常に戻す」か、パーティを修正してください。`
-          );
+        if (botOv.kind === "pool") {
+          botSelection = { botTeamId: botOv.teamId };
+        } else {
+          try {
+            const normalizedBot = botOv.mons.map((m) => PD0.normalizeMon(m, VOCAB));
+            const botRuleErr = checkPartyPlayable(normalizedBot);
+            if (botRuleErr) throw new Error(botRuleErr);
+            botSelection = { botMons: normalizedBot };
+          } catch (botErr) {
+            const detail = botErr && botErr.message ? botErr.message : String(botErr);
+            throw new Error(
+              `相手パーティに指定中の「${botOv.label}」では対戦できません（${detail}）。「通常に戻す」か、パーティを修正してください。`
+            );
+          }
         }
       }
     } catch (err) {
@@ -484,7 +496,7 @@
         BOT_NAME,
         app.playerName || "プレイヤー",
         app.playerParty,
-        normalizedBot
+        botSelection
       );
       if (seq !== app.matchSeq) {
         match.close().catch(() => {});
@@ -1434,6 +1446,7 @@
     if (app.screen === "PD_BOT_LIST") {
       setTitle("相手パーティ指定");
       const currentOv = getBotPartyOverrideInfo();
+      const poolCount = Array.isArray(DATA.botPool) ? DATA.botPool.length : 0;
       const statusHtml = currentOv
         ? `<p><b>現在の設定：${esc(currentOv.label)}</b>　<a href="#" id="lnk-bot-reset">通常（おまかせ）に戻す</a></p>`
         : `<p><b>現在の設定：通常（おまかせ）</b></p>`;
@@ -1459,11 +1472,11 @@
       root.innerHTML =
         `<h1 style="color:Goldenrod">相手パーティ指定</h1>` +
         renderNoticeBanner() +
-        `${esc(BOT_NAME)}が使うパーティを選べます（普段どおり登録したパーティをそのまま使えます）。<br>` +
+        `${esc(BOT_NAME)}が使うパーティを選べます（登録パーティまたは${esc(BOT_NAME)}自身のパーティプールから選べます）。<br>` +
         `ページを開き直すと「通常（おまかせ）」に戻ります。<br>` +
         statusHtml +
         savedListHtml +
-        `<a href="#" id="lnk-bot-rental">レンタルパーティから選ぶ</a>／` +
+        `<a href="#" id="lnk-bot-pool">${esc(BOT_NAME)}のパーティプールから選ぶ（${poolCount}構築）</a>／` +
         `<a href="#" id="lnk-bot-back">戻る</a>`;
 
       const resetEl = document.getElementById("lnk-bot-reset");
@@ -1502,11 +1515,11 @@
           render();
         });
       });
-      document.getElementById("lnk-bot-rental").addEventListener("click", (e) => {
+      document.getElementById("lnk-bot-pool").addEventListener("click", (e) => {
         e.preventDefault();
         app.errorMsg = "";
         app.infoMsg = "";
-        app.screen = "PD_BOT_RENTAL_LIST";
+        app.screen = "PD_BOT_POOL_LIST";
         render();
       });
       document.getElementById("lnk-bot-back").addEventListener("click", (e) => {
@@ -1519,45 +1532,48 @@
       return;
     }
 
-    if (app.screen === "PD_BOT_RENTAL_LIST") {
-      setTitle("相手パーティ指定（レンタル）");
+    if (app.screen === "PD_BOT_POOL_LIST") {
+      setTitle(`相手パーティ指定（${BOT_NAME}プール）`);
       const currentOv = getBotPartyOverrideInfo();
-      const listHtml = DATA.rentals
-        .map((r, idx) => {
-          const { line1, line2 } = formatPartySummaryLines(r.mons);
+      const pool = Array.isArray(DATA.botPool) ? DATA.botPool : [];
+      const listHtml = pool
+        .map((entry, idx) => {
+          const { line1, line2 } = formatPartySummaryLines(entry.mons);
+          const secondLine = line2 ? `\n　　   　${esc(line2)}` : "";
           const mark =
-            currentOv && currentOv.kind === "rental" && currentOv.idx === idx
+            currentOv && currentOv.kind === "pool" && currentOv.teamId === entry.id
               ? "　【指定中】"
               : "";
+          const weightText =
+            entry.drawWeight > 0 ? `（出現率 ${formatWeightPct(entry.drawWeight)}%）` : "";
           return (
-            `${esc(r.title)}${mark}<br>` +
-            `<tt><pre>　　<a href="#" data-bot-rental="${idx}">No.${idx + 1}</a> ${esc(line1)}\n` +
-            `　　   　${esc(line2)}</pre></tt><br>`
+            `${esc(entry.id)}${esc(weightText)}${mark}<br>` +
+            `<tt><pre>　　<a href="#" data-bot-pool="${idx}">No.${idx + 1}</a> ${esc(line1)}${secondLine}</pre></tt><br>`
           );
         })
         .join("");
 
       root.innerHTML =
-        `<h1 style="color:Goldenrod">相手パーティ指定（レンタル）</h1>` +
+        `<h1 style="color:Goldenrod">相手パーティ指定（${esc(BOT_NAME)}プール）</h1>` +
         renderNoticeBanner() +
-        `${esc(BOT_NAME)}に使わせるレンタルパーティを選んでください。<br><br>` +
+        `${esc(BOT_NAME)}が普段使用しているパーティプールから選べます。<br><br>` +
         listHtml +
-        `<a href="#" id="lnk-bot-rental-back">戻る</a>`;
+        `<a href="#" id="lnk-bot-pool-back">戻る</a>`;
 
-      root.querySelectorAll("[data-bot-rental]").forEach((el) => {
+      root.querySelectorAll("[data-bot-pool]").forEach((el) => {
         el.addEventListener("click", (e) => {
           e.preventDefault();
-          const idx = parseInt(el.dataset.botRental, 10);
-          const r = DATA.rentals[idx];
-          if (!r) return;
-          app.botPartyOverride = { kind: "rental", idx };
+          const idx = parseInt(el.dataset.botPool, 10);
+          const entry = pool[idx];
+          if (!entry) return;
+          app.botPartyOverride = { kind: "pool", teamId: entry.id };
           app.errorMsg = "";
-          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを「レンタル No.${idx + 1}（${r.title}）」に指定しました。自分のパーティを選んで対戦してください。`;
+          app.infoMsg = `相手（${BOT_NAME}）の使用パーティを「${BOT_NAME}プール No.${idx + 1}（${entry.id}）」に指定しました。自分のパーティを選んで対戦してください。`;
           app.screen = "PD_LIST";
           render();
         });
       });
-      document.getElementById("lnk-bot-rental-back").addEventListener("click", (e) => {
+      document.getElementById("lnk-bot-pool-back").addEventListener("click", (e) => {
         e.preventDefault();
         app.errorMsg = "";
         app.infoMsg = "";
