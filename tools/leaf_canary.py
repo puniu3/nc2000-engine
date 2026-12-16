@@ -56,7 +56,7 @@ def estimate(values, ids):
                 game_mean=float(per_game.mean()))
 
 
-def mlp(x, z, y, train, n_pov=None):
+def mlp(x, z, y, train, n_pov=None, *, trace=None):
     """Regularized logit-offset NN. Leaf = z + g_odd(diff) + z * g_phase(phase).
 
     Four tanh units per branch plus linear skips. The odd head has no biases.
@@ -94,6 +94,8 @@ def mlp(x, z, y, train, n_pov=None):
     # Straight-line integrated gradients from zero at fixed leaf logit.
     # Sum of all signed contributions equals the learned logit correction.
     u = x @ w
+    if trace is not None:
+        trace.update(x=x, linear=linear, gate=gate, beta=beta, w=w, out=out, u=u)
     ratio = np.divide(np.tanh(u), u, out=np.ones_like(u), where=u != 0.)
     parts = linear * beta + x * ((ratio * gate * out) @ w.T)
     return z + (linear @ beta + (np.tanh(u) * gate) @ out), parts
@@ -250,7 +252,7 @@ def human_crossfit(games, ids, x, z, y, null, cols, n_pov):
                 null_directions=directions(z, null, ids, cols, control, n_pov))
 
 
-def probe(games, kind, *, through80=False, draw80=False):
+def probe(games, kind, *, through80=False, draw80=False, unit_trace=None):
     leaf = kind == "v"
     rows = [(g, f) for g in games for f in g["frames"]
             if f[kind] is not None and (not (through80 or draw80) or f["turn"] <= 80)]
@@ -302,7 +304,7 @@ def probe(games, kind, *, through80=False, draw80=False):
         columns.update({"self": np.ones_like(z), **{"self_" + k: v for k, v in phase.items()}})
         x = np.column_stack([z, *columns.values()])
     n_pov = len(diff) if leaf else None
-    preds, parts = mlp(x, z, y, train, n_pov)
+    preds, parts = mlp(x, z, y, train, n_pov, trace=unit_trace)
     scale = slope(z[train], y[train])
     temp = (1. if scale is None else scale) * z
     # Null with a shared uniform per game, antithetic across seats. Root
@@ -313,7 +315,14 @@ def probe(games, kind, *, through80=False, draw80=False):
     if not leaf:
         u[len(u)//2:] = 1 - u[len(u)//2:]
     null = (u < p).astype(float)
-    null_pred, control = mlp(x, z, null, train, n_pov)
+    null_trace = {} if unit_trace is not None else None
+    null_pred, control = mlp(x, z, null, train, n_pov, trace=null_trace)
+    if unit_trace is not None:
+        names = [*diff, *("phase_" + k for k in phase), "constant"] if leaf else ["z", *columns]
+        unit_trace.update(names=np.asarray(names), z=z, y=y, ids=ids, arm=arm, train=train,
+                          rounds=np.array([f["round"] for _, f in rows] * (1 if leaf else 2)),
+                          preds=preds, null=null, null_pred=null_pred,
+                          null_u=null_trace["u"], null_out=null_trace["out"])
     results = {}
     for cohort in sorted(set(arm)):
         idx = arm == cohort

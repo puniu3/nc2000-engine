@@ -1,13 +1,22 @@
 //! Re-score canary_collect JSONL with the current frozen leaf. Each output row is
 //! one game. The public covariates use the same observations as the players.
 //! Only the leaf itself sees the realized sets, as in a search determinization.
+//! --trace-leaf records private network inputs only for direct evaluations.
+//! Never include these in the public canary inputs.
 use nc2000_bot::{
-    compact_az::evaluate_cf_value_resolving_switches, compiled_preview::policy_epoch_for,
-    import::announce_hp, player_state::LocalPlayer, tempo::TempoMatchCache, Observer,
+    compact_az::{
+        eval_cf_perish_patch_logit, eval_cf_value_logit_from_features,
+        evaluate_cf_value_resolving_switches, extract_raw_value_features,
+    },
+    compiled_preview::policy_epoch_for,
+    import::announce_hp,
+    player_state::LocalPlayer,
+    tempo::TempoMatchCache,
+    Observer,
 };
 use nc2000_engine::{
     battle::Outcome,
-    compact::{is_compact_tree_supported, vol_bit, CompactBattle},
+    compact::{is_compact_tree_supported, timer_idx, vol_bit, CompactBattle, MatchTable},
     dex::Dex,
     replay::Replay,
     state::{stat_idx::*, Battle, RequestState, Status},
@@ -80,7 +89,50 @@ fn features(b: &Battle, dex: &Dex, s: usize, opp_view: &Observer) -> Value {
     })
 }
 
-fn export(dex: &Dex, mut g: Value) -> Value {
+fn trace_leaf(
+    b: &Battle,
+    dex: &Dex,
+    cb: &CompactBattle,
+    table: &MatchTable,
+    tc: &TempoMatchCache,
+) -> Value {
+    let (x0, x1) = extract_raw_value_features(cb, table, Some(tc));
+    let z = eval_cf_value_logit_from_features(&x0, &x1);
+    let patch = eval_cf_perish_patch_logit(cb, table, &x0, &x1);
+    let mut record = json!({"x":[x0.as_slice(),x1.as_slice()],"z":z,"patch":patch});
+
+    // Isolate x[27] only where one actual condition sets it on one side.
+    if x0[27] == x1[27] {
+        return record;
+    }
+    let s = usize::from(x1[27] > x0[27]);
+    let active = s * 3 + cb.sides[s].active_idx as usize;
+    let flag =
+        cb.mons[active].vol_flags & (vol_bit::LEECH_SEED | vol_bit::CONFUSION | vol_bit::CURSE);
+    if flag.count_ones() != 1 {
+        return record;
+    }
+    let mut alt = *cb;
+    alt.mons[active].vol_flags &= !flag;
+    if flag == vol_bit::CONFUSION {
+        alt.mons[active].timers[timer_idx::CONFUSION] = 0;
+    }
+    let (a0, a1) = extract_raw_value_features(&alt, table, Some(tc));
+    let mut expected = [x0, x1];
+    expected[s][27] = 0.;
+    if expected == [a0, a1] {
+        let p = evaluate_cf_value_resolving_switches(&alt, table, Some(tc), 1.);
+        let side = &b.sides[s];
+        let species = dex
+            .species
+            .key(side.roster[side.active.unwrap() as usize].species);
+        record["clear"] = json!({"p":p,"z":eval_cf_value_logit_from_features(&a0,&a1),
+                                  "species":species});
+    }
+    record
+}
+
+fn export(dex: &Dex, mut g: Value, trace: bool) -> Value {
     let r = Replay::decode(dex, g["blind"].as_str().unwrap()).unwrap();
     assert!(!r.open);
     assert_eq!(r.ruleset.canonical_id(), g["rules"]);
@@ -116,6 +168,7 @@ fn export(dex: &Dex, mut g: Value) -> Value {
             if b.sides[0].pokemon_left + b.sides[1].pokemon_left >= 4 {
                 let switch = b.request_state == RequestState::Switch;
                 let mut seed_effect = None;
+                let mut network = None;
                 let v = if is_compact_tree_supported(&b, dex) {
                     let (table, cb) = CompactBattle::from_battle(&b, dex);
                     let tc = TempoMatchCache::build(&cb, &table);
@@ -125,6 +178,9 @@ fn export(dex: &Dex, mut g: Value) -> Value {
                     // train on a board with one of these synthetic flag edits.
                     if !switch {
                         let active = [0, 1].map(|s| s * 3 + cb.sides[s].active_idx as usize);
+                        if trace {
+                            network = Some(trace_leaf(&b, dex, &cb, &table, &tc));
+                        }
                         let seeded =
                             active.map(|i| cb.mons[i].vol_flags & vol_bit::LEECH_SEED != 0);
                         if seeded[0] != seeded[1] {
@@ -157,10 +213,12 @@ fn export(dex: &Dex, mut g: Value) -> Value {
                 let sides = [0, 1].map(|s| features(&b, dex, s, &players[1 - s].1));
                 let q = (!switch && d["q"].as_array().unwrap().iter().all(Value::is_number))
                     .then_some(&d["q"]);
-                frames.push(
-                    json!({"round":i,"turn":b.turn,"switch":switch,"v":v,"sides":sides,"q":q,
-                        "seed_effect":seed_effect}),
-                );
+                let mut frame = json!({"round":i,"turn":b.turn,"switch":switch,"v":v,"sides":sides,"q":q,
+                        "seed_effect":seed_effect});
+                if let Some(record) = network {
+                    frame["network"] = record;
+                }
+                frames.push(frame);
             }
         }
         r.apply(dex, &mut b, i).unwrap();
@@ -181,14 +239,30 @@ fn export(dex: &Dex, mut g: Value) -> Value {
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    assert_eq!(args.len(), 3, "expected INPUT.jsonl OUTPUT.jsonl");
+    let trace = args.last().is_some_and(|a| a == "--trace-leaf");
+    assert_eq!(
+        args.len(),
+        3 + usize::from(trace),
+        "expected INPUT.jsonl OUTPUT.jsonl [--trace-leaf]"
+    );
     let dex = Dex::from_json(include_str!("../../../data/gen2stadium2.json")).unwrap();
     let input = BufReader::new(File::open(&args[1]).unwrap());
     let mut out = BufWriter::new(File::create_new(&args[2]).unwrap());
     let mut n = 0;
     for line in input.lines() {
         let g = serde_json::from_str(&line.unwrap()).unwrap();
-        let report = export(&dex, g);
+        let mut report = export(&dex, g, trace);
+        if trace && n == 0 {
+            // Save the frozen weights once per shard, in original neuron order.
+            use nc2000_bot::compact_cf_weights::*;
+            report["weights"] = json!({
+                "lin":CF_V_W_LIN.as_slice(), "out":CF_V_W_OUT.as_slice(),
+                "b1":CF_V_B1.as_slice(), "b2":CF_V_B2.as_slice(),
+                "p1":CF_V_W1_PLUS_T.each_ref().map(|r| r.as_slice()).as_slice(),
+                "m1":CF_V_W1_MINUS_T.each_ref().map(|r| r.as_slice()).as_slice(),
+                "p2":CF_V_W2_PLUS_T.as_slice(), "m2":CF_V_W2_MINUS_T.as_slice()
+            });
+        }
         writeln!(out, "{report}").unwrap();
         n += 1;
     }
