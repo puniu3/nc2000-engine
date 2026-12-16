@@ -102,8 +102,12 @@ def mlp(x, z, y, train, n_pov=None):
 def score_features(z, y, ids, columns, *, material=True):
     """Efficient scores after profiling out logit scale and optionally material."""
     base = np.column_stack([z, columns["alive"]]) if material and "alive" in columns else z[:, None]
+    # Bound Newton steps in comparable units even for near-neutral predictions.
+    rms = np.minimum(1., np.sqrt((base * base).mean(0)))
+    rms[rms == 0] = 1.
+    base = base / rms
     coef = np.zeros(base.shape[1])
-    coef[0] = 1.
+    coef[0] = rms[0]
     for _ in range(40):
         p = sigmoid(base @ coef)
         weighted = base.T * (p * (1 - p))
@@ -164,11 +168,13 @@ def first_ko(rows, use, y, p, preds):
 
 def tails(offset, error, ids):
     """Observed signed residuals in the bottom and top 5% of predicted offsets."""
-    low, high = np.quantile(offset, [.05, .95])
-    if low == high:
+    if offset.min() == offset.max():
         return {}
-    return {label: estimate(error[mask], ids[mask])
-            for label, mask in [("low", offset <= low), ("high", offset >= high)]}
+    # Break ties independently of the labels and game order.
+    order = np.lexsort((np.random.default_rng(263).random(len(offset)), offset))
+    n = int(np.ceil(.05 * len(offset)))
+    return {label: estimate(error[idx], ids[idx])
+            for label, idx in [("low", order[:n]), ("high", order[-n:])]}
 
 
 def directions(z, target, ids, columns, parts, n_pov):
