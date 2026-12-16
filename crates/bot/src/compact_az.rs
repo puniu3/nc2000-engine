@@ -2629,17 +2629,27 @@ pub fn evaluate_cf_value_resolving_switches(
     cache: Option<&TempoMatchCache>,
     leaf_temp: f64,
 ) -> f64 {
-    if cb.sides[0].request != 2 && cb.sides[1].request != 2 {
-        return evaluate_cf_value(cb, table, cache, leaf_temp);
-    }
-    evaluate_cf_value_resolving_switches_depth(cb, table, cache, leaf_temp, 0)
+    evaluate_resolving_switches_with(cb, table, |b| evaluate_cf_value(b, table, cache, leaf_temp))
 }
 
-fn evaluate_cf_value_resolving_switches_depth(
+/// Run the same forced-replacement subgame with a caller-supplied static leaf.
+/// This lets offline diagnostics isolate the rule base even on forced turns.
+#[inline]
+pub fn evaluate_resolving_switches_with(
     cb: &CompactBattle,
     table: &MatchTable,
-    cache: Option<&TempoMatchCache>,
-    leaf_temp: f64,
+    leaf: impl Fn(&CompactBattle) -> f64,
+) -> f64 {
+    if cb.sides[0].request != 2 && cb.sides[1].request != 2 {
+        return leaf(cb);
+    }
+    evaluate_resolving_switches_depth(cb, table, &leaf, 0)
+}
+
+fn evaluate_resolving_switches_depth(
+    cb: &CompactBattle,
+    table: &MatchTable,
+    leaf: &impl Fn(&CompactBattle) -> f64,
     depth: u8,
 ) -> f64 {
     if cb.outcome != 0 {
@@ -2655,12 +2665,12 @@ fn evaluate_cf_value_resolving_switches_depth(
     let r0 = cb.sides[0].request == 2;
     let r1 = cb.sides[1].request == 2;
     if !r0 && !r1 {
-        return evaluate_cf_value(cb, table, cache, leaf_temp);
+        return leaf(cb);
     }
     if depth >= 2 {
         let mut sim = *cb;
         crate::tempo::resolve_compact_forced_switches(&mut sim, table, &EvalWeights::default());
-        return evaluate_cf_value(&sim, table, cache, leaf_temp);
+        return leaf(&sim);
     }
     let mut a0 = [0u8; 7];
     let mut a1 = [0u8; 7];
@@ -2672,9 +2682,9 @@ fn evaluate_cf_value_resolving_switches_depth(
             let mut sim = *cb;
             crate::mcts::apply_compact_actions_with_bp_target(&mut sim, table, [a0[i], 7]);
             let v = if sim.outcome == 0 && (sim.sides[0].request == 2 || sim.sides[1].request == 2) {
-                evaluate_cf_value_resolving_switches_depth(&sim, table, cache, leaf_temp, depth + 1)
+                evaluate_resolving_switches_depth(&sim, table, leaf, depth + 1)
             } else {
-                evaluate_cf_value(&sim, table, cache, leaf_temp)
+                leaf(&sim)
             };
             if v > best_v {
                 best_v = v;
@@ -2688,9 +2698,9 @@ fn evaluate_cf_value_resolving_switches_depth(
             let mut sim = *cb;
             crate::mcts::apply_compact_actions_with_bp_target(&mut sim, table, [7, a1[j]]);
             let v = if sim.outcome == 0 && (sim.sides[0].request == 2 || sim.sides[1].request == 2) {
-                evaluate_cf_value_resolving_switches_depth(&sim, table, cache, leaf_temp, depth + 1)
+                evaluate_resolving_switches_depth(&sim, table, leaf, depth + 1)
             } else {
-                evaluate_cf_value(&sim, table, cache, leaf_temp)
+                leaf(&sim)
             };
             if v < best_v {
                 best_v = v;
@@ -2706,9 +2716,9 @@ fn evaluate_cf_value_resolving_switches_depth(
                 let mut sim = *cb;
                 crate::mcts::apply_compact_actions_with_bp_target(&mut sim, table, [a0[i], a1[j]]);
                 mat[i][j] = if sim.outcome == 0 && (sim.sides[0].request == 2 || sim.sides[1].request == 2) {
-                    evaluate_cf_value_resolving_switches_depth(&sim, table, cache, leaf_temp, depth + 1)
+                    evaluate_resolving_switches_depth(&sim, table, leaf, depth + 1)
                 } else {
-                    evaluate_cf_value(&sim, table, cache, leaf_temp)
+                    leaf(&sim)
                 };
             }
         }
@@ -2737,7 +2747,7 @@ fn evaluate_cf_value_resolving_switches_depth(
             return 0.5 * (maxmin + minmax);
         }
     }
-    evaluate_cf_value(cb, table, cache, leaf_temp)
+    leaf(cb)
 }
 
 #[cfg(test)]

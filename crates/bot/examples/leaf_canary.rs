@@ -3,12 +3,16 @@
 //! Only the leaf itself sees the realized sets, as in a search determinization.
 //! --trace-leaf records private network inputs only for direct evaluations.
 //! Never include these in the public canary inputs.
+//! --rules scores the rule bases separately and retains the <=3-mon endgame.
 use nc2000_bot::{
     compact_az::{
         eval_cf_perish_patch_logit, eval_cf_value_logit_from_features,
-        evaluate_cf_value_resolving_switches, extract_raw_value_features,
+        evaluate_cf_value_resolving_switches, evaluate_resolving_switches_with,
+        extract_raw_value_features,
     },
+    compact_cf_weights::CF_V_W_LIN,
     compiled_preview::policy_epoch_for,
+    eval::{compact_eval01_blindspot_norelay, compact_turn_limit_outcome, EvalWeights},
     import::announce_hp,
     player_state::LocalPlayer,
     tempo::TempoMatchCache,
@@ -132,7 +136,156 @@ fn trace_leaf(
     record
 }
 
-fn export(dex: &Dex, mut g: Value, trace: bool) -> Value {
+fn linear_value(cb: &CompactBattle, table: &MatchTable, tc: &TempoMatchCache, patch: bool) -> f64 {
+    if let Some(v) = compact_turn_limit_outcome(cb, table) {
+        return v;
+    }
+    if cb
+        .sides
+        .iter()
+        .map(|s| s.alive_mask.count_ones())
+        .sum::<u32>()
+        <= 3
+    {
+        return compact_eval01_blindspot_norelay(cb, table, &EvalWeights::default());
+    }
+    let (x0, x1) = extract_raw_value_features(cb, table, Some(tc));
+    let mut z = 0.0;
+    for (k, &w) in CF_V_W_LIN.iter().enumerate() {
+        z += f64::from(w) * (f64::from(x0[k]) - f64::from(x1[k]));
+    }
+    if patch {
+        z += f64::from(eval_cf_perish_patch_logit(cb, table, &x0, &x1));
+    }
+    1.0 / (1.0 + (-z.clamp(-20., 20.)).exp())
+}
+
+fn rule_scores(
+    cb: &CompactBattle,
+    table: &MatchTable,
+    tc: &TempoMatchCache,
+    switch: bool,
+) -> Value {
+    let w = EvalWeights::default();
+    let hand = |b: &CompactBattle| compact_eval01_blindspot_norelay(b, table, &w);
+    let linear = |b: &CompactBattle| linear_value(b, table, tc, false);
+    let patched = |b: &CompactBattle| linear_value(b, table, tc, true);
+    let mut result = json!({
+        "hand":evaluate_resolving_switches_with(cb, table, hand),
+        "linear":evaluate_resolving_switches_with(cb, table, linear),
+        "patched":evaluate_resolving_switches_with(cb, table, patched)
+    });
+    let alive: u32 = cb.sides.iter().map(|s| s.alive_mask.count_ones()).sum();
+    // At 1v1, isolate the exact branch that retains the coarse race score
+    // when its sign disagrees with the coupled calculation. Passing zero as
+    // the old margin to the real correction forces the coupled branch. Undo
+    // the Perish term once because compact_linear_diff adds it back.
+    let races = |b: &CompactBattle| {
+        use nc2000_bot::linear::{
+            compact_linear_diff, compact_perish_margin, toeplitz_coupled_race,
+        };
+        let active = b.sides.each_ref().map(|s| s.active_idx as usize);
+        let old = nc2000_bot::eval::compact_race_margin(b, table);
+        let coupled = toeplitz_coupled_race(b, table, 0, active[0], 1, active[1]);
+        let no_race = EvalWeights {
+            race: 0.,
+            ..w.clone()
+        };
+        let p = compact_eval01_blindspot_norelay(b, table, &no_race);
+        let base = (p / (1. - p)).ln() / w.scale - compact_perish_margin(b, table);
+        let prob = |score: f64| 1. / (1. + (-w.scale * score).exp());
+        let alt = prob(base + compact_linear_diff(b, table, base, 0., w.race, w.scale));
+        let coarse = prob(base + compact_perish_margin(b, table) + w.race * old);
+        let actual = hand(b);
+        let retained = (actual - alt).abs() > 1e-9;
+        assert!(!retained || (actual - coarse).abs() < 1e-9);
+        json!({"old":old,"coupled":coupled,"retained":retained,"use_coupled":alt})
+    };
+    if alive <= 3 {
+        let no_race = EvalWeights {
+            race: 0.,
+            ..EvalWeights::default()
+        };
+        let static_score = |b: &CompactBattle| compact_eval01_blindspot_norelay(b, table, &no_race);
+        result["no_race"] = json!(evaluate_resolving_switches_with(cb, table, static_score));
+        // Private paired audit only. A public item lead is determined from
+        // the observers, never from the hidden contents of this copy.
+        let mut edits = vec![];
+        for side in 0..2 {
+            let mut alt = *cb;
+            let mut count = 0;
+            for slot in 0..3 {
+                let mon = &mut alt.mons[3 * side + slot];
+                if mon.hp() > 0 && table.item_spec(mon.item).is_leftovers {
+                    mon.item = 0;
+                    count += 1;
+                }
+            }
+            if count != 0 {
+                let mut edit = json!({"side":side, "count":count,
+                    "hand":evaluate_resolving_switches_with(&alt, table, hand),
+                    "no_race":evaluate_resolving_switches_with(&alt, table, static_score)});
+                if alive == 2 && !switch {
+                    edit["races"] = races(&alt);
+                }
+                edits.push(edit);
+            }
+        }
+        result["without_leftovers"] = json!(edits);
+    }
+    if switch {
+        return result;
+    }
+    if alive == 2 {
+        result["races"] = races(cb);
+    }
+    // Audit one actual stage or one remaining screen turn. Recompute all
+    // derived damage, speed and matchup terms, rather than zeroing a column.
+    // These paired edits are never part of the canary training examples.
+    let mut checks = vec![];
+    for side in 0..2 {
+        let i = 3 * side + cb.sides[side].active_idx as usize;
+        for (j, name) in [
+            "atk",
+            "def",
+            "spa",
+            "spd",
+            "spe",
+            "acc",
+            "eva",
+            "reflect",
+            "light_screen",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut alt = *cb;
+            let level = match j {
+                7 => alt.sides[side].reflect_turns as i8,
+                8 => alt.sides[side].lightscreen_turns as i8,
+                _ => alt.mons[i].boosts[j],
+            };
+            if level == 0 {
+                continue;
+            }
+            match j {
+                7 => alt.sides[side].reflect_turns -= 1,
+                8 => alt.sides[side].lightscreen_turns -= 1,
+                _ => alt.mons[i].boosts[j] -= level.signum(),
+            }
+            let mut check = json!({"side":side,"name":name,"level":level,
+                "linear":linear(&alt),"hand":hand(&alt),"patched":patched(&alt)});
+            if alive == 2 {
+                check["races"] = races(&alt);
+            }
+            checks.push(check);
+        }
+    }
+    result["checks"] = json!(checks);
+    result
+}
+
+fn export(dex: &Dex, mut g: Value, trace: bool, rules: bool) -> Value {
     let r = Replay::decode(dex, g["blind"].as_str().unwrap()).unwrap();
     assert!(!r.open);
     assert_eq!(r.ruleset.canonical_id(), g["rules"]);
@@ -165,18 +318,22 @@ fn export(dex: &Dex, mut g: Value, trace: bool) -> Value {
                 local.observe(&b, dex, obs).unwrap();
             }
             // Production bypasses the network at <=3. Include forced replacements.
-            if b.sides[0].pokemon_left + b.sides[1].pokemon_left >= 4 {
+            if rules || b.sides[0].pokemon_left + b.sides[1].pokemon_left >= 4 {
                 let switch = b.request_state == RequestState::Switch;
                 let mut seed_effect = None;
                 let mut network = None;
+                let mut base = None;
                 let v = if is_compact_tree_supported(&b, dex) {
                     let (table, cb) = CompactBattle::from_battle(&b, dex);
                     let tc = TempoMatchCache::build(&cb, &table);
+                    if rules {
+                        base = Some(rule_scores(&cb, &table, &tc, switch));
+                    }
                     let p = evaluate_cf_value_resolving_switches(&cb, &table, Some(&tc), 1.);
                     assert!((0.0..=1.0).contains(&p));
                     // Sensitivity of the frozen evaluator only. Never play or
                     // train on a board with one of these synthetic flag edits.
-                    if !switch {
+                    if !switch && !rules {
                         let active = [0, 1].map(|s| s * 3 + cb.sides[s].active_idx as usize);
                         if trace {
                             network = Some(trace_leaf(&b, dex, &cb, &table, &tc));
@@ -218,6 +375,9 @@ fn export(dex: &Dex, mut g: Value, trace: bool) -> Value {
                 if let Some(record) = network {
                     frame["network"] = record;
                 }
+                if let Some(record) = base {
+                    frame["base"] = record;
+                }
                 frames.push(frame);
             }
         }
@@ -240,10 +400,11 @@ fn export(dex: &Dex, mut g: Value, trace: bool) -> Value {
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let trace = args.last().is_some_and(|a| a == "--trace-leaf");
+    let rules = args.last().is_some_and(|a| a == "--rules");
     assert_eq!(
         args.len(),
-        3 + usize::from(trace),
-        "expected INPUT.jsonl OUTPUT.jsonl [--trace-leaf]"
+        3 + usize::from(trace || rules),
+        "expected INPUT.jsonl OUTPUT.jsonl [--trace-leaf|--rules]"
     );
     let dex = Dex::from_json(include_str!("../../../data/gen2stadium2.json")).unwrap();
     let input = BufReader::new(File::open(&args[1]).unwrap());
@@ -251,7 +412,7 @@ fn main() {
     let mut n = 0;
     for line in input.lines() {
         let g = serde_json::from_str(&line.unwrap()).unwrap();
-        let mut report = export(&dex, g, trace);
+        let mut report = export(&dex, g, trace, rules);
         if trace && n == 0 {
             // Save the frozen weights once per shard, in original neuron order.
             use nc2000_bot::compact_cf_weights::*;
