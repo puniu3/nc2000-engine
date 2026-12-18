@@ -1,6 +1,8 @@
 //! Exercise the production polling loop against a finite CGI transcript using the
 //! injected `CastleTransport` boundary. Tests that check match records use a temporary directory.
 mod support;
+#[path = "castle_runner/rematch_history.rs"]
+mod rematch_history;
 
 use castle_wire::HttpWire;
 use nc2000_bot_cli::castle::{
