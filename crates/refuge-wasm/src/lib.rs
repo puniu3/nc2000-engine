@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 
 /// Wire schema version shared with `refuge/wasm-backend.js` to fail loud on mixed cached releases.
-pub const REFUGE_SCHEMA_VERSION: u32 = 4;
+pub const REFUGE_SCHEMA_VERSION: u32 = 5;
 
 const MAX_TOTAL_LEVEL_CAP: u32 = 155;
 
@@ -1530,6 +1530,23 @@ impl RefugeCore {
             .set_rematch_observer(prev_obs, DEFAULT_REMATCH_SAME_PROB);
     }
 
+    /// The browser supplies only its most recent log per public roster.
+    /// Let the same observer as Castle select the prior before any pondering.
+    pub fn set_rematch_history(&mut self, history: &[Vec<String>]) -> bool {
+        let dex = &assets().dex;
+        let preview = |lines: &[String]| {
+            ProtocolTracker::observe_preview_lines(dex, 0, Ruleset::castle_free(), lines)
+        };
+        let Some(current) = preview(&self.battle.log) else {
+            return false;
+        };
+        let candidates = history.iter().map(|lines| preview(lines).map(|obs| (obs, lines)));
+        match current.latest_rematch(candidates) {
+            Some(lines) => self.set_rematch_protocol_lines(lines),
+            None => false,
+        }
+    }
+
     pub fn set_rematch_protocol_lines(&mut self, lines: &[String]) -> bool {
         let a = assets();
         let Some(obs) =
@@ -2089,6 +2106,13 @@ impl RefugeSession {
 
     pub fn get_turn_logs(&self) -> String {
         serde_json::to_string(self.core.turn_logs()).unwrap_or_else(|_| "[]".into())
+    }
+
+    pub fn set_rematch_history(&mut self, history_json: String) -> bool {
+        let Ok(history) = serde_json::from_str::<Vec<Vec<String>>>(&history_json) else {
+            return false;
+        };
+        self.core.set_rematch_history(&history)
     }
 
     pub fn set_rematch_log(&mut self, prev_log_json: String) -> bool {

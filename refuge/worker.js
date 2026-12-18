@@ -1,7 +1,7 @@
 // Web Worker running nc2000-engine (castle-free) + nc2000-bot (BlindAgent) in WASM.
 import init, { RefugeSession, warmup_assets } from "./pkg/refuge_wasm.js";
 
-const WORKER_SCHEMA_VERSION = 4;
+const WORKER_SCHEMA_VERSION = 5;
 const PONDER_TARGET_SLICE_MS = 35;
 const PONDER_INITIAL_SLICE = 256;
 const PONDER_MIN_SLICE = 64;
@@ -223,7 +223,7 @@ self.onmessage = async (event) => {
         seedHi,
         battleIters,
         previewIters,
-        prevProtocolLog,
+        rematchHistory,
       } = payload;
       const botMonsJson =
         Array.isArray(botMons) && botMons.length > 0 ? JSON.stringify(botMons) : undefined;
@@ -243,8 +243,8 @@ self.onmessage = async (event) => {
         botTeamIdArg
       );
       let rematchInstalled = false;
-      if (Array.isArray(prevProtocolLog) && prevProtocolLog.length > 0) {
-        rematchInstalled = session.set_rematch_log(JSON.stringify(prevProtocolLog));
+      if (Array.isArray(rematchHistory) && rematchHistory.length > 0) {
+        rematchInstalled = session.set_rematch_history(JSON.stringify(rematchHistory));
       }
       const snap = JSON.parse(session.snapshot());
       self.postMessage({ id, ok: true, result: { snapshot: snap, rematchInstalled } });

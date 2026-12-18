@@ -2,7 +2,7 @@
 // Never falls back silently to a mock engine; surfaces explicit Japanese environment diagnostics.
 (function (root) {
   const PUBLIC_URL = "https://puniu3.github.io/nc2000-engine/";
-  const EXPECTED_SCHEMA_VERSION = 4;
+  const EXPECTED_SCHEMA_VERSION = 5;
 
   // 0 = embedded production live-search.json / search-profiles.json full-power config
   // (adaptive battle cap 243,000 + unknownPreview 720,000 + blind c = 0.4).
@@ -82,66 +82,52 @@
     }
   }
 
-  function normPlayerKey(name) {
-    return "p:" + (String(name || "").trim() || "__default__");
+  // Index only the engine's public player preview. Preserve duplicates and
+  // ignore slot order. Rust validates each candidate against the live roster.
+  function rematchKey(lines) {
+    if (!Array.isArray(lines) || !lines.every(line => typeof line === "string")) return null;
+    const roster = lines.filter(line => line.startsWith("|poke|p2|")).sort();
+    return roster.length >= 3 && roster.length <= 6 ? JSON.stringify(roster) : null;
   }
 
   function readRematchMap() {
-    const clean = Object.create(null);
+    const map = new Map();
     try {
-      const raw = localStorage.getItem(REMATCH_LOG_STORAGE_KEY);
-      if (!raw) return clean;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return clean;
-      const keys = Object.keys(parsed);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        if (!Object.prototype.hasOwnProperty.call(parsed, k)) continue;
-        const entry = parsed[k];
-        if (entry && typeof entry === "object" && Array.isArray(entry.lines)) {
-          clean[k] = { ts: Number(entry.ts) || 0, lines: entry.lines };
-        }
+      const parsed = JSON.parse(localStorage.getItem(REMATCH_LOG_STORAGE_KEY));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return map;
+      // Reindex legacy name-keyed entries from the logs themselves. On the
+      // next successful save the old names disappear from storage.
+      for (const entry of Object.values(parsed)) {
+        if (!entry || !Array.isArray(entry.lines)) continue;
+        const lines = entry.lines.slice(0, MAX_REMATCH_LOG_LINES);
+        const key = rematchKey(lines);
+        if (!key || JSON.stringify(lines).length > MAX_REMATCH_ENTRY_CHARS) continue;
+        const ts = Number.isFinite(entry.ts) ? entry.ts : 0;
+        if (!map.has(key) || ts >= map.get(key).ts) map.set(key, { ts, lines });
       }
-    } catch (_) {}
-    return clean;
-  }
-
-  function loadRematchLog(playerName) {
-    try {
-      const map = readRematchMap();
-      const entry = map[normPlayerKey(playerName)];
-      if (entry && Array.isArray(entry.lines) && entry.lines.length > 0) {
-        return entry.lines;
-      }
-      return null;
     } catch (_) {
-      return null;
+      // Storage may be unavailable in this browser context.
     }
+    return map;
   }
 
-  function saveRematchLog(playerName, lines) {
-    if (!Array.isArray(lines) || lines.length === 0) return;
-    try {
-      const capped = lines.length > MAX_REMATCH_LOG_LINES ? lines.slice(0, MAX_REMATCH_LOG_LINES) : lines;
-      const serializedLines = JSON.stringify(capped);
-      if (serializedLines.length > MAX_REMATCH_ENTRY_CHARS) return;
+  function recentRematches(map) {
+    return [...map].sort((a, b) => b[1].ts - a[1].ts).slice(0, MAX_REMATCH_ENTRIES);
+  }
 
+  function saveRematchLog(lines) {
+    const key = rematchKey(lines);
+    if (!key) return;
+    try {
+      const capped = lines.slice(0, MAX_REMATCH_LOG_LINES);
+      if (JSON.stringify(capped).length > MAX_REMATCH_ENTRY_CHARS) return;
       const map = readRematchMap();
-      const key = normPlayerKey(playerName);
-      map[key] = { ts: Date.now(), lines: capped };
-      const keys = Object.keys(map);
-      if (keys.length > MAX_REMATCH_ENTRIES) {
-        keys
-          .sort((a, b) => (map[a].ts || 0) - (map[b].ts || 0))
-          .slice(0, keys.length - MAX_REMATCH_ENTRIES)
-          .forEach((k) => delete map[k]);
-      }
-      const outObj = {};
-      const outKeys = Object.keys(map);
-      for (let i = 0; i < outKeys.length; i++) {
-        outObj[outKeys[i]] = map[outKeys[i]];
-      }
-      localStorage.setItem(REMATCH_LOG_STORAGE_KEY, JSON.stringify(outObj));
+      // Keep this write first even if timestamps tie or the device clock moved back.
+      map.delete(key);
+      const recent = recentRematches(map).slice(0, MAX_REMATCH_ENTRIES - 1);
+      const ts = Math.max(Date.now(), recent[0]?.[1].ts || 0);
+      recent.unshift([key, { ts, lines: capped }]);
+      localStorage.setItem(REMATCH_LOG_STORAGE_KEY, JSON.stringify(Object.fromEntries(recent)));
     } catch (_) {
       // Rematch log persistence is best-effort; never interrupt battle on quota limits.
     }
@@ -442,7 +428,7 @@
       }
     }
     const hasCustomBotTeam = Boolean(botMons || botTeamId);
-    const prevProtocolLog = loadRematchLog(playerName);
+    const rematchHistory = recentRematches(readRematchMap()).map(([, entry]) => entry.lines);
     const res = await callWorker(
       "newMatch",
       {
@@ -456,7 +442,7 @@
         seedHi,
         battleIters: DEFAULT_BATTLE_ITERS,
         previewIters: DEFAULT_PREVIEW_ITERS,
-        prevProtocolLog,
+        rematchHistory,
       },
       myGen
     );
@@ -493,7 +479,7 @@
         currentSnap = out.snapshot;
         cachedFinalTurnLogs = null;
         if (out.protocolLog) {
-          saveRematchLog(playerName, out.protocolLog);
+          saveRematchLog(out.protocolLog);
         }
         if (currentSnap && currentSnap.phase === "FINISHED" && !matchReported) {
           matchReported = true;

@@ -1127,10 +1127,7 @@ where
                     if !rematch_checked {
                         rematch_checked = true;
                         if let Some(root) = ctx.castle_log_root {
-                            let foe = session.peek_foe_name_for_roster(&preview_roster);
-                            if let Some(prev_obs) = load_last_match_observer(root, ctx.dex, &foe) {
-                                session.set_rematch_observer(prev_obs);
-                            }
+                            restore_rematch(root, ctx.dex, &mut session, &preview_roster);
                         }
                     }
                     let dec = session.decide_preview_roster(ctx.dex, preview_roster)?;
@@ -1509,10 +1506,7 @@ where
                     if let (Some(root), Some(ref lh)) = (ctx.castle_log_root, &llog_html) {
                         if let Ok(reconstructed) = decode_preview(lh, Vocab::shared()) {
                             rematch_checked = true;
-                            let foe = session.peek_foe_name_for_roster(&reconstructed);
-                            if let Some(prev_obs) = load_last_match_observer(root, ctx.dex, &foe) {
-                                session.set_rematch_observer(prev_obs);
-                            }
+                            restore_rematch(root, ctx.dex, &mut session, &reconstructed);
                         }
                     }
                 }
@@ -1898,58 +1892,83 @@ fn fetch_llog_with_retry<T: CastleTransport>(
     last_identity_ok
 }
 
-/// Look up the **last** logged match against `foe_name` in
-/// `<castle_log_root>/matches.jsonl` (never scanning past that last match) and
-/// reconstruct its opponent `Observer` from the saved Castle LLOG HTML via
-/// `castle-wire` + `ProtocolTracker::observe_protocol_lines`.
-///
-/// Returns `None` if no prior match for `foe_name` exists, if that last match
-/// has no saved `llog_file` or no set evidence, or on any parse/I/O failure.
-pub fn load_last_match_observer(
-    castle_log_root: &Path,
+fn restore_rematch(root: &Path, dex: &Dex, session: &mut CastleSession, roster: &PreviewRoster) {
+    let side = detect_my_side(roster, &session.bot_name, &session.own_sets);
+    let foe = if side == 0 { &roster.p2_name } else { &roster.p1_name };
+    let Some(current) = preview_observer(dex, side, session.cfg.ruleset, roster) else {
+        return;
+    };
+    if let Some(previous) = load_matching_observer(root, dex, foe, &current) {
+        session.set_rematch_observer(previous);
+    }
+}
+
+fn preview_observer(
+    dex: &Dex,
+    side: usize,
+    ruleset: Ruleset,
+    roster: &PreviewRoster,
+) -> Option<Observer> {
+    let lines = castle_wire::preview_protocol_lines(roster);
+    ProtocolTracker::observe_preview_lines(dex, side, ruleset, &lines)
+}
+
+fn load_matching_observer(
+    root: &Path,
     dex: &Dex,
     foe_name: &str,
+    current: &Observer,
 ) -> Option<Arc<Observer>> {
-    let target_foe = norm_trainer_compare(foe_name);
-    if target_foe.is_empty() {
+    let foe = norm_trainer_compare(foe_name);
+    if foe.is_empty() {
         return None;
     }
-    let raw = fs::read_to_string(castle_log_root.join("matches.jsonl")).ok()?;
-    let last_entry = raw.lines().rev().find_map(|line| {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    // Keep the roster limit across rotations, opening older files only if needed.
+    let logs = ["matches.jsonl", "matches.jsonl.1", "matches.jsonl.2"].map(|file| {
+        std::cell::LazyCell::new(move || fs::read_to_string(root.join(file)).unwrap_or_default())
+    });
+    let history = logs.iter().flat_map(|raw| raw.lines().rev()).filter_map(|line| {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        if norm_trainer_compare(entry.get("foe")?.as_str()?) != foe {
             return None;
         }
-        let v: Value = serde_json::from_str(trimmed).ok()?;
-        let foe = v.get("foe")?.as_str()?;
-        (norm_trainer_compare(foe) == target_foe).then_some(v)
-    })?;
+        Some(read_match_preview(root, dex, &foe, &entry))
+    });
+    let (html, preview, side, ruleset) = current.latest_rematch(history)?;
+    let llog = decode_llog(&html, Some(&preview), &LlogOptions::default(), Vocab::shared()).ok()?;
+    let obs = ProtocolTracker::observe_protocol_lines(dex, side, ruleset, &llog.lines)?;
+    (obs.has_set_evidence() && current.shell_matches(&obs)).then(|| Arc::new(obs))
+}
 
-    let llog_rel = last_entry.get("llog_file")?.as_str()?;
-    if !llog_rel.starts_with("llog/") || llog_rel.contains("..") {
+type MatchSource = (String, PreviewRoster, usize, Ruleset);
+
+fn read_match_preview(
+    root: &Path,
+    dex: &Dex,
+    foe: &str,
+    entry: &Value,
+) -> Option<(Observer, MatchSource)> {
+    let rel = entry.get("llog_file")?.as_str()?;
+    if !rel.starts_with("llog/") || rel.contains("..") {
         return None;
     }
-    let side = last_entry.get("side")?.as_u64()? as usize;
-    if side > 1 {
-        return None;
-    }
-    let ruleset = match last_entry.get("ruleset").and_then(|v| v.as_str()) {
+    let side = usize::try_from(entry.get("side")?.as_u64()?).ok()?;
+    let ruleset = match entry.get("ruleset").and_then(Value::as_str) {
         Some("gen2stadium2nc2000") => Ruleset::PsStadium2,
         _ => Ruleset::castle_free(),
     };
-    let html = fs::read_to_string(castle_log_root.join(llog_rel)).ok()?;
+    let html = fs::read_to_string(root.join(rel)).ok()?;
     let preview = decode_preview(&html, Vocab::shared()).ok()?;
-    let opp_in_llog = if side == 0 {
-        &preview.p2_name
-    } else {
-        &preview.p1_name
+    let opponent = match side {
+        0 => &preview.p2_name,
+        1 => &preview.p1_name,
+        _ => return None,
     };
-    if norm_trainer_compare(opp_in_llog) != target_foe {
+    if norm_trainer_compare(opponent) != foe {
         return None;
     }
-    let llog = decode_llog(&html, Some(&preview), &LlogOptions::default(), Vocab::shared()).ok()?;
-    let obs = ProtocolTracker::observe_protocol_lines(dex, side, ruleset, &llog.lines)?;
-    obs.has_set_evidence().then(|| Arc::new(obs))
+    let obs = preview_observer(dex, side, ruleset, &preview)?;
+    Some((obs, (html, preview, side, ruleset)))
 }
 
 #[cfg(test)]
@@ -1981,7 +2000,7 @@ mod rematch_tests {
 "#;
 
     #[test]
-    fn load_last_match_observer_reads_only_latest_entry_for_foe() {
+    fn load_matching_observer_reads_latest_entry_for_foe_and_roster() {
         let dex = load_dex();
         let dir = std::env::temp_dir().join(format!(
             "nc2000-rematch-test-{}-{}",
@@ -2007,14 +2026,16 @@ mod rematch_tests {
         .unwrap();
 
         // First lookup sees m1 (Zapdos revealed Thunderbolt).
-        let obs1 = load_last_match_observer(&dir, &dex, "Bob").expect("obs from m1");
+        let roster = decode_preview(SAMPLE_LLOG_1, Vocab::shared()).unwrap();
+        let current = preview_observer(&dex, 0, Ruleset::castle_free(), &roster).unwrap();
+        let obs1 = load_matching_observer(&dir, &dex, "Bob", &current).expect("obs from m1");
         assert_eq!(obs1.mons()[0].species, dex.species.id("zapdos").unwrap());
         assert_eq!(
             obs1.mons()[0].revealed_moves,
             vec![dex.moves.id("thunderbolt").unwrap()]
         );
         // Unrelated opponent gets None.
-        assert!(load_last_match_observer(&dir, &dex, "Charlie").is_none());
+        assert!(load_matching_observer(&dir, &dex, "Charlie", &current).is_none());
 
         // Append a second match m2 against Bob with a DIFFERENT shell (Raikou instead of Zapdos).
         append_jsonl(
@@ -2030,7 +2051,9 @@ mod rematch_tests {
         .unwrap();
 
         // Lookup must return ONLY the last match (m2, Raikou) — never fall back to m1.
-        let obs2 = load_last_match_observer(&dir, &dex, "Bob").expect("obs from m2");
+        let roster = decode_preview(SAMPLE_LLOG_2_DIFF_SHELL, Vocab::shared()).unwrap();
+        let current = preview_observer(&dex, 0, Ruleset::castle_free(), &roster).unwrap();
+        let obs2 = load_matching_observer(&dir, &dex, "Bob", &current).expect("obs from m2");
         assert_eq!(obs2.mons()[0].species, dex.species.id("raikou").unwrap());
         assert_eq!(
             obs2.mons()[0].revealed_moves,

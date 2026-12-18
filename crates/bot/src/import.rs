@@ -444,10 +444,8 @@ impl ProtocolTracker {
         self.sides[1 - self.side].mons.len()
     }
 
-    /// Reconstruct an opponent `Observer` by replaying player-visible protocol
-    /// lines (e.g., from a previous match's decoded Castle LLOG) through the
-    /// exact same `ProtocolTracker` + `Observer` pipeline used live.
-    pub fn observe_protocol_lines<S: AsRef<str>>(
+    /// Read only the public roster, so rematch lookup need not replay every battle.
+    pub fn observe_preview_lines<S: AsRef<str>>(
         dex: &Dex,
         side: usize,
         ruleset: Ruleset,
@@ -463,7 +461,19 @@ impl ProtocolTracker {
         if preview_tracker.opp_roster_len() == 0 {
             return None;
         }
-        let mut obs = Observer::from_mons_with_ruleset(side, preview_tracker.observer_mons(), ruleset);
+        Some(Observer::from_mons_with_ruleset(side, preview_tracker.observer_mons(), ruleset))
+    }
+
+    /// Reconstruct an opponent `Observer` by replaying player-visible protocol
+    /// lines (e.g., from a previous match's decoded Castle LLOG) through the
+    /// exact same `ProtocolTracker` + `Observer` pipeline used live.
+    pub fn observe_protocol_lines<S: AsRef<str>>(
+        dex: &Dex,
+        side: usize,
+        ruleset: Ruleset,
+        lines: &[S],
+    ) -> Option<Observer> {
+        let mut obs = Self::observe_preview_lines(dex, side, ruleset, lines)?;
         let mut tracker = ProtocolTracker::new_with_ruleset(side, ruleset);
         for line in lines {
             let s = line.as_ref();
