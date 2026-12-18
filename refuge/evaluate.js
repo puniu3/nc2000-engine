@@ -35,7 +35,7 @@
 
   const VOCAB = PD0.buildVocab(DATA);
   const STORAGE_PARTIES_KEY = "nc2000_refuge_parties_v1";
-  const EXPECTED_SCHEMA_VERSION = 4;
+  const EXPECTED_SCHEMA_VERSION = 5;
   const TURN_LIMIT = 500;
   const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024;
   const MAX_DUMP_IMPORT_BYTES = 50 * 1024 * 1024;

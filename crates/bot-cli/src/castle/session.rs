@@ -174,16 +174,6 @@ impl CastleSession {
         }
     }
 
-    /// Resolve opponent name from a decoded preview roster without mutating session state.
-    pub fn peek_foe_name_for_roster(&self, preview: &PreviewRoster) -> String {
-        let side = detect_my_side(preview, &self.bot_name, &self.own_sets);
-        if side == 0 {
-            preview.p2_name.clone()
-        } else {
-            preview.p1_name.clone()
-        }
-    }
-
     /// Record a server-confirmed 3-Pokémon preview pick (e.g., after `ACTION=SELECT`
     /// acceptance or reconnect onto a `SELECT` confirmation page with echoed hidden fields).
     pub fn confirm_picked(&mut self, picked: [usize; 3]) {

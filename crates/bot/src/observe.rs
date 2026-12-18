@@ -1471,6 +1471,31 @@ impl Observer {
         self.align_shell_slots(other).is_some()
     }
 
+    /// Find the newest matching public roster among the last eight distinct
+    /// rosters, independent of slot order and player side. Callers provide a
+    /// newest-first stream within their identity boundary. An unknown roster
+    /// is a barrier: it could be a newer copy of the one we are looking for.
+    /// Decode set evidence only for the selected log, never pool histories.
+    pub fn latest_rematch<T>(
+        &self,
+        history: impl IntoIterator<Item = Option<(Observer, T)>>,
+    ) -> Option<T> {
+        let mut seen: Vec<Observer> = Vec::new();
+        for candidate in history {
+            let (preview, source) = candidate?;
+            if self.shell_matches(&preview) {
+                return Some(source);
+            }
+            if !seen.iter().any(|prior| prior.shell_matches(&preview)) {
+                seen.push(preview);
+                if seen.len() == 8 {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
     /// Combine current-match observations (`self`) with persistent set evidence
     /// from a prior match (`prev`) under the "same team" hypothesis `S`.
     ///
