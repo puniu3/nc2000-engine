@@ -3,27 +3,27 @@
   "version": 1,
   "note": "Strictly observed partial human party evidence, single-match verified 4-move sets, and single-match novel 2-3 move co-occurrences recovered via castle-wire + Observer with zero imagined slots.",
   "stats": {
-    "castle_appliance_parsed": 104,
+    "castle_appliance_parsed": 270,
     "castle_legacy_parsed": 3,
     "ps_parsed": 4,
-    "refuge_parsed": 114,
-    "total_matches_parsed": 225,
-    "raw_clusters": 76,
-    "subsumed_by_bp3": 12,
+    "refuge_parsed": 146,
+    "total_matches_parsed": 423,
+    "raw_clusters": 134,
+    "subsumed_by_bp3": 38,
     "empty_evidence_dropped": 0,
-    "observed_teams_emitted": 64,
-    "observed_off_pool_teams": 42,
-    "observed_in_pool_variants": 22,
-    "verified_sets_emitted": 57,
-    "verified_sets_novel_to_bp3": 12,
-    "cooccurrences_emitted": 17
+    "observed_teams_emitted": 96,
+    "observed_off_pool_teams": 67,
+    "observed_in_pool_variants": 29,
+    "verified_sets_emitted": 86,
+    "verified_sets_novel_to_bp3": 15,
+    "cooccurrences_emitted": 18
   },
   "observed_teams": [
     {
       "id": "obs-001-snor55-maro55-mach50",
-      "games": 36,
-      "sessions": 3,
-      "bot_wins": 20,
+      "games": 37,
+      "sessions": 4,
+      "bot_wins": 21,
       "bot_losses": 16,
       "sources": [
         "refuge"
@@ -132,10 +132,10 @@
     },
     {
       "id": "obs-002-maro55-blis50-misd50",
-      "games": 13,
-      "sessions": 3,
-      "bot_wins": 3,
-      "bot_losses": 10,
+      "games": 19,
+      "sessions": 4,
+      "bot_wins": 5,
+      "bot_losses": 14,
       "sources": [
         "refuge"
       ],
@@ -212,9 +212,10 @@
           "revealed_moves": [
             "explosion",
             "icebeam",
+            "reflect",
             "spikes"
           ],
-          "item": null,
+          "item": "goldberry",
           "excluded_items": 2049,
           "hp_type_mask": 65535,
           "observed_maxhp": 156
@@ -225,17 +226,452 @@
           "gender": "",
           "has_item": true,
           "revealed_moves": [
+            "hiddenpower",
+            "thunderbolt",
             "thunderwave"
           ],
           "item": null,
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
+          "excluded_items": 3841,
+          "hp_type_mask": 9728,
           "observed_maxhp": 196
         }
       ]
     },
     {
-      "id": "obs-003-raik55-tyra55-snor50",
+      "id": "obs-003-snor55-zapd50-cloy50",
+      "games": 12,
+      "sessions": 3,
+      "bot_wins": 6,
+      "bot_losses": 6,
+      "sources": [
+        "castle",
+        "refuge"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "sample-13",
+        "pb-66",
+        "pb-3",
+        "pb3-c2-rtalklax-boomgar-3atkstar"
+      ],
+      "first_ts": "12/14/2026 12:10:19",
+      "last_ts": "2026-12-07T07:59:31.953Z",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "doubleedge",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2052,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "zapdos",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "drillpeck"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 196
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "explosion",
+            "icebeam",
+            "spikes"
+          ],
+          "item": "przcureberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hydropump",
+            "icebeam",
+            "thunderbolt"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "steelix",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "gengar",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "icepunch",
+            "thunderbolt"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-004-snor55-zapd50-maro50",
+      "games": 7,
+      "sessions": 3,
+      "bot_wins": 2,
+      "bot_losses": 5,
+      "sources": [
+        "refuge"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "pb63-c3-restlax-4atkgar-wwzap",
+        "pb63-c3b-sdlax-4atkgar-dpzap"
+      ],
+      "first_ts": "12/14/2026 14:38:54",
+      "last_ts": "12/9/2026 11:43:15",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "doubleedge",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "zapdos",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "thunderbolt"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 196
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "heracross",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "endure",
+            "megahorn",
+            "reversal"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 186
+        },
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "counter",
+            "curse",
+            "doubleedge",
+            "softboiled"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "gengar",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "firepunch",
+            "icepunch",
+            "shadowball",
+            "thunderbolt"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 182
+        }
+      ]
+    },
+    {
+      "id": "obs-005-zapd55-blis50-misd50",
+      "games": 9,
+      "sessions": 2,
+      "bot_wins": 5,
+      "bot_losses": 4,
+      "sources": [
+        "refuge"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "mjj-2023-ukethdr",
+        "mjj-2022-hapimu-v8",
+        "mjj-2022-hapimu-v15"
+      ],
+      "first_ts": "12/14/2026 15:36:19",
+      "last_ts": "12/8/2026 8:44:38",
+      "mons": [
+        {
+          "species": "zapdos",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "rest",
+            "thunderbolt"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 9728,
+          "observed_maxhp": 215
+        },
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "icebeam",
+            "present",
+            "softboiled"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "meanlook",
+            "painsplit",
+            "perishsong",
+            "protect"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "icebeam",
+            "reflect",
+            "spikes"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake",
+            "rest",
+            "rockslide",
+            "sleeptalk"
+          ],
+          "item": null,
+          "excluded_items": 3847,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-006-raik55-tyra55-snor50",
+      "games": 6,
+      "sessions": 2,
+      "bot_wins": 2,
+      "bot_losses": 4,
+      "sources": [
+        "castle",
+        "refuge"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "12/16/2026 10:33:13",
+      "last_ts": "2026-12-17T03:36:01.427Z",
+      "mons": [
+        {
+          "species": "raikou",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "rest",
+            "sleeptalk",
+            "thunderbolt"
+          ],
+          "item": null,
+          "excluded_items": 3855,
+          "hp_type_mask": 8192,
+          "observed_maxhp": 215
+        },
+        {
+          "species": "tyranitar",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "rest",
+            "return",
+            "toxic"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "skarmory",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "drillpeck",
+            "whirlwind"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 171
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "meanlook",
+            "painsplit",
+            "perishsong"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "suicune",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "icebeam",
+            "surf"
+          ],
+          "item": null,
+          "excluded_items": 2053,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 206
+        }
+      ]
+    },
+    {
+      "id": "obs-007-raik55-tyra55-snor50",
       "games": 4,
       "sessions": 2,
       "bot_wins": 2,
@@ -342,25 +778,19 @@
       ]
     },
     {
-      "id": "obs-004-snor55-zapd50-cloy50",
+      "id": "obs-008-snor55-maro55-jolt50",
       "games": 4,
       "sessions": 2,
-      "bot_wins": 0,
-      "bot_losses": 4,
+      "bot_wins": 2,
+      "bot_losses": 2,
       "sources": [
-        "castle",
         "refuge"
       ],
-      "matches_pool_shell": true,
-      "contradicts_pool": true,
-      "pool_shell_ids": [
-        "sample-13",
-        "pb-66",
-        "pb-3",
-        "pb3-c2-rtalklax-boomgar-3atkstar"
-      ],
-      "first_ts": "12/7/2026 15:49:44",
-      "last_ts": "2026-12-07T07:59:31.953Z",
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "12/14/2026 15:14:54",
+      "last_ts": "12/8/2026 10:55:35",
       "mons": [
         {
           "species": "snorlax",
@@ -368,18 +798,49 @@
           "gender": "M",
           "has_item": true,
           "revealed_moves": [
-            "curse",
-            "doubleedge",
+            "bellydrum",
+            "earthquake",
             "rest",
-            "sleeptalk"
+            "return"
           ],
-          "item": "leftovers",
-          "excluded_items": 2052,
+          "item": "mintberry",
+          "excluded_items": 3841,
           "hp_type_mask": 65535,
           "observed_maxhp": 292
         },
         {
-          "species": "zapdos",
+          "species": "marowak",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bonemerang",
+            "rockslide",
+            "swordsdance"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 182
+        },
+        {
+          "species": "jolteon",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "batonpass",
+            "doubleteam",
+            "substitute",
+            "thunder"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 171
+        },
+        {
+          "species": "starmie",
           "level": 50,
           "gender": "",
           "has_item": true,
@@ -388,6 +849,19 @@
           "excluded_items": 0,
           "hp_type_mask": 65535,
           "observed_maxhp": null
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 189
         },
         {
           "species": "cloyster",
@@ -396,59 +870,17 @@
           "has_item": true,
           "revealed_moves": [
             "explosion",
-            "icebeam",
             "spikes"
           ],
-          "item": "przcureberry",
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 156
-        },
-        {
-          "species": "starmie",
-          "level": 50,
-          "gender": "",
-          "has_item": true,
-          "revealed_moves": [
-            "hydropump",
-            "icebeam",
-            "thunderbolt"
-          ],
-          "item": null,
-          "excluded_items": 3841,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 166
-        },
-        {
-          "species": "steelix",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "gengar",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "destinybond",
-            "icepunch",
-            "thunderbolt"
-          ],
-          "item": null,
+          "item": "goldberry",
           "excluded_items": 2049,
           "hp_type_mask": 65535,
-          "observed_maxhp": 166
+          "observed_maxhp": 156
         }
       ]
     },
     {
-      "id": "obs-005-zapd55-mach55-snor50",
+      "id": "obs-009-zapd55-mach55-snor50",
       "games": 4,
       "sessions": 2,
       "bot_wins": 1,
@@ -550,7 +982,7 @@
       ]
     },
     {
-      "id": "obs-006-snor55-maro55-jolt50",
+      "id": "obs-010-snor55-maro55-jolt50",
       "games": 3,
       "sessions": 2,
       "bot_wins": 2,
@@ -650,7 +1082,7 @@
       ]
     },
     {
-      "id": "obs-007-snor55-zapd50-maro50",
+      "id": "obs-011-snor55-zapd50-maro50",
       "games": 3,
       "sessions": 2,
       "bot_wins": 3,
@@ -748,7 +1180,104 @@
       ]
     },
     {
-      "id": "obs-008-zapd55-mach55-snor50",
+      "id": "obs-012-snor55-star50-zapd50",
+      "games": 2,
+      "sessions": 2,
+      "bot_wins": 1,
+      "bot_losses": 1,
+      "sources": [
+        "refuge"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "12/11/2026 12:26:47",
+      "last_ts": "12/14/2026 15:07:37",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "earthquake",
+            "rest",
+            "return"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "zapdos",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "substitute",
+            "swagger",
+            "thunder"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 8208,
+          "observed_maxhp": 196
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "machamp",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "crosschop"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 196
+        },
+        {
+          "species": "gengar",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "icepunch"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-013-zapd55-mach55-snor50",
       "games": 2,
       "sessions": 2,
       "bot_wins": 0,
@@ -853,7 +1382,338 @@
       ]
     },
     {
-      "id": "obs-010-snor55-venu55-zapd50",
+      "id": "obs-014-maro55-skar50-snor50",
+      "games": 29,
+      "sessions": 1,
+      "bot_wins": 23,
+      "bot_losses": 6,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-16T14:06:43.168Z",
+      "last_ts": "2026-12-16T15:09:01.438Z",
+      "mons": [
+        {
+          "species": "marowak",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake",
+            "icywind",
+            "rockslide"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 182
+        },
+        {
+          "species": "skarmory",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "drillpeck",
+            "rest",
+            "toxic",
+            "whirlwind"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 171
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "doubleedge",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "meanlook",
+            "perishsong",
+            "zapcannon"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2061,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "lightscreen",
+            "seismictoss",
+            "softboiled",
+            "thunderwave"
+          ],
+          "item": null,
+          "excluded_items": 3855,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hydropump",
+            "psychic",
+            "recover",
+            "thunderwave"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-016-snor55-umbr50-maro50",
+      "games": 16,
+      "sessions": 1,
+      "bot_wins": 12,
+      "bot_losses": 4,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "sample-12",
+        "pb-64",
+        "pb-86",
+        "rental-cban-1"
+      ],
+      "first_ts": "2026-12-05T23:32:08.587Z",
+      "last_ts": "2026-12-17T03:48:31.382Z",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "doubleedge",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "umbreon",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "charm",
+            "pursuit",
+            "rest",
+            "toxic"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3917,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake",
+            "swordsdance"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "icebeam",
+            "reflect",
+            "spikes"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2061,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        },
+        {
+          "species": "gengar",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "meanlook",
+            "perishsong"
+          ],
+          "item": "berryjuice",
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hydropump",
+            "psychic",
+            "recover",
+            "thunderwave"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-017-zapd55-nido55-suic50",
+      "games": 10,
+      "sessions": 1,
+      "bot_wins": 5,
+      "bot_losses": 5,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-13T08:55:02.050Z",
+      "last_ts": "2026-12-13T09:28:36.751Z",
+      "mons": [
+        {
+          "species": "zapdos",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "thunderbolt",
+            "whirlwind"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 215
+        },
+        {
+          "species": "nidoking",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake",
+            "icebeam",
+            "roar",
+            "thunder"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 205
+        },
+        {
+          "species": "suicune",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "explosion",
+            "icebeam",
+            "spikes"
+          ],
+          "item": "przcureberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "meanlook",
+            "painsplit"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "fireblast",
+            "rest",
+            "selfdestruct"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        }
+      ]
+    },
+    {
+      "id": "obs-018-snor55-venu55-zapd50",
       "games": 9,
       "sessions": 1,
       "bot_wins": 7,
@@ -955,96 +1815,81 @@
       ]
     },
     {
-      "id": "obs-011-zapd55-blis50-misd50",
-      "games": 8,
+      "id": "obs-019-mach55-star55-snor50",
+      "games": 7,
       "sessions": 1,
       "bot_wins": 5,
-      "bot_losses": 3,
+      "bot_losses": 2,
       "sources": [
-        "refuge"
+        "castle"
       ],
-      "matches_pool_shell": true,
-      "contradicts_pool": true,
-      "pool_shell_ids": [
-        "mjj-2023-ukethdr",
-        "mjj-2022-hapimu-v8",
-        "mjj-2022-hapimu-v15"
-      ],
-      "first_ts": "12/8/2026 6:21:19",
-      "last_ts": "12/8/2026 8:44:38",
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-11T20:58:40.955Z",
+      "last_ts": "2026-12-15T00:26:35.204Z",
       "mons": [
         {
-          "species": "zapdos",
+          "species": "machamp",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "crosschop",
+            "hiddenpower",
+            "rockslide"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 4354,
+          "observed_maxhp": 206
+        },
+        {
+          "species": "starmie",
           "level": 55,
           "gender": "",
           "has_item": true,
           "revealed_moves": [
-            "hiddenpower",
-            "rest",
-            "thunderbolt"
-          ],
-          "item": "miracleberry",
-          "excluded_items": 3841,
-          "hp_type_mask": 9728,
-          "observed_maxhp": 215
-        },
-        {
-          "species": "blissey",
-          "level": 50,
-          "gender": "F",
-          "has_item": true,
-          "revealed_moves": [
-            "icebeam",
-            "present",
-            "softboiled"
-          ],
-          "item": null,
-          "excluded_items": 3853,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 361
-        },
-        {
-          "species": "misdreavus",
-          "level": 50,
-          "gender": "F",
-          "has_item": true,
-          "revealed_moves": [
-            "meanlook",
-            "painsplit",
-            "perishsong",
-            "protect"
+            "confuseray",
+            "substitute",
+            "surf",
+            "thunderwave"
           ],
           "item": "leftovers",
           "excluded_items": 2048,
           "hp_type_mask": 65535,
-          "observed_maxhp": 166
+          "observed_maxhp": 182
         },
         {
           "species": "snorlax",
           "level": 50,
           "gender": "M",
           "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
+          "revealed_moves": [
+            "bodyslam",
+            "fireblast",
+            "rest",
+            "selfdestruct"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
           "hp_type_mask": 65535,
-          "observed_maxhp": null
+          "observed_maxhp": 266
         },
         {
-          "species": "cloyster",
+          "species": "exeggutor",
           "level": 50,
           "gender": "M",
           "has_item": true,
           "revealed_moves": [
             "explosion",
-            "icebeam",
-            "reflect",
-            "spikes"
+            "sleeppowder",
+            "stunspore"
           ],
           "item": null,
-          "excluded_items": 2049,
+          "excluded_items": 3841,
           "hp_type_mask": 65535,
-          "observed_maxhp": 156
+          "observed_maxhp": 189
         },
         {
           "species": "marowak",
@@ -1061,11 +1906,27 @@
           "excluded_items": 3847,
           "hp_type_mask": 65535,
           "observed_maxhp": 166
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "confuseray",
+            "painsplit",
+            "perishsong",
+            "toxic"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
         }
       ]
     },
     {
-      "id": "obs-012-tyra55-sciz55-skar50",
+      "id": "obs-020-tyra55-sciz55-skar50",
       "games": 7,
       "sessions": 1,
       "bot_wins": 5,
@@ -1172,7 +2033,7 @@
       ]
     },
     {
-      "id": "obs-013-hera54-raik51-cloy50",
+      "id": "obs-022-hera54-raik51-cloy50",
       "games": 5,
       "sessions": 1,
       "bot_wins": 5,
@@ -1273,7 +2134,106 @@
       ]
     },
     {
-      "id": "obs-014-pika55-char55-blas55",
+      "id": "obs-023-mach55-star55-snor50",
+      "games": 5,
+      "sessions": 1,
+      "bot_wins": 4,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-10T20:09:01.381Z",
+      "last_ts": "2026-12-14T20:54:51.440Z",
+      "mons": [
+        {
+          "species": "machamp",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "crosschop",
+            "earthquake",
+            "hiddenpower",
+            "rockslide"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 4354,
+          "observed_maxhp": 206
+        },
+        {
+          "species": "starmie",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "fireblast",
+            "rest",
+            "selfdestruct"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "sleeppowder",
+            "stunspore"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 189
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "painsplit",
+            "toxic"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-024-pika55-char55-blas55",
       "games": 5,
       "sessions": 1,
       "bot_wins": 4,
@@ -1377,115 +2337,7 @@
       ]
     },
     {
-      "id": "obs-015-snor55-zapd50-maro50",
-      "games": 5,
-      "sessions": 1,
-      "bot_wins": 2,
-      "bot_losses": 3,
-      "sources": [
-        "refuge"
-      ],
-      "matches_pool_shell": true,
-      "contradicts_pool": true,
-      "pool_shell_ids": [
-        "pb63-c3-restlax-4atkgar-wwzap",
-        "pb63-c3b-sdlax-4atkgar-dpzap"
-      ],
-      "first_ts": "12/9/2026 10:48:48",
-      "last_ts": "12/9/2026 11:43:15",
-      "mons": [
-        {
-          "species": "snorlax",
-          "level": 55,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "curse",
-            "doubleedge",
-            "rest",
-            "sleeptalk"
-          ],
-          "item": "leftovers",
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 292
-        },
-        {
-          "species": "zapdos",
-          "level": 50,
-          "gender": "",
-          "has_item": true,
-          "revealed_moves": [
-            "thunderbolt"
-          ],
-          "item": null,
-          "excluded_items": 3841,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 196
-        },
-        {
-          "species": "marowak",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "heracross",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "curse",
-            "endure",
-            "megahorn",
-            "reversal"
-          ],
-          "item": "miracleberry",
-          "excluded_items": 2049,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 186
-        },
-        {
-          "species": "blissey",
-          "level": 50,
-          "gender": "F",
-          "has_item": true,
-          "revealed_moves": [
-            "counter",
-            "curse",
-            "doubleedge",
-            "softboiled"
-          ],
-          "item": null,
-          "excluded_items": 3853,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 361
-        },
-        {
-          "species": "gengar",
-          "level": 55,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "firepunch",
-            "icepunch",
-            "shadowball",
-            "thunderbolt"
-          ],
-          "item": "goldberry",
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 182
-        }
-      ]
-    },
-    {
-      "id": "obs-016-umbr55-mach55-skar50",
+      "id": "obs-027-umbr55-mach55-skar50",
       "games": 5,
       "sessions": 1,
       "bot_wins": 3,
@@ -1590,40 +2442,187 @@
       ]
     },
     {
-      "id": "obs-017-snor55-star50-zapd50",
+      "id": "obs-028-zapd55-tyra55-snor50",
+      "games": 5,
+      "sessions": 1,
+      "bot_wins": 4,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "pb-147",
+        "pb-169"
+      ],
+      "first_ts": "2026-12-13T10:59:40.699Z",
+      "last_ts": "2026-12-17T03:45:56.471Z",
+      "mons": [
+        {
+          "species": "zapdos",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "rest",
+            "thunderbolt",
+            "whirlwind"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 215
+        },
+        {
+          "species": "tyranitar",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "crunch",
+            "rockslide"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 226
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "curse",
+            "earthquake",
+            "selfdestruct"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "spikes"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        },
+        {
+          "species": "venusaur",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "leechseed",
+            "sleeppowder",
+            "synthesis"
+          ],
+          "item": null,
+          "excluded_items": 3877,
+          "hp_type_mask": 36,
+          "observed_maxhp": 186
+        },
+        {
+          "species": "marowak",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 182
+        }
+      ]
+    },
+    {
+      "id": "obs-029-maro55-blis50-misd50",
       "games": 4,
       "sessions": 1,
-      "bot_wins": 1,
-      "bot_losses": 3,
+      "bot_wins": 3,
+      "bot_losses": 1,
       "sources": [
         "refuge"
       ],
       "matches_pool_shell": false,
       "contradicts_pool": false,
       "pool_shell_ids": [],
-      "first_ts": "12/11/2026 12:26:47",
-      "last_ts": "12/11/2026 13:58:42",
+      "first_ts": "12/14/2026 11:13:14",
+      "last_ts": "12/14/2026 11:42:26",
       "mons": [
         {
-          "species": "snorlax",
+          "species": "marowak",
           "level": 55,
           "gender": "M",
           "has_item": true,
           "revealed_moves": [
-            "curse",
             "earthquake",
             "rest",
-            "return"
+            "rockslide",
+            "sleeptalk"
           ],
-          "item": "mintberry",
-          "excluded_items": 3853,
+          "item": null,
+          "excluded_items": 3847,
           "hp_type_mask": 65535,
-          "observed_maxhp": 292
+          "observed_maxhp": 182
         },
         {
-          "species": "starmie",
+          "species": "blissey",
           "level": 50,
-          "gender": "",
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "icebeam",
+            "present",
+            "softboiled"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "confuseray",
+            "painsplit",
+            "toxic"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2052,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
           "has_item": true,
           "revealed_moves": [],
           "item": null,
@@ -1638,59 +2637,19 @@
           "has_item": true,
           "revealed_moves": [
             "hiddenpower",
-            "substitute",
-            "swagger",
-            "thunder"
+            "rest",
+            "thunderbolt",
+            "thunderwave"
           ],
-          "item": "leftovers",
-          "excluded_items": 2048,
+          "item": "miracleberry",
+          "excluded_items": 3841,
           "hp_type_mask": 8208,
           "observed_maxhp": 196
-        },
-        {
-          "species": "exeggutor",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "machamp",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "earthquake"
-          ],
-          "item": null,
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 196
-        },
-        {
-          "species": "gengar",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "destinybond",
-            "icepunch",
-            "meanlook",
-            "perishsong"
-          ],
-          "item": null,
-          "excluded_items": 3841,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 166
         }
       ]
     },
     {
-      "id": "obs-019-snor55-venu50-molt50",
+      "id": "obs-031-snor55-venu50-molt50",
       "games": 4,
       "sessions": 1,
       "bot_wins": 3,
@@ -1789,7 +2748,209 @@
       ]
     },
     {
-      "id": "obs-021-snor55-maro50-geng50",
+      "id": "obs-034-hera55-gran50-elec50",
+      "games": 3,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 2,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-03T10:27:37.913Z",
+      "last_ts": "2026-12-13T08:47:19.587Z",
+      "mons": [
+        {
+          "species": "heracross",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "hiddenpower",
+            "megahorn"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 27348,
+          "observed_maxhp": 199
+        },
+        {
+          "species": "granbull",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "dynamicpunch",
+            "present",
+            "return"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 196
+        },
+        {
+          "species": "electrode",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "lightscreen",
+            "thunderwave"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "weezing",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "explosion"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 171
+        },
+        {
+          "species": "rapidash",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "doubleedge",
+            "fireblast",
+            "substitute",
+            "swagger"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 187
+        }
+      ]
+    },
+    {
+      "id": "obs-035-maro53-umbr52-alak52",
+      "games": 3,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 2,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "pb-61"
+      ],
+      "first_ts": "2026-12-15T14:09:27.731Z",
+      "last_ts": "2026-12-15T14:23:04.295Z",
+      "mons": [
+        {
+          "species": "marowak",
+          "level": 53,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake",
+            "rockslide",
+            "swordsdance"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 167
+        },
+        {
+          "species": "umbreon",
+          "level": 52,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "alakazam",
+          "level": 52,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "starmie",
+          "level": 51,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "confuseray",
+            "substitute",
+            "surf",
+            "thunderwave"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 167
+        },
+        {
+          "species": "snorlax",
+          "level": 51,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "curse",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": null,
+          "excluded_items": 3855,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 271
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-038-snor55-maro50-geng50",
       "games": 3,
       "sessions": 1,
       "bot_wins": 2,
@@ -1888,107 +3049,7 @@
       ]
     },
     {
-      "id": "obs-022-snor55-maro55-jolt50",
-      "games": 3,
-      "sessions": 1,
-      "bot_wins": 2,
-      "bot_losses": 1,
-      "sources": [
-        "refuge"
-      ],
-      "matches_pool_shell": false,
-      "contradicts_pool": false,
-      "pool_shell_ids": [],
-      "first_ts": "12/8/2026 10:35:37",
-      "last_ts": "12/8/2026 10:55:35",
-      "mons": [
-        {
-          "species": "snorlax",
-          "level": 55,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "bellydrum",
-            "earthquake",
-            "rest",
-            "return"
-          ],
-          "item": "mintberry",
-          "excluded_items": 3841,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 292
-        },
-        {
-          "species": "marowak",
-          "level": 55,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "bonemerang"
-          ],
-          "item": null,
-          "excluded_items": 3841,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 182
-        },
-        {
-          "species": "jolteon",
-          "level": 50,
-          "gender": "F",
-          "has_item": true,
-          "revealed_moves": [
-            "batonpass",
-            "doubleteam",
-            "substitute",
-            "thunder"
-          ],
-          "item": "leftovers",
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 171
-        },
-        {
-          "species": "starmie",
-          "level": 50,
-          "gender": "",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "exeggutor",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "explosion"
-          ],
-          "item": null,
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 189
-        },
-        {
-          "species": "cloyster",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "explosion",
-            "spikes"
-          ],
-          "item": "goldberry",
-          "excluded_items": 2049,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 156
-        }
-      ]
-    },
-    {
-      "id": "obs-023-snor55-star50-blis50",
+      "id": "obs-039-snor55-star50-blis50",
       "games": 3,
       "sessions": 1,
       "bot_wins": 2,
@@ -2082,7 +3143,207 @@
       ]
     },
     {
-      "id": "obs-025-snor55-venu55-zapd50",
+      "id": "obs-040-snor55-star50-maro50",
+      "games": 3,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 2,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-14T01:02:00.004Z",
+      "last_ts": "2026-12-16T13:30:39.055Z",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "doubleedge",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "psychic",
+            "recover",
+            "surf",
+            "thunderwave"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bonemerang",
+            "swordsdance"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "venusaur",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "leechseed",
+            "razorleaf",
+            "synthesis"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 186
+        },
+        {
+          "species": "raikou",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "tyranitar",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-041-snor55-star50-zapd50",
+      "games": 3,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 3,
+      "sources": [
+        "refuge"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "12/11/2026 12:30:52",
+      "last_ts": "12/11/2026 13:58:42",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "earthquake",
+            "rest",
+            "return"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "zapdos",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "substitute",
+            "swagger",
+            "thunder"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65470,
+          "observed_maxhp": 196
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "machamp",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 196
+        },
+        {
+          "species": "gengar",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "icepunch",
+            "meanlook",
+            "perishsong"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-043-snor55-venu55-zapd50",
       "games": 3,
       "sessions": 1,
       "bot_wins": 1,
@@ -2180,7 +3441,7 @@
       ]
     },
     {
-      "id": "obs-026-umbr55-mach55-skar50",
+      "id": "obs-044-umbr55-mach55-skar50",
       "games": 3,
       "sessions": 1,
       "bot_wins": 0,
@@ -2285,7 +3546,7 @@
       ]
     },
     {
-      "id": "obs-027-wigg50-poli55-elec50",
+      "id": "obs-045-wigg50-poli55-elec50",
       "games": 3,
       "sessions": 1,
       "bot_wins": 3,
@@ -2383,7 +3644,7 @@
       ]
     },
     {
-      "id": "obs-028-zapd55-mach55-snor50",
+      "id": "obs-046-zapd55-mach55-snor50",
       "games": 3,
       "sessions": 1,
       "bot_wins": 1,
@@ -2481,7 +3742,7 @@
       ]
     },
     {
-      "id": "obs-029-zapd55-mach55-snor50",
+      "id": "obs-047-zapd55-mach55-snor50",
       "games": 3,
       "sessions": 1,
       "bot_wins": 1,
@@ -2584,7 +3845,7 @@
       ]
     },
     {
-      "id": "obs-030-arca52-alak52-rhyd51",
+      "id": "obs-049-arca52-alak52-rhyd51",
       "games": 2,
       "sessions": 1,
       "bot_wins": 1,
@@ -2680,19 +3941,116 @@
       ]
     },
     {
-      "id": "obs-031-hera55-gran50-elec50",
+      "id": "obs-050-blis50-misd50-maro50",
       "games": 2,
       "sessions": 1,
-      "bot_wins": 0,
-      "bot_losses": 2,
+      "bot_wins": 2,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "mjj-2023-ukethdr",
+        "mjj-2022-hapimu-v8",
+        "mjj-2022-hapimu-v15"
+      ],
+      "first_ts": "2026-12-16T13:48:51.841Z",
+      "last_ts": "2026-12-16T13:51:22.164Z",
+      "mons": [
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "sing"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "confuseray",
+            "painsplit",
+            "toxic"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "zapdos",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "thunder"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 215
+        }
+      ]
+    },
+    {
+      "id": "obs-051-hera55-gran50-elec50",
+      "games": 2,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 1,
       "sources": [
         "castle"
       ],
       "matches_pool_shell": false,
       "contradicts_pool": false,
       "pool_shell_ids": [],
-      "first_ts": "2026-12-03T10:27:37.913Z",
-      "last_ts": "2026-12-04T09:29:48.492Z",
+      "first_ts": "2026-12-13T08:40:28.373Z",
+      "last_ts": "2026-12-13T08:43:43.212Z",
       "mons": [
         {
           "species": "heracross",
@@ -2702,11 +4060,12 @@
           "revealed_moves": [
             "curse",
             "hiddenpower",
-            "megahorn"
+            "megahorn",
+            "rest"
           ],
-          "item": null,
-          "excluded_items": 2049,
-          "hp_type_mask": 27348,
+          "item": "mintberry",
+          "excluded_items": 3845,
+          "hp_type_mask": 8208,
           "observed_maxhp": 199
         },
         {
@@ -2715,9 +4074,7 @@
           "gender": "F",
           "has_item": true,
           "revealed_moves": [
-            "dynamicpunch",
-            "present",
-            "return"
+            "dynamicpunch"
           ],
           "item": null,
           "excluded_items": 3841,
@@ -2730,14 +4087,12 @@
           "gender": "",
           "has_item": true,
           "revealed_moves": [
-            "explosion",
-            "lightscreen",
-            "thunderwave"
+            "thunderbolt"
           ],
-          "item": "miracleberry",
+          "item": null,
           "excluded_items": 2048,
           "hp_type_mask": 65535,
-          "observed_maxhp": null
+          "observed_maxhp": 166
         },
         {
           "species": "cloyster",
@@ -2756,11 +4111,10 @@
           "gender": "M",
           "has_item": true,
           "revealed_moves": [
-            "curse",
             "explosion"
           ],
           "item": null,
-          "excluded_items": 2049,
+          "excluded_items": 2048,
           "hp_type_mask": 65535,
           "observed_maxhp": 171
         },
@@ -2769,117 +4123,16 @@
           "level": 55,
           "gender": "M",
           "has_item": true,
-          "revealed_moves": [
-            "doubleedge",
-            "fireblast",
-            "substitute",
-            "swagger"
-          ],
-          "item": "leftovers",
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 187
-        }
-      ]
-    },
-    {
-      "id": "obs-032-mach55-star55-snor50",
-      "games": 2,
-      "sessions": 1,
-      "bot_wins": 2,
-      "bot_losses": 0,
-      "sources": [
-        "castle"
-      ],
-      "matches_pool_shell": false,
-      "contradicts_pool": false,
-      "pool_shell_ids": [],
-      "first_ts": "2026-12-10T20:09:01.381Z",
-      "last_ts": "2026-12-11T20:55:02.610Z",
-      "mons": [
-        {
-          "species": "machamp",
-          "level": 55,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "crosschop",
-            "earthquake",
-            "rockslide"
-          ],
-          "item": null,
-          "excluded_items": 3853,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 206
-        },
-        {
-          "species": "starmie",
-          "level": 55,
-          "gender": "",
-          "has_item": true,
           "revealed_moves": [],
           "item": null,
           "excluded_items": 0,
           "hp_type_mask": 65535,
           "observed_maxhp": null
-        },
-        {
-          "species": "snorlax",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "bodyslam",
-            "fireblast",
-            "rest"
-          ],
-          "item": "mintberry",
-          "excluded_items": 3853,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 266
-        },
-        {
-          "species": "exeggutor",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "sleeppowder"
-          ],
-          "item": null,
-          "excluded_items": 3853,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 189
-        },
-        {
-          "species": "marowak",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "misdreavus",
-          "level": 50,
-          "gender": "F",
-          "has_item": true,
-          "revealed_moves": [
-            "painsplit",
-            "toxic"
-          ],
-          "item": null,
-          "excluded_items": 2049,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 166
         }
       ]
     },
     {
-      "id": "obs-033-mach55-star55-snor55",
+      "id": "obs-052-mach55-star55-snor55",
       "games": 2,
       "sessions": 1,
       "bot_wins": 2,
@@ -2974,7 +4227,109 @@
       ]
     },
     {
-      "id": "obs-034-raik55-tyra55-snor50",
+      "id": "obs-054-raik55-tyra55-snor50",
+      "games": 2,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 2,
+      "sources": [
+        "refuge"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "12/17/2026 10:51:46",
+      "last_ts": "12/17/2026 9:52:05",
+      "mons": [
+        {
+          "species": "raikou",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "rest",
+            "sleeptalk",
+            "thunderbolt"
+          ],
+          "item": null,
+          "excluded_items": 3855,
+          "hp_type_mask": 63284,
+          "observed_maxhp": 215
+        },
+        {
+          "species": "tyranitar",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "skarmory",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "drillpeck",
+            "rest",
+            "whirlwind"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2052,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 171
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "meanlook",
+            "painsplit",
+            "perishsong"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "icebeam",
+            "spikes"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        }
+      ]
+    },
+    {
+      "id": "obs-055-raik55-tyra55-snor50",
       "games": 2,
       "sessions": 1,
       "bot_wins": 0,
@@ -3072,7 +4427,7 @@
       ]
     },
     {
-      "id": "obs-035-snor50-hera50-mach50",
+      "id": "obs-056-snor50-hera50-mach50",
       "games": 2,
       "sessions": 1,
       "bot_wins": 1,
@@ -3170,7 +4525,99 @@
       ]
     },
     {
-      "id": "obs-036-snor55-zapd50-maro50",
+      "id": "obs-058-snor55-tyra55-star50",
+      "games": 2,
+      "sessions": 1,
+      "bot_wins": 2,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-14T00:56:08.609Z",
+      "last_ts": "2026-12-14T00:59:21.142Z",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "doubleedge"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "tyranitar",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "psychic",
+            "surf"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "skarmory",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "rest",
+            "toxic",
+            "whirlwind"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 171
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-059-snor55-zapd50-maro50",
       "games": 2,
       "sessions": 1,
       "bot_wins": 1,
@@ -3267,7 +4714,103 @@
       ]
     },
     {
-      "id": "obs-037-umbr55-zapd55-snor50",
+      "id": "obs-061-typh55-star55-snor50",
+      "games": 2,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-14T13:03:32.642Z",
+      "last_ts": "2026-12-14T13:16:55.633Z",
+      "mons": [
+        {
+          "species": "typhlosion",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "starmie",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "confuseray",
+            "substitute",
+            "surf",
+            "thunderwave"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 182
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "selfdestruct"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "rockslide"
+          ],
+          "item": null,
+          "excluded_items": 2061,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "meanlook"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-062-umbr55-zapd55-snor50",
       "games": 2,
       "sessions": 1,
       "bot_wins": 2,
@@ -3360,7 +4903,7 @@
       ]
     },
     {
-      "id": "obs-039-zapd55-tyra55-milt50",
+      "id": "obs-065-zapd55-tyra55-milt50",
       "games": 2,
       "sessions": 1,
       "bot_wins": 1,
@@ -3462,7 +5005,7 @@
       ]
     },
     {
-      "id": "obs-040-zapd55-tyra55-snor50",
+      "id": "obs-067-zapd55-tyra55-snor50",
       "games": 2,
       "sessions": 1,
       "bot_wins": 2,
@@ -3562,7 +5105,96 @@
       ]
     },
     {
-      "id": "obs-041-arca52-alak52-rhyd51",
+      "id": "obs-069-alak55-maro55-umbr55",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-13T07:19:51.428Z",
+      "last_ts": "2026-12-13T07:19:51.428Z",
+      "mons": [
+        {
+          "species": "alakazam",
+          "level": 55,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "marowak",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 173
+        },
+        {
+          "species": "umbreon",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "dynamicpunch"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "sleeppowder"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        },
+        {
+          "species": "golem",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-070-arca52-alak52-rhyd51",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -3652,7 +5284,7 @@
       ]
     },
     {
-      "id": "obs-042-arca52-alak52-rhyd52",
+      "id": "obs-071-arca52-alak52-rhyd52",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -3744,7 +5376,7 @@
       ]
     },
     {
-      "id": "obs-043-arca55-alak55-pidg55",
+      "id": "obs-072-arca55-alak55-pidg55",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -3835,7 +5467,7 @@
       ]
     },
     {
-      "id": "obs-044-arca55-alak55-rhyd55",
+      "id": "obs-073-arca55-alak55-rhyd55",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -3931,7 +5563,579 @@
       ]
     },
     {
-      "id": "obs-045-fera55-venu55-zapd55",
+      "id": "obs-074-blis50-misd50-maro50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "mjj-2020-ukenta"
+      ],
+      "first_ts": "2026-12-14T00:45:36.430Z",
+      "last_ts": "2026-12-14T00:45:36.430Z",
+      "mons": [
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "present",
+            "softboiled"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "confuseray",
+            "painsplit",
+            "perishsong",
+            "toxic"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "tauros",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "doubleedge",
+            "earthquake",
+            "substitute"
+          ],
+          "item": "leftovers",
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 198
+        }
+      ]
+    },
+    {
+      "id": "obs-075-blis50-misd50-maro50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "mjj-2020-ukenta"
+      ],
+      "first_ts": "2026-12-14T16:53:09.516Z",
+      "last_ts": "2026-12-14T16:53:09.516Z",
+      "mons": [
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "icebeam",
+            "reflect",
+            "spikes"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "doubleedge",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "tauros",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-076-blis50-misd50-maro50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "mjj-2023-ukethdr",
+        "mjj-2022-hapimu-v8",
+        "mjj-2022-hapimu-v15"
+      ],
+      "first_ts": "2026-12-14T16:47:58.920Z",
+      "last_ts": "2026-12-14T16:47:58.920Z",
+      "mons": [
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "painsplit",
+            "toxic"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "doubleedge",
+            "rest",
+            "sleeptalk"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "zapdos",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "rest"
+          ],
+          "item": null,
+          "excluded_items": 3847,
+          "hp_type_mask": 9728,
+          "observed_maxhp": 215
+        }
+      ]
+    },
+    {
+      "id": "obs-077-blis50-misd50-maro50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": true,
+      "contradicts_pool": true,
+      "pool_shell_ids": [
+        "mjj-2023-ukethdr",
+        "mjj-2022-hapimu-v8",
+        "mjj-2022-hapimu-v15"
+      ],
+      "first_ts": "2026-12-14T16:58:01.350Z",
+      "last_ts": "2026-12-14T16:58:01.350Z",
+      "mons": [
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "icebeam"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "toxic"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "zapdos",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "rest",
+            "thunderbolt",
+            "thunderwave"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 215
+        }
+      ]
+    },
+    {
+      "id": "obs-078-char55-misd50-blis50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-14T13:55:00.561Z",
+      "last_ts": "2026-12-14T13:55:00.561Z",
+      "mons": [
+        {
+          "species": "charizard",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bite",
+            "dynamicpunch",
+            "fireblast"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "confuseray",
+            "painsplit",
+            "perishsong",
+            "toxic"
+          ],
+          "item": "miracleberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "blissey",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "healbell",
+            "icebeam",
+            "present",
+            "softboiled"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 361
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-079-char55-snor55-exeg50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-13T10:47:44.693Z",
+      "last_ts": "2026-12-13T10:47:44.693Z",
+      "mons": [
+        {
+          "species": "charizard",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bellydrum",
+            "earthquake"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        },
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "swordsdance"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "electrode",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-081-fera55-venu55-zapd55",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -4022,7 +6226,7 @@
       ]
     },
     {
-      "id": "obs-046-fera55-venu55-zapd55",
+      "id": "obs-082-fera55-venu55-zapd55",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -4116,7 +6320,7 @@
       ]
     },
     {
-      "id": "obs-047-fera55-venu55-zapd55",
+      "id": "obs-083-fera55-venu55-zapd55",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -4208,7 +6412,286 @@
       ]
     },
     {
-      "id": "obs-048-mach55-lapr55-snor50",
+      "id": "obs-084-kabu55-ursa55-snor50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-13T13:00:21.814Z",
+      "last_ts": "2026-12-13T13:00:21.814Z",
+      "mons": [
+        {
+          "species": "kabutops",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "ursaring",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": "berserkgene",
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 215
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "curse"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "electrode",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "gengar",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "leechseed",
+            "psychic",
+            "stunspore"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        }
+      ]
+    },
+    {
+      "id": "obs-085-mach55-alak55-snor50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-16T13:03:41.256Z",
+      "last_ts": "2026-12-16T13:03:41.256Z",
+      "mons": [
+        {
+          "species": "machamp",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "crosschop",
+            "rockslide"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "alakazam",
+          "level": 55,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "selfdestruct"
+          ],
+          "item": null,
+          "excluded_items": 2052,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "suicune",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "meanlook",
+            "perishsong"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-086-mach55-alak55-snor50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-15T00:33:45.823Z",
+      "last_ts": "2026-12-15T00:33:45.823Z",
+      "mons": [
+        {
+          "species": "machamp",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "alakazam",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "dynamicpunch",
+            "psychic",
+            "substitute",
+            "swagger"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 176
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "hiddenpower",
+            "stunspore"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 1187,
+          "observed_maxhp": 189
+        },
+        {
+          "species": "electrode",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "destinybond",
+            "meanlook",
+            "perishsong",
+            "zapcannon"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        }
+      ]
+    },
+    {
+      "id": "obs-088-mach55-lapr55-snor50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -4300,7 +6783,7 @@
       ]
     },
     {
-      "id": "obs-049-mach55-lapr55-snor50",
+      "id": "obs-089-mach55-lapr55-snor50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -4393,7 +6876,7 @@
       ]
     },
     {
-      "id": "obs-050-mach55-star55-snor50",
+      "id": "obs-090-mach55-typh55-snor50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -4404,8 +6887,8 @@
       "matches_pool_shell": false,
       "contradicts_pool": false,
       "pool_shell_ids": [],
-      "first_ts": "2026-12-11T20:58:40.955Z",
-      "last_ts": "2026-12-11T20:58:40.955Z",
+      "first_ts": "2026-12-15T08:01:38.345Z",
+      "last_ts": "2026-12-15T08:01:38.345Z",
       "mons": [
         {
           "species": "machamp",
@@ -4413,18 +6896,17 @@
           "gender": "M",
           "has_item": true,
           "revealed_moves": [
-            "crosschop",
-            "hiddenpower"
+            "rockslide"
           ],
           "item": null,
           "excluded_items": 2048,
-          "hp_type_mask": 4354,
+          "hp_type_mask": 65535,
           "observed_maxhp": 206
         },
         {
-          "species": "starmie",
+          "species": "typhlosion",
           "level": 55,
-          "gender": "",
+          "gender": "M",
           "has_item": true,
           "revealed_moves": [],
           "item": null,
@@ -4437,11 +6919,107 @@
           "level": 50,
           "gender": "M",
           "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "selfdestruct"
+          ],
+          "item": "leftovers",
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "hiddenpower",
+            "stunspore"
+          ],
+          "item": null,
+          "excluded_items": 2052,
+          "hp_type_mask": 3089,
+          "observed_maxhp": 189
+        },
+        {
+          "species": "suicune",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
           "revealed_moves": [],
           "item": null,
           "excluded_items": 0,
           "hp_type_mask": 65535,
           "observed_maxhp": null
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-091-mach55-typh55-snor50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-15T08:05:30.474Z",
+      "last_ts": "2026-12-15T08:05:30.474Z",
+      "mons": [
+        {
+          "species": "machamp",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "crosschop",
+            "hiddenpower",
+            "rockslide"
+          ],
+          "item": null,
+          "excluded_items": 3841,
+          "hp_type_mask": 1187,
+          "observed_maxhp": 206
+        },
+        {
+          "species": "typhlosion",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
         },
         {
           "species": "exeggutor",
@@ -4458,9 +7036,9 @@
           "observed_maxhp": 189
         },
         {
-          "species": "marowak",
+          "species": "suicune",
           "level": 50,
-          "gender": "M",
+          "gender": "",
           "has_item": true,
           "revealed_moves": [],
           "item": null,
@@ -4473,20 +7051,200 @@
           "level": 50,
           "gender": "F",
           "has_item": true,
-          "revealed_moves": [
-            "confuseray",
-            "painsplit",
-            "perishsong"
-          ],
+          "revealed_moves": [],
           "item": null,
-          "excluded_items": 3841,
+          "excluded_items": 0,
           "hp_type_mask": 65535,
-          "observed_maxhp": 166
+          "observed_maxhp": null
         }
       ]
     },
     {
-      "id": "obs-051-maro55-blis50-misd50",
+      "id": "obs-092-maro51-snor53-skar51",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-13T07:16:24.416Z",
+      "last_ts": "2026-12-13T07:16:24.416Z",
+      "mons": [
+        {
+          "species": "marowak",
+          "level": 51,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 53,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "doubleedge"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 281
+        },
+        {
+          "species": "skarmory",
+          "level": 51,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "cloyster",
+          "level": 51,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "gengar",
+          "level": 51,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "icepunch",
+            "perishsong"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 169
+        },
+        {
+          "species": "starmie",
+          "level": 51,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "psychic",
+            "surf"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 169
+        }
+      ]
+    },
+    {
+      "id": "obs-093-maro53-snor51-pory51",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-14T10:47:58.894Z",
+      "last_ts": "2026-12-14T10:47:58.894Z",
+      "mons": [
+        {
+          "species": "marowak",
+          "level": 53,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bonemerang"
+          ],
+          "item": null,
+          "excluded_items": 3845,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 175
+        },
+        {
+          "species": "snorlax",
+          "level": 51,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "porygon2",
+          "level": 51,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "reflect",
+            "thunderwave"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 195
+        },
+        {
+          "species": "skarmory",
+          "level": 51,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "venusaur",
+          "level": 51,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "leechseed",
+            "razorleaf",
+            "sleeppowder",
+            "synthesis"
+          ],
+          "item": "przcureberry",
+          "excluded_items": 3841,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 190
+        },
+        {
+          "species": "starmie",
+          "level": 51,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-094-maro55-blis50-misd50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -4579,7 +7337,7 @@
       ]
     },
     {
-      "id": "obs-052-pika55-snor50-blas55",
+      "id": "obs-097-pika55-snor50-blas55",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -4673,7 +7431,7 @@
       ]
     },
     {
-      "id": "obs-054-rhyd55-milt55-zapd50",
+      "id": "obs-101-rhyd55-milt55-zapd50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -4764,7 +7522,99 @@
       ]
     },
     {
-      "id": "obs-056-snor55-elec50-vapo50",
+      "id": "obs-103-rhyd55-raik55-cloy50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-13T07:30:41.535Z",
+      "last_ts": "2026-12-13T07:30:41.535Z",
+      "mons": [
+        {
+          "species": "rhydon",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "raikou",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [
+            "hiddenpower",
+            "roar"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 8704,
+          "observed_maxhp": 215
+        },
+        {
+          "species": "cloyster",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion",
+            "spikes"
+          ],
+          "item": "goldberry",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 156
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "machamp",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "psychic",
+            "sleeppowder"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 189
+        }
+      ]
+    },
+    {
+      "id": "obs-105-snor55-elec50-vapo50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -4856,7 +7706,96 @@
       ]
     },
     {
-      "id": "obs-057-snor55-geng55-lant50",
+      "id": "obs-106-snor55-exeg50-alak50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-16T03:27:38.698Z",
+      "last_ts": "2026-12-16T03:27:38.698Z",
+      "mons": [
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "curse"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "explosion"
+          ],
+          "item": null,
+          "excluded_items": 2061,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        },
+        {
+          "species": "alakazam",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "skarmory",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "drillpeck"
+          ],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 171
+        },
+        {
+          "species": "suicune",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-107-snor55-geng55-lant50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -4947,7 +7886,7 @@
       ]
     },
     {
-      "id": "obs-058-snor55-maro50-geng50",
+      "id": "obs-108-snor55-maro50-geng50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5037,7 +7976,7 @@
       ]
     },
     {
-      "id": "obs-061-snor55-star50-blis50",
+      "id": "obs-113-snor55-star50-blis50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5126,106 +8065,7 @@
       ]
     },
     {
-      "id": "obs-062-snor55-umbr50-maro50",
-      "games": 1,
-      "sessions": 1,
-      "bot_wins": 1,
-      "bot_losses": 0,
-      "sources": [
-        "castle"
-      ],
-      "matches_pool_shell": true,
-      "contradicts_pool": true,
-      "pool_shell_ids": [
-        "sample-12",
-        "pb-64",
-        "pb-86",
-        "rental-cban-1"
-      ],
-      "first_ts": "2026-12-05T23:32:08.587Z",
-      "last_ts": "2026-12-05T23:32:08.587Z",
-      "mons": [
-        {
-          "species": "snorlax",
-          "level": 55,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [
-            "curse",
-            "doubleedge",
-            "rest",
-            "sleeptalk"
-          ],
-          "item": "leftovers",
-          "excluded_items": 2048,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 292
-        },
-        {
-          "species": "umbreon",
-          "level": 50,
-          "gender": "F",
-          "has_item": true,
-          "revealed_moves": [
-            "charm",
-            "pursuit",
-            "toxic"
-          ],
-          "item": null,
-          "excluded_items": 3841,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 201
-        },
-        {
-          "species": "marowak",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "cloyster",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "gengar",
-          "level": 50,
-          "gender": "M",
-          "has_item": true,
-          "revealed_moves": [],
-          "item": null,
-          "excluded_items": 0,
-          "hp_type_mask": 65535,
-          "observed_maxhp": null
-        },
-        {
-          "species": "starmie",
-          "level": 50,
-          "gender": "",
-          "has_item": true,
-          "revealed_moves": [
-            "hydropump"
-          ],
-          "item": null,
-          "excluded_items": 2049,
-          "hp_type_mask": 65535,
-          "observed_maxhp": 166
-        }
-      ]
-    },
-    {
-      "id": "obs-063-snor55-venu50-molt50",
+      "id": "obs-114-snor55-venu50-molt50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5318,7 +8158,7 @@
       ]
     },
     {
-      "id": "obs-064-snor55-venu55-zapd50",
+      "id": "obs-115-snor55-venu55-zapd50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5415,7 +8255,7 @@
       ]
     },
     {
-      "id": "obs-065-snor55-venu55-zapd50",
+      "id": "obs-116-snor55-venu55-zapd50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5510,7 +8350,103 @@
       ]
     },
     {
-      "id": "obs-066-star55-tyra55-snor50",
+      "id": "obs-118-star55-alak50-snor50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-16T03:35:01.973Z",
+      "last_ts": "2026-12-16T03:35:01.973Z",
+      "mons": [
+        {
+          "species": "starmie",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "alakazam",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "bodyslam",
+            "curse",
+            "rest"
+          ],
+          "item": "mintberry",
+          "excluded_items": 2061,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "leechseed",
+            "psychic",
+            "sleeppowder",
+            "substitute"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        },
+        {
+          "species": "shuckle",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "miltank",
+          "level": 55,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [
+            "curse",
+            "milkdrink",
+            "return"
+          ],
+          "item": null,
+          "excluded_items": 3853,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 216
+        }
+      ]
+    },
+    {
+      "id": "obs-120-star55-tyra55-snor50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5603,7 +8539,7 @@
       ]
     },
     {
-      "id": "obs-067-star55-tyra55-snor50",
+      "id": "obs-121-star55-tyra55-snor50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5694,7 +8630,96 @@
       ]
     },
     {
-      "id": "obs-070-tyra55-skar50-venu50",
+      "id": "obs-123-typh55-star55-snor50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 0,
+      "bot_losses": 1,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-14T13:08:35.659Z",
+      "last_ts": "2026-12-14T13:08:35.659Z",
+      "mons": [
+        {
+          "species": "typhlosion",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "fireblast",
+            "sunnyday"
+          ],
+          "item": null,
+          "excluded_items": 2049,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 201
+        },
+        {
+          "species": "starmie",
+          "level": 55,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "earthquake",
+            "rest"
+          ],
+          "item": "mintberry",
+          "excluded_items": 3877,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 266
+        },
+        {
+          "species": "exeggutor",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "marowak",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "misdreavus",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        }
+      ]
+    },
+    {
+      "id": "obs-125-tyra55-skar50-venu50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -5793,7 +8818,7 @@
       ]
     },
     {
-      "id": "obs-071-umbr55-alak55-snor50",
+      "id": "obs-126-umbr55-alak55-snor50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5889,7 +8914,7 @@
       ]
     },
     {
-      "id": "obs-072-umbr55-mach55-skar50",
+      "id": "obs-127-umbr55-mach55-skar50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -5981,7 +9006,93 @@
       ]
     },
     {
-      "id": "obs-074-zapd55-blis50-misd50",
+      "id": "obs-128-ursa55-houn50-venu50",
+      "games": 1,
+      "sessions": 1,
+      "bot_wins": 1,
+      "bot_losses": 0,
+      "sources": [
+        "castle"
+      ],
+      "matches_pool_shell": false,
+      "contradicts_pool": false,
+      "pool_shell_ids": [],
+      "first_ts": "2026-12-14T10:00:33.056Z",
+      "last_ts": "2026-12-14T10:00:33.056Z",
+      "mons": [
+        {
+          "species": "ursaring",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "houndoom",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 181
+        },
+        {
+          "species": "venusaur",
+          "level": 50,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "starmie",
+          "level": 50,
+          "gender": "",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 166
+        },
+        {
+          "species": "skarmory",
+          "level": 50,
+          "gender": "F",
+          "has_item": true,
+          "revealed_moves": [],
+          "item": null,
+          "excluded_items": 0,
+          "hp_type_mask": 65535,
+          "observed_maxhp": null
+        },
+        {
+          "species": "snorlax",
+          "level": 55,
+          "gender": "M",
+          "has_item": true,
+          "revealed_moves": [
+            "doubleedge",
+            "zapcannon"
+          ],
+          "item": "leftovers",
+          "excluded_items": 2048,
+          "hp_type_mask": 65535,
+          "observed_maxhp": 292
+        }
+      ]
+    },
+    {
+      "id": "obs-130-zapd55-blis50-misd50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -6073,7 +9184,7 @@
       ]
     },
     {
-      "id": "obs-075-zapd55-tyra55-cloy50",
+      "id": "obs-133-zapd55-tyra55-cloy50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 1,
@@ -6167,7 +9278,7 @@
       ]
     },
     {
-      "id": "obs-076-zapd55-tyra55-milt50",
+      "id": "obs-134-zapd55-tyra55-milt50",
       "games": 1,
       "sessions": 1,
       "bot_wins": 0,
@@ -6262,6 +9373,28 @@
   ],
   "verified_sets": [
     {
+      "species": "jolteon",
+      "level": 50,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "batonpass",
+        "doubleteam",
+        "substitute",
+        "thunder"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 171,
+      "games": 2,
+      "sessions": 2,
+      "clusters": 2,
+      "sources": [
+        "refuge"
+      ],
+      "novel_to_bp3": true
+    },
+    {
       "species": "skarmory",
       "level": 50,
       "gender": "F",
@@ -6280,6 +9413,28 @@
       "clusters": 6,
       "sources": [
         "castle"
+      ],
+      "novel_to_bp3": true
+    },
+    {
+      "species": "snorlax",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "curse",
+        "rest",
+        "return",
+        "toxic"
+      ],
+      "item": "mintberry",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 266,
+      "games": 3,
+      "sessions": 1,
+      "clusters": 3,
+      "sources": [
+        "refuge"
       ],
       "novel_to_bp3": true
     },
@@ -6328,24 +9483,24 @@
       "novel_to_bp3": true
     },
     {
-      "species": "jolteon",
+      "species": "exeggutor",
       "level": 50,
-      "gender": "F",
+      "gender": "M",
       "has_item": true,
       "moves": [
-        "batonpass",
-        "doubleteam",
-        "substitute",
-        "thunder"
+        "leechseed",
+        "psychic",
+        "sleeppowder",
+        "substitute"
       ],
       "item": "leftovers",
       "hp_type_mask": 65535,
-      "observed_maxhp": 171,
+      "observed_maxhp": 201,
       "games": 1,
       "sessions": 1,
       "clusters": 1,
       "sources": [
-        "refuge"
+        "castle"
       ],
       "novel_to_bp3": true
     },
@@ -6368,6 +9523,28 @@
       "clusters": 1,
       "sources": [
         "refuge"
+      ],
+      "novel_to_bp3": true
+    },
+    {
+      "species": "nidoking",
+      "level": 55,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "earthquake",
+        "icebeam",
+        "roar",
+        "thunder"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 205,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
       ],
       "novel_to_bp3": true
     },
@@ -6539,9 +9716,9 @@
       "item": "leftovers",
       "hp_type_mask": 65535,
       "observed_maxhp": 292,
-      "games": 13,
-      "sessions": 6,
-      "clusters": 13,
+      "games": 23,
+      "sessions": 7,
+      "clusters": 23,
       "sources": [
         "castle",
         "refuge"
@@ -6562,9 +9739,99 @@
       "item": "mintberry",
       "hp_type_mask": 65535,
       "observed_maxhp": 171,
+      "games": 5,
+      "sessions": 4,
+      "clusters": 5,
+      "sources": [
+        "castle",
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "misdreavus",
+      "level": 50,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "confuseray",
+        "painsplit",
+        "perishsong",
+        "zapcannon"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 166,
+      "games": 7,
+      "sessions": 3,
+      "clusters": 7,
+      "sources": [
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "misdreavus",
+      "level": 50,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "destinybond",
+        "meanlook",
+        "painsplit",
+        "perishsong"
+      ],
+      "item": "goldberry",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 166,
+      "games": 4,
+      "sessions": 3,
+      "clusters": 4,
+      "sources": [
+        "castle",
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "misdreavus",
+      "level": 50,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "destinybond",
+        "meanlook",
+        "perishsong",
+        "zapcannon"
+      ],
+      "item": "goldberry",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 166,
       "games": 3,
       "sessions": 3,
       "clusters": 3,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "snorlax",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "curse",
+        "doubleedge",
+        "rest",
+        "sleeptalk"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 266,
+      "games": 7,
+      "sessions": 2,
+      "clusters": 7,
       "sources": [
         "castle",
         "refuge"
@@ -6594,28 +9861,6 @@
       "novel_to_bp3": false
     },
     {
-      "species": "misdreavus",
-      "level": 50,
-      "gender": "F",
-      "has_item": true,
-      "moves": [
-        "confuseray",
-        "painsplit",
-        "perishsong",
-        "zapcannon"
-      ],
-      "item": "leftovers",
-      "hp_type_mask": 65535,
-      "observed_maxhp": 166,
-      "games": 5,
-      "sessions": 2,
-      "clusters": 5,
-      "sources": [
-        "refuge"
-      ],
-      "novel_to_bp3": false
-    },
-    {
       "species": "snorlax",
       "level": 50,
       "gender": "M",
@@ -6635,6 +9880,28 @@
       "sources": [
         "castle",
         "castle-legacy"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "misdreavus",
+      "level": 50,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "meanlook",
+        "painsplit",
+        "perishsong",
+        "protect"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 166,
+      "games": 3,
+      "sessions": 2,
+      "clusters": 3,
+      "sources": [
+        "refuge"
       ],
       "novel_to_bp3": false
     },
@@ -6661,6 +9928,141 @@
       "novel_to_bp3": false
     },
     {
+      "species": "blissey",
+      "level": 50,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "healbell",
+        "icebeam",
+        "present",
+        "softboiled"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 361,
+      "games": 2,
+      "sessions": 2,
+      "clusters": 2,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "cloyster",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "curse",
+        "explosion",
+        "icebeam",
+        "spikes"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 156,
+      "games": 2,
+      "sessions": 2,
+      "clusters": 2,
+      "sources": [
+        "castle",
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "cloyster",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "explosion",
+        "icebeam",
+        "reflect",
+        "spikes"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 156,
+      "games": 2,
+      "sessions": 2,
+      "clusters": 2,
+      "sources": [
+        "castle",
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "heracross",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "curse",
+        "endure",
+        "megahorn",
+        "reversal"
+      ],
+      "item": "miracleberry",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 186,
+      "games": 2,
+      "sessions": 2,
+      "clusters": 2,
+      "sources": [
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "marowak",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "earthquake",
+        "rest",
+        "rockslide",
+        "sleeptalk"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 166,
+      "games": 2,
+      "sessions": 2,
+      "clusters": 2,
+      "sources": [
+        "castle",
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "starmie",
+      "level": 55,
+      "gender": "",
+      "has_item": true,
+      "moves": [
+        "confuseray",
+        "substitute",
+        "surf",
+        "thunderwave"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 182,
+      "games": 5,
+      "sessions": 1,
+      "clusters": 5,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
       "species": "umbreon",
       "level": 50,
       "gender": "F",
@@ -6679,6 +10081,28 @@
       "clusters": 4,
       "sources": [
         "ps"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "blissey",
+      "level": 50,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "lightscreen",
+        "seismictoss",
+        "softboiled",
+        "thunderwave"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 361,
+      "games": 3,
+      "sessions": 1,
+      "clusters": 3,
+      "sources": [
+        "castle"
       ],
       "novel_to_bp3": false
     },
@@ -6710,19 +10134,19 @@
       "gender": "F",
       "has_item": true,
       "moves": [
-        "meanlook",
+        "confuseray",
         "painsplit",
         "perishsong",
-        "protect"
+        "toxic"
       ],
-      "item": "leftovers",
+      "item": "miracleberry",
       "hp_type_mask": 65535,
       "observed_maxhp": 166,
       "games": 2,
       "sessions": 1,
       "clusters": 2,
       "sources": [
-        "refuge"
+        "castle"
       ],
       "novel_to_bp3": false
     },
@@ -6750,23 +10174,23 @@
     },
     {
       "species": "snorlax",
-      "level": 50,
+      "level": 51,
       "gender": "M",
       "has_item": true,
       "moves": [
+        "bodyslam",
         "curse",
-        "doubleedge",
         "rest",
         "sleeptalk"
       ],
-      "item": "leftovers",
+      "item": null,
       "hp_type_mask": 65535,
-      "observed_maxhp": 266,
+      "observed_maxhp": 271,
       "games": 2,
       "sessions": 1,
       "clusters": 2,
       "sources": [
-        "refuge"
+        "castle"
       ],
       "novel_to_bp3": false
     },
@@ -6794,7 +10218,7 @@
     },
     {
       "species": "starmie",
-      "level": 55,
+      "level": 51,
       "gender": "",
       "has_item": true,
       "moves": [
@@ -6805,7 +10229,7 @@
       ],
       "item": "leftovers",
       "hp_type_mask": 65535,
-      "observed_maxhp": 182,
+      "observed_maxhp": 167,
       "games": 2,
       "sessions": 1,
       "clusters": 2,
@@ -6828,6 +10252,28 @@
       "item": "leftovers",
       "hp_type_mask": 65535,
       "observed_maxhp": 167,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "alakazam",
+      "level": 55,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "dynamicpunch",
+        "psychic",
+        "substitute",
+        "swagger"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 176,
       "games": 1,
       "sessions": 1,
       "clusters": 1,
@@ -6869,7 +10315,7 @@
         "reflect",
         "spikes"
       ],
-      "item": null,
+      "item": "goldberry",
       "hp_type_mask": 65535,
       "observed_maxhp": 156,
       "games": 1,
@@ -7019,6 +10465,28 @@
       "has_item": true,
       "moves": [
         "destinybond",
+        "explosion",
+        "icepunch",
+        "thunderbolt"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 166,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "gengar",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "destinybond",
         "icepunch",
         "meanlook",
         "perishsong"
@@ -7106,41 +10574,41 @@
       "gender": "M",
       "has_item": true,
       "moves": [
-        "curse",
-        "endure",
+        "earthquake",
         "megahorn",
-        "reversal"
+        "rest",
+        "sleeptalk"
       ],
-      "item": "miracleberry",
+      "item": null,
       "hp_type_mask": 65535,
       "observed_maxhp": 186,
       "games": 1,
       "sessions": 1,
       "clusters": 1,
       "sources": [
-        "refuge"
+        "castle"
       ],
       "novel_to_bp3": false
     },
     {
-      "species": "marowak",
-      "level": 50,
+      "species": "heracross",
+      "level": 55,
       "gender": "M",
       "has_item": true,
       "moves": [
-        "earthquake",
-        "rest",
-        "rockslide",
-        "sleeptalk"
+        "curse",
+        "hiddenpower",
+        "megahorn",
+        "rest"
       ],
-      "item": null,
-      "hp_type_mask": 65535,
-      "observed_maxhp": 166,
+      "item": "mintberry",
+      "hp_type_mask": 8208,
+      "observed_maxhp": 199,
       "games": 1,
       "sessions": 1,
       "clusters": 1,
       "sources": [
-        "refuge"
+        "castle"
       ],
       "novel_to_bp3": false
     },
@@ -7157,6 +10625,28 @@
       ],
       "item": null,
       "hp_type_mask": 1060,
+      "observed_maxhp": 182,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "marowak",
+      "level": 55,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "earthquake",
+        "rest",
+        "rockslide",
+        "sleeptalk"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
       "observed_maxhp": 182,
       "games": 1,
       "sessions": 1,
@@ -7189,17 +10679,39 @@
       "novel_to_bp3": false
     },
     {
+      "species": "miltank",
+      "level": 55,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "curse",
+        "frustration",
+        "milkdrink",
+        "zapcannon"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 220,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
       "species": "misdreavus",
       "level": 50,
       "gender": "F",
       "has_item": true,
       "moves": [
-        "destinybond",
-        "meanlook",
+        "confuseray",
+        "painsplit",
         "perishsong",
-        "zapcannon"
+        "toxic"
       ],
-      "item": "goldberry",
+      "item": "leftovers",
       "hp_type_mask": 65535,
       "observed_maxhp": 166,
       "games": 1,
@@ -7277,6 +10789,50 @@
       "novel_to_bp3": false
     },
     {
+      "species": "raikou",
+      "level": 55,
+      "gender": "",
+      "has_item": true,
+      "moves": [
+        "hiddenpower",
+        "rest",
+        "sleeptalk",
+        "thunderbolt"
+      ],
+      "item": null,
+      "hp_type_mask": 8208,
+      "observed_maxhp": 215,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "raikou",
+      "level": 55,
+      "gender": "",
+      "has_item": true,
+      "moves": [
+        "hiddenpower",
+        "rest",
+        "sleeptalk",
+        "thunderbolt"
+      ],
+      "item": null,
+      "hp_type_mask": 63284,
+      "observed_maxhp": 215,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
       "species": "rapidash",
       "level": 55,
       "gender": "M",
@@ -7290,6 +10846,94 @@
       "item": "leftovers",
       "hp_type_mask": 65535,
       "observed_maxhp": 187,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "skarmory",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "curse",
+        "drillpeck",
+        "rest",
+        "whirlwind"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 171,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "smeargle",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "agility",
+        "batonpass",
+        "encore",
+        "spore"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 161,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "snorlax",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "bodyslam",
+        "dynamicpunch",
+        "rest",
+        "sleeptalk"
+      ],
+      "item": null,
+      "hp_type_mask": 65535,
+      "observed_maxhp": 266,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "snorlax",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "bodyslam",
+        "fireblast",
+        "rest",
+        "selfdestruct"
+      ],
+      "item": "mintberry",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 266,
       "games": 1,
       "sessions": 1,
       "clusters": 1,
@@ -7339,6 +10983,28 @@
       "clusters": 1,
       "sources": [
         "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "starmie",
+      "level": 50,
+      "gender": "",
+      "has_item": true,
+      "moves": [
+        "psychic",
+        "recover",
+        "surf",
+        "thunderwave"
+      ],
+      "item": "miracleberry",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 166,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
       ],
       "novel_to_bp3": false
     },
@@ -7431,6 +11097,50 @@
       "novel_to_bp3": false
     },
     {
+      "species": "venusaur",
+      "level": 50,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "hiddenpower",
+        "leechseed",
+        "sleeppowder",
+        "synthesis"
+      ],
+      "item": null,
+      "hp_type_mask": 36,
+      "observed_maxhp": 186,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "venusaur",
+      "level": 51,
+      "gender": "F",
+      "has_item": true,
+      "moves": [
+        "leechseed",
+        "razorleaf",
+        "sleeppowder",
+        "synthesis"
+      ],
+      "item": "przcureberry",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 190,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
+      ],
+      "novel_to_bp3": false
+    },
+    {
       "species": "zapdos",
       "level": 50,
       "gender": "",
@@ -7459,6 +11169,28 @@
       "has_item": true,
       "moves": [
         "hiddenpower",
+        "rest",
+        "thunderbolt",
+        "thunderwave"
+      ],
+      "item": "miracleberry",
+      "hp_type_mask": 8208,
+      "observed_maxhp": 196,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "zapdos",
+      "level": 50,
+      "gender": "",
+      "has_item": true,
+      "moves": [
+        "hiddenpower",
         "substitute",
         "swagger",
         "thunder"
@@ -7471,6 +11203,28 @@
       "clusters": 1,
       "sources": [
         "refuge"
+      ],
+      "novel_to_bp3": false
+    },
+    {
+      "species": "zapdos",
+      "level": 55,
+      "gender": "",
+      "has_item": true,
+      "moves": [
+        "hiddenpower",
+        "substitute",
+        "swagger",
+        "thunder"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 512,
+      "observed_maxhp": 206,
+      "games": 1,
+      "sessions": 1,
+      "clusters": 1,
+      "sources": [
+        "castle"
       ],
       "novel_to_bp3": false
     },
@@ -7590,6 +11344,25 @@
       "item": null,
       "hp_type_mask": 65535,
       "observed_maxhp": 176,
+      "games": 1,
+      "sessions": 1,
+      "sources": [
+        "castle"
+      ]
+    },
+    {
+      "species": "charizard",
+      "level": 55,
+      "gender": "M",
+      "has_item": true,
+      "moves": [
+        "bite",
+        "dynamicpunch",
+        "fireblast"
+      ],
+      "item": "leftovers",
+      "hp_type_mask": 65535,
+      "observed_maxhp": 201,
       "games": 1,
       "sessions": 1,
       "sources": [
@@ -7759,7 +11532,7 @@
       "item": null,
       "hp_type_mask": 65535,
       "observed_maxhp": 196,
-      "games": 1,
+      "games": 2,
       "sessions": 1,
       "sources": [
         "castle"
