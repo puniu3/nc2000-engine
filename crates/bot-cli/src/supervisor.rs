@@ -18,7 +18,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nc2000_engine::rules::Ruleset;
 use serde_json::{json, Value};
 
 use crate::assets::{
@@ -33,7 +32,7 @@ use crate::runtime::{
     install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
 };
 use crate::stats::collect_recent_human_stats;
-use crate::teams::{embedded_v5_pool, load_team_dir};
+use crate::teams::{check_castle_team_dir, embedded_v5_pool};
 use crate::updater::{
     self, apply_staged_update, auto_update_disabled, check_and_stage_update,
     cleanup_stale_staging, exec_self, is_valid_sha256, modify_state, quarantine_sha,
@@ -268,7 +267,7 @@ pub fn run_check_config(config_path: &Path) -> Result<(), String> {
 
     if let Some(dir) = &disc.team_dir {
         if dir.exists() {
-            let _ = load_team_dir(dir, &dex, &learnsets, Ruleset::castle_free(), false);
+            let _ = check_castle_team_dir(dir, &dex, &learnsets);
         }
     }
 
