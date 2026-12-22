@@ -192,6 +192,36 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
     run_with_hooks(args, || false, |_, _, _| {})
 }
 
+/// Run the production Castle polling loop with a caller-supplied [`CastleBrainFactory`]
+/// (e.g., `gen2-castle-bot` `64 B` engine).
+pub fn run_with_brain_factory(
+    mut args: CastleArgs,
+    factory: Arc<dyn CastleBrainFactory>,
+) -> Result<(), String> {
+    args.poll_ms = args.poll_ms.max(500);
+    run_loop(
+        args,
+        Some(factory),
+        || false,
+        |_, _, _| {},
+        || {},
+        |ctx, game_idx, team, pd0, session, on_entry, on_match_start| {
+            let mut transport = PbsTcpTransport::new();
+            play_one_game(
+                ctx,
+                &mut transport,
+                game_idx,
+                team,
+                pd0,
+                session,
+                on_entry,
+                on_match_start,
+            )
+        },
+    )
+    .map(|_| ())
+}
+
 pub fn run_with_hooks<S, F>(
     args: CastleArgs,
     is_shutdown: S,
@@ -236,6 +266,7 @@ where
     args.poll_ms = args.poll_ms.max(500);
     run_loop(
         args,
+        None,
         is_shutdown,
         on_entry,
         on_match_start,
@@ -302,6 +333,7 @@ where
 {
     run_loop(
         args,
+        None,
         is_shutdown,
         on_entry,
         on_match_start,
@@ -322,6 +354,7 @@ where
 
 fn run_loop<S, F, M, P>(
     args: CastleArgs,
+    brain_factory_override: Option<Arc<dyn CastleBrainFactory>>,
     is_shutdown: S,
     mut on_entry: F,
     mut on_match_start: M,
@@ -364,12 +397,14 @@ where
     let search_c = profiles.blind.c;
     let ruleset = castle_ruleset_for_lturn(args.lturn);
 
-    let brain_factory: Arc<dyn CastleBrainFactory> = Arc::new(LegacyBrainFactory::from_paths(
-        Arc::clone(&dex),
-        search_c,
-        args.belief_prior.as_deref(),
-        args.pick_prior.as_deref(),
-    ));
+    let brain_factory: Arc<dyn CastleBrainFactory> = brain_factory_override.unwrap_or_else(|| {
+        Arc::new(LegacyBrainFactory::from_paths(
+            Arc::clone(&dex),
+            search_c,
+            args.belief_prior.as_deref(),
+            args.pick_prior.as_deref(),
+        ))
+    });
 
     let seed_pinned = args.seed.is_some();
     let base_seed = args.seed.unwrap_or_else(os_entropy_u64);
