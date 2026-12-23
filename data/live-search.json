@@ -1,7 +1,7 @@
 {
   "defaultStrength": "adaptive",
   "battle": {
-    "adaptive": 340000
+    "adaptive": 1000000
   },
-  "unknownPreview": 720000
+  "unknownPreview": 1500000
 }

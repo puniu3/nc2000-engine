@@ -5,7 +5,7 @@
   const EXPECTED_SCHEMA_VERSION = 5;
 
   // 0 = embedded production live-search.json / search-profiles.json full-power config
-  // (adaptive battle cap 243,000 + unknownPreview 720,000 + blind c = 0.4).
+  // (adaptive battle cap 1,000,000 + unknownPreview 1,500,000 + blind c = 0.4).
   const DEFAULT_BATTLE_ITERS = 0;
   const DEFAULT_PREVIEW_ITERS = 0;
 
@@ -184,6 +184,7 @@
   }
 
   let worker = null;
+  let helperWorkers = [];
   let generation = 0;
   let nextId = 1;
   let nextMatchId = 1;
@@ -192,8 +193,63 @@
   let warmupPromise = null;
   let backendStatus = { mode: "init", code: "INIT", message: "", detail: "" };
 
+  function targetSearchWorkerCount() {
+    if (typeof MessageChannel !== "function") return 1;
+    const hc =
+      typeof navigator !== "undefined" && Number.isFinite(navigator.hardwareConcurrency)
+        ? Math.floor(navigator.hardwareConcurrency)
+        : 1;
+    return Math.min(16, Math.max(1, hc));
+  }
+
+  function terminateHelpers() {
+    for (let i = 0; i < helperWorkers.length; i++) {
+      try {
+        helperWorkers[i].terminate();
+      } catch (_) {}
+    }
+    helperWorkers = [];
+  }
+
+  function attachSearchHelpers(mainWorker, myGen) {
+    const total = targetSearchWorkerCount();
+    if (total <= 1 || !mainWorker || myGen !== generation) return 1;
+    const ports = [];
+    const spawned = [];
+    try {
+      for (let i = 1; i < total; i++) {
+        const helper = new Worker("./search-worker.js", { type: "module" });
+        const ch = new MessageChannel();
+        helper.onerror = () => {
+          try {
+            helper.terminate();
+          } catch (_) {}
+        };
+        helper.postMessage({ type: "initPort", index: i, port: ch.port2 }, [ch.port2]);
+        spawned.push(helper);
+        ports.push(ch.port1);
+      }
+      mainWorker.postMessage({ type: "attachHelpers", count: ports.length, ports }, ports);
+      helperWorkers = spawned;
+      return 1 + ports.length;
+    } catch (_) {
+      for (let i = 0; i < spawned.length; i++) {
+        try {
+          spawned[i].terminate();
+        } catch (_) {}
+      }
+      for (let i = 0; i < ports.length; i++) {
+        try {
+          ports[i].close();
+        } catch (_) {}
+      }
+      return 1;
+    }
+  }
+
   function resetWorker(code, userMessage, updateStatus) {
     generation++;
+    terminateHelpers();
     if (worker) {
       try {
         worker.terminate();
@@ -356,6 +412,7 @@
             resolve(backendStatus);
             return;
           }
+          const searchWorkers = attachSearchHelpers(currentWorker, myGen);
           backendStatus = {
             mode: "wasm",
             code: "READY",
@@ -363,9 +420,10 @@
             policyEpoch: info.policyEpoch || "",
             castlePolicyEpoch: info.castlePolicyEpoch || "",
             schemaVersion: info.schemaVersion,
-            detail: `${info.policyEpoch || "wasm"}`,
+            searchWorkers,
+            detail: `${info.policyEpoch || "wasm"} (${searchWorkers}T)`,
           };
-          console.info("[refuge] WASM ready:", info);
+          console.info("[refuge] WASM ready:", { ...info, searchWorkers });
           resolve(backendStatus);
         })
         .catch((err) => {

@@ -417,7 +417,7 @@ impl BeliefDagBot {
     pub fn set_battle_budget(&mut self, iterations: u32, use_root_do: bool) {
         if let SearchBackend::IsDuct(ref mut cfg) = self.backend {
             cfg.iterations = iterations.max(1);
-            cfg.max_tt_nodes = (iterations as usize).clamp(72_000, 262_144);
+            cfg.max_tt_nodes = (iterations as usize).clamp(72_000, 524_288);
             cfg.use_root_do = use_root_do;
         }
     }
@@ -433,8 +433,14 @@ impl BeliefDagBot {
     /// unit tests) onto our speed-matched Multi-World Bayesian RM+ Preview parameters.
     pub fn set_preview_budget_scaled(&mut self, preview_iters: u32) {
         if let Some(ref mut pcfg) = self.preview_cfg {
-            if preview_iters >= 500_000 {
-                // Full speed-matched production profile (~1.0x legacy 720k latency, 3x deeper DO)
+            if preview_iters >= 1_200_000 {
+                // High-throughput multi-core production profile (verified +27.9 Elo on A-v5)
+                pcfg.k_worlds = 8;
+                pcfg.stage2_top_k = 18;
+                pcfg.stage2_iters = 4_000;
+                pcfg.do_guard_rounds = 2;
+            } else if preview_iters >= 500_000 {
+                // Classic 720k-equivalent production profile
                 pcfg.k_worlds = 6;
                 pcfg.stage2_top_k = 16;
                 pcfg.stage2_iters = 2_400;
@@ -1385,6 +1391,31 @@ impl BattleSliceSession {
         match self {
             Self::Preview { finished_opp_ev, .. } => finished_opp_ev.take(),
             _ => None,
+        }
+    }
+
+    /// Borrow the underlying [`PreviewSliceSession`] for external multi-worker execution.
+    pub fn preview_session_mut(&mut self) -> Option<&mut PreviewSliceSession> {
+        match self {
+            Self::Preview { session, .. } => Some(session),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying [`IsDuctRootDoSession`] for external multi-worker execution.
+    pub fn battle_session_mut(&mut self) -> Option<&mut IsDuctRootDoSession> {
+        match self {
+            Self::Active { session, .. } => Some(session),
+            _ => None,
+        }
+    }
+
+    /// Finalize into a [`BotDecision`] without running more simulations once `is_done()` is true.
+    pub fn finalize_if_done(&mut self) -> Option<BotDecision> {
+        if self.is_done() {
+            self.step(1)
+        } else {
+            None
         }
     }
 

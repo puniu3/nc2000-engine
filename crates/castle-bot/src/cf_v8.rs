@@ -118,6 +118,8 @@ pub struct CfMonCache {
     pub inv_maxhp: f32,
     pub quantum_1_8: i32,
     pub orig_item_src: u8,
+    pub orig_item_affects_att: bool,
+    pub orig_item_affects_def: bool,
     pub grounded: bool,
     pub is_ghost: bool,
     pub num_moves: u8,
@@ -486,6 +488,8 @@ impl CfV8WorldLut {
                     inv_maxhp: 1.0 / (mhp as f32),
                     quantum_1_8: (mhp / 8).max(1),
                     orig_item_src,
+                    orig_item_affects_att: crate::physics::item_affects_phys_att(spec.item),
+                    orig_item_affects_def: crate::physics::item_affects_phys_def(spec.item),
                     grounded,
                     is_ghost,
                     num_moves: 0,
@@ -1126,6 +1130,22 @@ pub fn extract_cf_v8_features(
     info: &BattleStatic,
     lut: &CfV8WorldLut,
 ) -> ([f32; CF_VALUE_SIDE_DIM], [f32; CF_VALUE_SIDE_DIM]) {
+    let mut x0 = [0.0f32; CF_VALUE_SIDE_DIM];
+    let mut x1 = [0.0f32; CF_VALUE_SIDE_DIM];
+    extract_cf_v8_features_into(st, info, lut, &mut x0, &mut x1);
+    (x0, x1)
+}
+
+/// Zero-copy `0-ULP` feature extractor writing directly into caller-owned `[f32; 192]` buffers
+/// (eliminates 1,536-byte return-by-value `memcpy` on the hot leaf path).
+#[inline(always)]
+pub fn extract_cf_v8_features_into(
+    st: &BattleState,
+    info: &BattleStatic,
+    lut: &CfV8WorldLut,
+    out0: &mut [f32; CF_VALUE_SIDE_DIM],
+    out1: &mut [f32; CF_VALUE_SIDE_DIM],
+) {
     let weather = st.weather();
     let weather_active = st.weather_turns() > 0 && matches!(weather, Weather::Rain | Weather::Sun);
 
@@ -1195,10 +1215,14 @@ pub fn extract_cf_v8_features(
             } else {
                 1.0 / hp_f
             };
-            let item_ok = item_src == cm.orig_item_src;
-            let att_cache_ok = item_ok
+            let cur_item = info.item_by_src(item_src);
+            let att_item_ok = item_src == cm.orig_item_src
+                || (!cm.orig_item_affects_att && !crate::physics::item_affects_phys_att(cur_item));
+            let def_item_ok = item_src == cm.orig_item_src
+                || (!cm.orig_item_affects_def && !crate::physics::item_affects_phys_def(cur_item));
+            let att_cache_ok = att_item_ok
                 && (!is_active || !st.has_vol(s, vol_flag::FOCUS_ENERGY | vol_flag::DEFENSE_CURL));
-            let def_cache_ok = item_ok
+            let def_cache_ok = def_item_ok
                 && (!is_active || (!st.has_foresight(s) && !st.has_vol(s, vol_flag::MINIMIZE)));
             meta[s][sl] = MonEvalMeta {
                 item_kind,
@@ -1331,10 +1355,9 @@ pub fn extract_cf_v8_features(
     }
 
     let turn_prog = (st.turn() as f32 * (1.0 / 80.0)).clamp(0.0, 1.5);
-    let mut out = ([0.0f32; CF_VALUE_SIDE_DIM], [0.0f32; CF_VALUE_SIDE_DIM]);
 
     for side in 0..2usize {
-        let x: &mut [f32; CF_VALUE_SIDE_DIM] = if side == 0 { &mut out.0 } else { &mut out.1 };
+        let x: &mut [f32; CF_VALUE_SIDE_DIM] = if side == 0 { &mut *out0 } else { &mut *out1 };
         let opp = side ^ 1;
         let act = ord[side][0];
         let opp_act = ord[opp][0];
@@ -1636,9 +1659,8 @@ pub fn extract_cf_v8_features(
         x[191] = best_unwalled[side];
     }
 
-    out.0[139] = out.1[72];
-    out.1[139] = out.0[72];
-    out
+    out0[139] = out1[72];
+    out1[139] = out0[72];
 }
 
 // =========================================================================
@@ -2099,25 +2121,36 @@ static X86_CF_DISPATCH: core::sync::atomic::AtomicU8 = core::sync::atomic::Atomi
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM]) -> f32 {
-    #[cfg(all(target_feature = "avx512f", target_feature = "avx2", target_feature = "fma"))]
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi1"
+    ))]
     {
         return unsafe { eval_cf_full_avx512(x0, x1) };
     }
     #[cfg(all(
         target_feature = "avx2",
         target_feature = "fma",
+        target_feature = "bmi1",
         not(target_feature = "avx512f")
     ))]
     {
         return unsafe { eval_cf_full_avx2(x0, x1) };
     }
-    #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+    #[cfg(not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi1"
+    )))]
     {
         use core::sync::atomic::Ordering;
         let mut mode = X86_CF_DISPATCH.load(Ordering::Relaxed);
         if mode == 0 {
             mode = if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("bmi1")
             {
                 if std::arch::is_x86_feature_detected!("avx512f") {
                     3
@@ -2139,13 +2172,14 @@ fn eval_cf_full_simd(x0: &[f32; CF_VALUE_SIDE_DIM], x1: &[f32; CF_VALUE_SIDE_DIM
 
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
-#[target_feature(enable = "avx512f,avx2,fma")]
+#[target_feature(enable = "avx512f,avx2,fma,bmi1")]
 unsafe fn eval_cf_full_avx512(
     x0: &[f32; CF_VALUE_SIDE_DIM],
     x1: &[f32; CF_VALUE_SIDE_DIM],
 ) -> f32 {
     use core::arch::x86_64::*;
     use core::mem::MaybeUninit;
+    const _: () = assert!(CF_V_LIVE_H1_PAD % 16 == 0 && CF_VALUE_H2 % 8 == 0);
     const VEC_H1: usize = CF_V_LIVE_H1_PAD / 16;
     const VEC_H2: usize = CF_VALUE_H2 / 8;
     unsafe {
@@ -2195,7 +2229,7 @@ unsafe fn eval_cf_full_avx512(
                 let s = _mm512_set1_ps(*xsp.add(k));
                 let rp = CF_V_W1_PLUS_PACK.0.get_unchecked(k).as_ptr();
                 for c in 0..VEC_H1 {
-                    a1_v[c] = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(c * 16)), s, a1_v[c]);
+                    a1_v[c] = _mm512_fmadd_ps(_mm512_load_ps(rp.add(c * 16)), s, a1_v[c]);
                 }
             }
         }
@@ -2209,7 +2243,7 @@ unsafe fn eval_cf_full_avx512(
                 let d = _mm512_set1_ps(*xdp.add(k));
                 let rp = CF_V_W1_MINUS_PACK.0.get_unchecked(k).as_ptr();
                 for c in 0..VEC_H1 {
-                    b1_v[c] = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(c * 16)), d, b1_v[c]);
+                    b1_v[c] = _mm512_fmadd_ps(_mm512_load_ps(rp.add(c * 16)), d, b1_v[c]);
                 }
             }
         }
@@ -2241,7 +2275,7 @@ unsafe fn eval_cf_full_avx512(
         let mut a2_v = [zero256; VEC_H2];
         let b2_ptr = CF_V_B2_PACK.0.as_ptr();
         for c in 0..VEC_H2 {
-            a2_v[c] = _mm256_loadu_ps(b2_ptr.add(c * 8));
+            a2_v[c] = _mm256_load_ps(b2_ptr.add(c * 8));
         }
         while hs_mask != 0 {
             let h = hs_mask.trailing_zeros() as usize;
@@ -2249,7 +2283,7 @@ unsafe fn eval_cf_full_avx512(
             let s = _mm256_set1_ps(*hsp.add(h));
             let rp = CF_V_W2_PLUS_PACK.0.get_unchecked(h).as_ptr();
             for c in 0..VEC_H2 {
-                a2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), s, a2_v[c]);
+                a2_v[c] = _mm256_fmadd_ps(_mm256_load_ps(rp.add(c * 8)), s, a2_v[c]);
             }
         }
         let mut b2_v = [zero256; VEC_H2];
@@ -2259,7 +2293,7 @@ unsafe fn eval_cf_full_avx512(
             let d = _mm256_set1_ps(*hdp.add(h));
             let rp = CF_V_W2_MINUS_PACK.0.get_unchecked(h).as_ptr();
             for c in 0..VEC_H2 {
-                b2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), d, b2_v[c]);
+                b2_v[c] = _mm256_fmadd_ps(_mm256_load_ps(rp.add(c * 8)), d, b2_v[c]);
             }
         }
         let mut acc = zero256;
@@ -2269,7 +2303,7 @@ unsafe fn eval_cf_full_avx512(
                 _mm256_max_ps(_mm256_add_ps(a2_v[c], b2_v[c]), zero256),
                 _mm256_max_ps(_mm256_sub_ps(a2_v[c], b2_v[c]), zero256),
             );
-            acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo_ptr.add(c * 8)), d, acc);
+            acc = _mm256_fmadd_ps(_mm256_load_ps(wo_ptr.add(c * 8)), d, acc);
         }
         let zl_lo = _mm512_castps512_ps256(z_lin_v);
         let zl_hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(z_lin_v)));
@@ -2285,13 +2319,14 @@ unsafe fn eval_cf_full_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,bmi1")]
 unsafe fn eval_cf_full_avx2(
     x0: &[f32; CF_VALUE_SIDE_DIM],
     x1: &[f32; CF_VALUE_SIDE_DIM],
 ) -> f32 {
     use core::arch::x86_64::*;
     use core::mem::MaybeUninit;
+    const _: () = assert!(CF_V_LIVE_H1_PAD % 8 == 0 && CF_VALUE_H2 % 8 == 0);
     const VEC_H1: usize = CF_V_LIVE_H1_PAD / 8;
     const VEC_H2: usize = CF_VALUE_H2 / 8;
     unsafe {
@@ -2332,7 +2367,7 @@ unsafe fn eval_cf_full_avx2(
         let mut a1_v = [zero; VEC_H1];
         let b1_ptr = CF_V_B1_PACK.0.as_ptr();
         for c in 0..VEC_H1 {
-            a1_v[c] = _mm256_loadu_ps(b1_ptr.add(c * 8));
+            a1_v[c] = _mm256_load_ps(b1_ptr.add(c * 8));
         }
         for g in 0..3usize {
             let base = g * 64;
@@ -2343,16 +2378,10 @@ unsafe fn eval_cf_full_avx2(
                 let s = _mm256_set1_ps(*xsp.add(k));
                 let rp = CF_V_W1_PLUS_PACK.0.get_unchecked(k).as_ptr();
                 for c in 0..VEC_H1 {
-                    a1_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), s, a1_v[c]);
+                    a1_v[c] = _mm256_fmadd_ps(_mm256_load_ps(rp.add(c * 8)), s, a1_v[c]);
                 }
             }
         }
-        let mut a1_buf = MaybeUninit::<[f32; CF_V_LIVE_H1_PAD]>::uninit();
-        let a1p = a1_buf.as_mut_ptr() as *mut f32;
-        for c in 0..VEC_H1 {
-            _mm256_storeu_ps(a1p.add(c * 8), a1_v[c]);
-        }
-
         let mut b1_v = [zero; VEC_H1];
         for g in 0..3usize {
             let base = g * 64;
@@ -2363,7 +2392,7 @@ unsafe fn eval_cf_full_avx2(
                 let d = _mm256_set1_ps(*xdp.add(k));
                 let rp = CF_V_W1_MINUS_PACK.0.get_unchecked(k).as_ptr();
                 for c in 0..VEC_H1 {
-                    b1_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), d, b1_v[c]);
+                    b1_v[c] = _mm256_fmadd_ps(_mm256_load_ps(rp.add(c * 8)), d, b1_v[c]);
                 }
             }
         }
@@ -2374,7 +2403,7 @@ unsafe fn eval_cf_full_avx2(
         let mut hs_mask = 0u64;
         let mut hd_mask = 0u64;
         for c in 0..VEC_H1 {
-            let a = _mm256_loadu_ps(a1p.add(c * 8));
+            let a = a1_v[c];
             let b = b1_v[c];
             let h0 = _mm256_max_ps(_mm256_add_ps(a, b), zero);
             let h1 = _mm256_max_ps(_mm256_sub_ps(a, b), zero);
@@ -2398,7 +2427,7 @@ unsafe fn eval_cf_full_avx2(
         let mut a2_v = [zero; VEC_H2];
         let b2_ptr = CF_V_B2_PACK.0.as_ptr();
         for c in 0..VEC_H2 {
-            a2_v[c] = _mm256_loadu_ps(b2_ptr.add(c * 8));
+            a2_v[c] = _mm256_load_ps(b2_ptr.add(c * 8));
         }
         while hs_mask != 0 {
             let h = hs_mask.trailing_zeros() as usize;
@@ -2406,7 +2435,7 @@ unsafe fn eval_cf_full_avx2(
             let s = _mm256_set1_ps(*hsp.add(h));
             let rp = CF_V_W2_PLUS_PACK.0.get_unchecked(h).as_ptr();
             for c in 0..VEC_H2 {
-                a2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), s, a2_v[c]);
+                a2_v[c] = _mm256_fmadd_ps(_mm256_load_ps(rp.add(c * 8)), s, a2_v[c]);
             }
         }
         let mut b2_v = [zero; VEC_H2];
@@ -2416,7 +2445,7 @@ unsafe fn eval_cf_full_avx2(
             let d = _mm256_set1_ps(*hdp.add(h));
             let rp = CF_V_W2_MINUS_PACK.0.get_unchecked(h).as_ptr();
             for c in 0..VEC_H2 {
-                b2_v[c] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(c * 8)), d, b2_v[c]);
+                b2_v[c] = _mm256_fmadd_ps(_mm256_load_ps(rp.add(c * 8)), d, b2_v[c]);
             }
         }
         let mut acc = zero;
@@ -2426,7 +2455,7 @@ unsafe fn eval_cf_full_avx2(
                 _mm256_max_ps(_mm256_add_ps(a2_v[c], b2_v[c]), zero),
                 _mm256_max_ps(_mm256_sub_ps(a2_v[c], b2_v[c]), zero),
             );
-            acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo_ptr.add(c * 8)), d, acc);
+            acc = _mm256_fmadd_ps(_mm256_load_ps(wo_ptr.add(c * 8)), d, acc);
         }
         let tot = _mm256_add_ps(z_lin_v, acc);
         let hi = _mm256_extractf128_ps::<1>(tot);
@@ -2876,7 +2905,9 @@ pub fn eval_cf_v8_static(
         }
         return eval_physics_detailed_with_lut(st, info, [0b111; 2], false, phys_lut).value;
     }
-    let (x0, x1) = extract_cf_v8_features(st, info, lut);
+    let mut x0 = [0.0f32; CF_VALUE_SIDE_DIM];
+    let mut x1 = [0.0f32; CF_VALUE_SIDE_DIM];
+    extract_cf_v8_features_into(st, info, lut, &mut x0, &mut x1);
     let z = eval_cf_v8_logit_from_features(&x0, &x1) + eval_cf_v8_perish_patch(st, info, &x0, &x1);
     let z64 = (z as f64).clamp(-20.0, 20.0);
     let v_base = 1.0 / (1.0 + (-z64).exp());

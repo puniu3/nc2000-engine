@@ -234,9 +234,9 @@ impl CastleBrainFactory for Gen2CastleBrainFactory {
         rematch: Option<&RematchHistory>,
     ) -> Box<dyn CastleBrain> {
         let cfg = IsDuctConfig {
-            iterations: 340_000,
+            iterations: 1_000_000,
             ucb_c: 0.40,
-            max_tt_nodes: 262_144,
+            max_tt_nodes: 524_288,
             leaf_kind: LeafKind::CfV8,
             hp_buckets: 16,
             use_interior_puct: true,
@@ -260,9 +260,9 @@ impl CastleBrainFactory for Gen2CastleBrainFactory {
         bot.set_exact_hp_feed(true);
         bot.set_preview_config(Some(PreviewConfig {
             leaf_kind: LeafKind::CfV8,
-            k_worlds: 6,
-            stage2_iters: 2_400,
-            stage2_top_k: 16,
+            k_worlds: 8,
+            stage2_iters: 4_000,
+            stage2_top_k: 18,
             do_guard_rounds: 2,
             ..PreviewConfig::default()
         }));

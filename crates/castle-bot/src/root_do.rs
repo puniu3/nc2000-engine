@@ -12,10 +12,260 @@
 //!   iteration, mixed strategy, and sampled choice.
 
 use gen2_castle_engine::Action;
+use serde::{Deserialize, Serialize};
 
 use crate::bayesian_lp::{solve_bayesian_game, WorldPayoff};
 use crate::endgame_root::EndgameRegime;
 use crate::nash::MAX_MAT;
+
+/// Per-shard world assignment for wave-synchronous parallel `SteppedRootDo` (native & WASM).
+/// Keeps every world with `w_k <= 1.25 / W` unsplit as one full-depth single tree, splitting
+/// only dominant worlds (or when `K < W`) so all `W` cores stay load-balanced.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorldShardPlan {
+    pub shard_idx: usize,
+    /// Global world indices (`0..K`) owned by this shard.
+    pub worlds: Vec<usize>,
+    /// Normalized cumulative distribution over `worlds`.
+    pub local_cdf: Vec<f64>,
+    /// Total root probability mass assigned to this shard (`sum_s weight == 1.0`).
+    pub weight: f64,
+}
+
+/// Partition `K` worlds with weights `world_weights` into `W` balanced shards.
+pub fn build_world_shards(world_weights: &[f64], n_workers: usize) -> Vec<WorldShardPlan> {
+    let k_cnt = world_weights.len().max(1);
+    let w_cnt = n_workers.clamp(1, 32);
+    let mut norm_w = Vec::with_capacity(k_cnt);
+    let mut sum_w = 0.0f64;
+    for k in 0..k_cnt {
+        let wk = world_weights.get(k).copied().unwrap_or(1.0).max(0.0);
+        norm_w.push(wk);
+        sum_w += wk;
+    }
+    if sum_w > 0.0 {
+        for wk in &mut norm_w {
+            *wk /= sum_w;
+        }
+    } else {
+        norm_w.fill(1.0 / (k_cnt as f64));
+    }
+
+    if w_cnt == 1 {
+        let mut cdf = Vec::with_capacity(k_cnt);
+        let mut acc = 0.0;
+        for &wk in &norm_w {
+            acc += wk;
+            cdf.push(acc);
+        }
+        if let Some(last) = cdf.last_mut() {
+            *last = 1.0;
+        }
+        return vec![WorldShardPlan {
+            shard_idx: 0,
+            worlds: (0..k_cnt).collect(),
+            local_cdf: cdf,
+            weight: 1.0,
+        }];
+    }
+
+    // Split any dominant world `w_k > 1.25 / W`, keeping all non-dominant worlds 100% unsplit.
+    let mut pieces: Vec<(usize, f64)> = Vec::with_capacity(k_cnt + w_cnt);
+    for (k, &wk) in norm_w.iter().enumerate() {
+        if wk <= 0.0 {
+            continue;
+        }
+        let splits = if wk * (w_cnt as f64) > 1.25 {
+            (wk * (w_cnt as f64)).ceil() as usize
+        } else {
+            1
+        };
+        let sub_w = wk / (splits as f64);
+        for _ in 0..splits {
+            pieces.push((k, sub_w));
+        }
+    }
+    if pieces.is_empty() {
+        pieces.push((0, 1.0));
+    }
+    // If `K < W`, split the heaviest piece iteratively so every core receives work.
+    while pieces.len() < w_cnt {
+        let mut best_i = 0usize;
+        let mut best_w = pieces[0].1;
+        for (i, &(_, pw)) in pieces.iter().enumerate().skip(1) {
+            if pw > best_w {
+                best_w = pw;
+                best_i = i;
+            }
+        }
+        let (k, pw) = pieces[best_i];
+        pieces[best_i].1 = pw * 0.5;
+        pieces.push((k, pw * 0.5));
+    }
+
+    // LPT greedy bin-packing onto `w_cnt` shards.
+    pieces.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut shard_lists: Vec<Vec<(usize, f64)>> = vec![Vec::new(); w_cnt];
+    let mut shard_sums: Vec<f64> = vec![0.0; w_cnt];
+    for (k, pw) in pieces {
+        let mut best_s = 0usize;
+        let mut best_sum = shard_sums[0];
+        for s in 1..w_cnt {
+            if shard_sums[s] < best_sum {
+                best_sum = shard_sums[s];
+                best_s = s;
+            }
+        }
+        // Merge duplicate `k` within the same shard if it ever occurs.
+        if let Some(existing) = shard_lists[best_s].iter_mut().find(|e| e.0 == k) {
+            existing.1 += pw;
+        } else {
+            shard_lists[best_s].push((k, pw));
+        }
+        shard_sums[best_s] += pw;
+    }
+
+    let mut plans = Vec::with_capacity(w_cnt);
+    for (s, mut list) in shard_lists.into_iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        list.sort_by_key(|&(k, _)| k);
+        let sw: f64 = list.iter().map(|&(_, w)| w).sum();
+        let inv = if sw > 0.0 { 1.0 / sw } else { 1.0 / (list.len() as f64) };
+        let mut worlds = Vec::with_capacity(list.len());
+        let mut cdf = Vec::with_capacity(list.len());
+        let mut acc = 0.0;
+        for (k, pw) in list {
+            worlds.push(k);
+            acc += pw * inv;
+            cdf.push(acc);
+        }
+        if let Some(last) = cdf.last_mut() {
+            *last = 1.0;
+        }
+        plans.push(WorldShardPlan {
+            shard_idx: plans.len(),
+            worlds,
+            local_cdf: cdf,
+            weight: sw,
+        });
+        let _ = s;
+    }
+    plans
+}
+
+/// Exact deterministic largest-remainder apportionment of `total_n` simulations across `shards`.
+pub fn apportion_wave_iters(total_n: u32, shards: &[WorldShardPlan]) -> Vec<u32> {
+    let m = shards.len();
+    if m == 0 || total_n == 0 {
+        return vec![0; m];
+    }
+    let tot_f = f64::from(total_n);
+    let mut counts = vec![0u32; m];
+    let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(m);
+    let mut assigned = 0u32;
+    for (i, sh) in shards.iter().enumerate() {
+        let exact = tot_f * sh.weight;
+        let fl = exact.floor() as u32;
+        counts[i] = fl;
+        assigned += fl;
+        fracs.push((i, exact - f64::from(fl)));
+    }
+    let rem = total_n.saturating_sub(assigned) as usize;
+    if rem > 0 {
+        fracs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for &(idx, _) in fracs.iter().take(rem) {
+            counts[idx] += 1;
+        }
+    }
+    counts
+}
+
+/// Phase-specific wave command emitted by `SteppedRootDo::next_wave_cmd` for parallel execution.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RootDoWaveCmd {
+    Standard {
+        n_sims: u32,
+    },
+    OppBr {
+        n_sims: u32,
+        phase_seq: u32,
+        pos_entries: Vec<(usize, f64)>,
+        init_n_op: Vec<Vec<u32>>,
+        init_w_op: Vec<Vec<f64>>,
+        init_n_pair: Vec<Vec<Vec<u32>>>,
+        init_w_pair: Vec<Vec<Vec<f64>>>,
+        init_n_tot: Vec<u32>,
+    },
+    Polish {
+        n_sims: u32,
+        phase_seq: u32,
+        active_a: Vec<usize>,
+        active_b: Vec<Vec<usize>>,
+        init_cell_n: Vec<Vec<u32>>,
+    },
+    OwnBr {
+        n_sims: u32,
+        phase_seq: u32,
+        elig_idxs: Vec<usize>,
+        active_b: Vec<Vec<usize>>,
+        opp_marginals: Vec<Vec<f64>>,
+        o_n_base: Vec<u32>,
+        o_w_base: Vec<f64>,
+        done_base: u32,
+    },
+}
+
+impl RootDoWaveCmd {
+    #[inline]
+    pub fn total_sims(&self) -> u32 {
+        match *self {
+            Self::Standard { n_sims }
+            | Self::OppBr { n_sims, .. }
+            | Self::Polish { n_sims, .. }
+            | Self::OwnBr { n_sims, .. } => n_sims,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OppBrWorldDelta {
+    pub world_k: usize,
+    pub d_n_op: Vec<u32>,
+    pub d_w_op: Vec<f64>,
+    pub d_n_pair: Vec<Vec<u32>>,
+    pub d_w_pair: Vec<Vec<f64>>,
+    pub d_n_tot: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolishWorldDelta {
+    pub world_k: usize,
+    pub d_cell_n: Vec<u32>,
+    pub d_cell_w: Vec<f64>,
+}
+
+/// Aggregated wave delta consumed by `SteppedRootDo::ingest_wave_delta`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RootDoWaveDelta {
+    Standard {
+        iters_done: u32,
+    },
+    OppBr {
+        iters_done: u32,
+        worlds: Vec<OppBrWorldDelta>,
+    },
+    Polish {
+        iters_done: u32,
+        worlds: Vec<PolishWorldDelta>,
+    },
+    OwnBr {
+        iters_done: u32,
+        d_o_n: Vec<u32>,
+        d_o_w: Vec<f64>,
+    },
+}
 
 /// Configuration for `SteppedRootDo`.
 #[derive(Clone, Copy, Debug)]
@@ -42,7 +292,7 @@ impl RootDoConfig {
     /// `81k` and expands dynamically up to the full `|A|×|B|` game until convergence or `cap`).
     pub fn for_budget(cap: u32) -> Self {
         let cap_eff = cap.max(1);
-        let scale = (f64::from(cap_eff) / 243_000.0).min(4.0);
+        let scale = (f64::from(cap_eff) / 243_000.0).min(8.0);
         let q = |base: f64, lo: u32| ((base * scale).round() as u32).max(lo).min(cap_eff);
         Self {
             phase1a: q(40_500.0, 512),
@@ -511,6 +761,7 @@ pub(crate) struct SteppedRootDo {
     legacy: LegacyAdaptiveBudget,
     ctx: Option<RootDoCtx>,
     phase: RootDoPhase,
+    phase_seq: u32,
     result: Option<RootDoResult>,
 }
 
@@ -521,6 +772,7 @@ impl SteppedRootDo {
             legacy: LegacyAdaptiveBudget::default(),
             ctx: None,
             phase: RootDoPhase::Init,
+            phase_seq: 0,
             result: None,
         }
     }
@@ -543,48 +795,368 @@ impl SteppedRootDo {
         pol
     }
 
-    /// Advance up to `n` iterations, stopping early once certified or `cfg.total_cap` reached.
-    /// 0-ULP invariant to the caller's choice of slice size `n`.
-    pub(crate) fn step(&mut self, oracle: &mut impl RootDoOracle, n: u32) -> u32 {
-        if matches!(self.phase, RootDoPhase::Init) {
-            let m = oracle.actions().len();
-            if m <= 1 {
-                let act = oracle.actions().first().copied().unwrap_or(Action::FIGHT);
-                self.result = Some(RootDoResult {
-                    chosen_idx: 0,
-                    chosen_action: act,
-                    policy: Self::pure_policy(0),
-                    total_iters: oracle.iterations(),
-                    phase_reached: 1,
-                    is_mix: false,
-                    eq_val: 0.5,
-                    pure1_val: 0.5,
-                    pure2_val: 0.5,
-                    support_a: 1,
-                    max_support_b: 1,
-                    policy_support: 1,
-                    do_rounds: 0,
-                    converged: true,
-                });
-                self.phase = RootDoPhase::Done;
-                return oracle.iterations();
-            }
-            if oracle.iterations() > 0 {
+    fn ensure_init(&mut self, oracle: &impl RootDoOracle) {
+        if !matches!(self.phase, RootDoPhase::Init) {
+            return;
+        }
+        let m = oracle.actions().len();
+        if m <= 1 {
+            let act = oracle.actions().first().copied().unwrap_or(Action::FIGHT);
+            self.result = Some(RootDoResult {
+                chosen_idx: 0,
+                chosen_action: act,
+                policy: Self::pure_policy(0),
+                total_iters: oracle.iterations(),
+                phase_reached: 1,
+                is_mix: false,
+                eq_val: 0.5,
+                pure1_val: 0.5,
+                pure2_val: 0.5,
+                support_a: 1,
+                max_support_b: 1,
+                policy_support: 1,
+                do_rounds: 0,
+                converged: true,
+            });
+            self.phase = RootDoPhase::Done;
+            return;
+        }
+        if oracle.iterations() > 0 {
+            self.phase = RootDoPhase::LegacyAdaptive;
+        } else {
+            let single_side = oracle.root_world_replies().is_empty()
+                || oracle.root_world_replies().iter().all(|&r| r <= 1);
+            if single_side {
                 self.phase = RootDoPhase::LegacyAdaptive;
             } else {
-                let single_side = oracle.root_world_replies().is_empty()
-                    || oracle.root_world_replies().iter().all(|&r| r <= 1);
-                if single_side {
-                    self.phase = RootDoPhase::LegacyAdaptive;
-                } else {
-                    let check_at = self.cfg.phase1a.min(self.cfg.adaptive_interval).max(256);
-                    self.phase = RootDoPhase::Phase1a {
-                        check_at,
-                        checked: false,
+                let check_at = self.cfg.phase1a.min(self.cfg.adaptive_interval).max(256);
+                self.phase = RootDoPhase::Phase1a {
+                    check_at,
+                    checked: false,
+                };
+            }
+        }
+    }
+
+    fn finish_legacy_adaptive(&mut self, oracle: &impl RootDoOracle) {
+        let done = oracle.iterations();
+        let visits = oracle.root_visits();
+        let rewards = oracle.root_rewards();
+        let chosen_idx = oracle.endgame_best().map(|(i, _)| i).unwrap_or_else(|| {
+            (0..oracle.actions().len())
+                .max_by(|&a, &b| crate::endgame_root::cmp_visits_then_mean(visits, rewards, a, b))
+                .unwrap_or(0)
+        });
+        let act = oracle.actions()[chosen_idx];
+        let mean = if visits.get(chosen_idx).copied().unwrap_or(0) > 0 {
+            rewards[chosen_idx] / f64::from(visits[chosen_idx])
+        } else {
+            0.5
+        };
+        self.result = Some(RootDoResult {
+            chosen_idx,
+            chosen_action: act,
+            policy: Self::pure_policy(chosen_idx),
+            total_iters: done,
+            phase_reached: 1,
+            is_mix: false,
+            eq_val: mean,
+            pure1_val: mean,
+            pure2_val: mean,
+            support_a: 1,
+            max_support_b: 1,
+            policy_support: 1,
+            do_rounds: 0,
+            converged: true,
+        });
+        self.phase = RootDoPhase::Done;
+    }
+
+    /// Emit the next parallel wave command (`None` once `Done`).
+    /// - `coupled_wave_cap`: max sims per wave for `Standard` / `OwnBr` (worlds couple through `<= 6` own-action stats).
+    /// - `uncoupled_wave_cap`: max sims per wave for `OppBr` / `Polish` (100% independent per world; `u32::MAX` on native!).
+    pub(crate) fn next_wave_cmd(
+        &mut self,
+        oracle: &impl RootDoOracle,
+        coupled_wave_cap: u32,
+        uncoupled_wave_cap: u32,
+    ) -> Option<RootDoWaveCmd> {
+        self.ensure_init(oracle);
+        let c_cap = coupled_wave_cap.max(1);
+        let u_cap = uncoupled_wave_cap.max(1);
+        loop {
+            let cur = oracle.iterations();
+            match &mut self.phase {
+                RootDoPhase::Done | RootDoPhase::Init => return None,
+                RootDoPhase::LegacyAdaptive => {
+                    let interval = self.cfg.adaptive_interval.max(256);
+                    let raw_cap = self.cfg.phase1a.saturating_add(self.cfg.phase2);
+                    let leg_cap = ((raw_cap / interval).max(2).saturating_mul(interval))
+                        .min(self.cfg.total_cap);
+                    if self.legacy.stopped || cur >= leg_cap {
+                        self.finish_legacy_adaptive(oracle);
+                        return None;
+                    }
+                    let next_ckpt = leg_cap.min(cur + interval - (cur % interval));
+                    let n_sims = (next_ckpt - cur).min(c_cap);
+                    return Some(RootDoWaveCmd::Standard { n_sims });
+                }
+                RootDoPhase::Phase1a { check_at, checked } => {
+                    let p1a_end = self.cfg.phase1a.min(self.cfg.total_cap);
+                    let next_stop = if !*checked {
+                        p1a_end.min(*check_at)
+                    } else {
+                        p1a_end
                     };
+                    if cur < next_stop {
+                        let n_sims = (next_stop - cur).min(c_cap);
+                        return Some(RootDoWaveCmd::Standard { n_sims });
+                    }
+                    if !*checked && cur >= *check_at {
+                        *checked = true;
+                        let interval = self.cfg.adaptive_interval.max(256);
+                        if cur % interval == 0 {
+                            self.legacy.record(cur, oracle.sole_candidate(), interval);
+                        }
+                    }
+                    if cur >= p1a_end {
+                        self.phase_seq = self.phase_seq.wrapping_add(1);
+                        self.start_phase1b(oracle);
+                        continue;
+                    }
+                }
+                RootDoPhase::Phase1b(state) => {
+                    if state.done >= state.target {
+                        self.phase_seq = self.phase_seq.wrapping_add(1);
+                        self.finish_phase1b(oracle);
+                        continue;
+                    }
+                    let n_sims = (state.target - state.done).min(u_cap);
+                    return Some(RootDoWaveCmd::OppBr {
+                        n_sims,
+                        phase_seq: self.phase_seq,
+                        pos_entries: state.pos_entries.clone(),
+                        init_n_op: state.n_op.clone(),
+                        init_w_op: state.w_op.clone(),
+                        init_n_pair: state.n_pair.clone(),
+                        init_w_pair: state.w_pair.clone(),
+                        init_n_tot: state.n_tot.clone(),
+                    });
+                }
+                RootDoPhase::Phase2(state) => {
+                    if state.done >= state.target {
+                        self.phase_seq = self.phase_seq.wrapping_add(1);
+                        self.finish_phase2(oracle);
+                        continue;
+                    }
+                    let n_sims = (state.target - state.done).min(c_cap);
+                    return Some(RootDoWaveCmd::OwnBr {
+                        n_sims,
+                        phase_seq: self.phase_seq,
+                        elig_idxs: state.elig_idxs.clone(),
+                        active_b: state.active_b.clone(),
+                        opp_marginals: state.opp_marginals.clone(),
+                        o_n_base: state.o_n.clone(),
+                        o_w_base: state.o_w.clone(),
+                        done_base: state.done,
+                    });
+                }
+                RootDoPhase::Phase3a(state) => {
+                    if state.done >= state.target {
+                        self.phase_seq = self.phase_seq.wrapping_add(1);
+                        self.finish_phase3a(oracle);
+                        continue;
+                    }
+                    let n_sims = (state.target - state.done).min(u_cap);
+                    return Some(RootDoWaveCmd::OppBr {
+                        n_sims,
+                        phase_seq: self.phase_seq,
+                        pos_entries: state.pos_entries.clone(),
+                        init_n_op: state.n_op.clone(),
+                        init_w_op: state.w_op.clone(),
+                        init_n_pair: state.n_pair.clone(),
+                        init_w_pair: state.w_pair.clone(),
+                        init_n_tot: state.n_tot.clone(),
+                    });
+                }
+                RootDoPhase::LoopPolish { done, target } => {
+                    if *done >= *target {
+                        self.phase_seq = self.phase_seq.wrapping_add(1);
+                        self.finish_polish_and_solve(oracle);
+                        continue;
+                    }
+                    let ctx = self.ctx.as_ref().unwrap();
+                    let n_sims = (*target - *done).min(u_cap);
+                    return Some(RootDoWaveCmd::Polish {
+                        n_sims,
+                        phase_seq: self.phase_seq,
+                        active_a: ctx.active_a.clone(),
+                        active_b: ctx.active_b.clone(),
+                        init_cell_n: ctx.cell_n.clone(),
+                    });
+                }
+                RootDoPhase::LoopOppBr { state, .. } => {
+                    if state.done >= state.target {
+                        self.phase_seq = self.phase_seq.wrapping_add(1);
+                        self.finish_loop_opp_br(oracle);
+                        continue;
+                    }
+                    let n_sims = (state.target - state.done).min(u_cap);
+                    return Some(RootDoWaveCmd::OppBr {
+                        n_sims,
+                        phase_seq: self.phase_seq,
+                        pos_entries: state.pos_entries.clone(),
+                        init_n_op: state.n_op.clone(),
+                        init_w_op: state.w_op.clone(),
+                        init_n_pair: state.n_pair.clone(),
+                        init_w_pair: state.w_pair.clone(),
+                        init_n_tot: state.n_tot.clone(),
+                    });
+                }
+                RootDoPhase::LoopOwnBr(state) => {
+                    if state.done >= state.target {
+                        self.phase_seq = self.phase_seq.wrapping_add(1);
+                        self.finish_loop_own_br(oracle);
+                        continue;
+                    }
+                    let n_sims = (state.target - state.done).min(c_cap);
+                    return Some(RootDoWaveCmd::OwnBr {
+                        n_sims,
+                        phase_seq: self.phase_seq,
+                        elig_idxs: state.elig_idxs.clone(),
+                        active_b: state.active_b.clone(),
+                        opp_marginals: state.opp_marginals.clone(),
+                        o_n_base: state.o_n.clone(),
+                        o_w_base: state.o_w.clone(),
+                        done_base: state.done,
+                    });
                 }
             }
         }
+    }
+
+    /// Ingest an aggregated wave delta (after caller has updated `oracle` with `Standard`/iters).
+    pub(crate) fn ingest_wave_delta(
+        &mut self,
+        oracle: &impl RootDoOracle,
+        delta: &RootDoWaveDelta,
+    ) {
+        let cur = oracle.iterations();
+        match (&mut self.phase, delta) {
+            (RootDoPhase::LegacyAdaptive, RootDoWaveDelta::Standard { .. }) => {
+                let interval = self.cfg.adaptive_interval.max(256);
+                let raw_cap = self.cfg.phase1a.saturating_add(self.cfg.phase2);
+                let leg_cap = ((raw_cap / interval).max(2).saturating_mul(interval))
+                    .min(self.cfg.total_cap);
+                if cur < leg_cap && cur % interval == 0 {
+                    self.legacy.record(cur, oracle.sole_candidate(), interval);
+                }
+                if self.legacy.stopped || cur >= leg_cap {
+                    self.finish_legacy_adaptive(oracle);
+                }
+            }
+            (RootDoPhase::Phase1a { check_at, checked }, RootDoWaveDelta::Standard { .. }) => {
+                if !*checked && cur >= *check_at {
+                    *checked = true;
+                    let interval = self.cfg.adaptive_interval.max(256);
+                    if cur % interval == 0 {
+                        self.legacy.record(cur, oracle.sole_candidate(), interval);
+                    }
+                }
+                let p1a_end = self.cfg.phase1a.min(self.cfg.total_cap);
+                if cur >= p1a_end {
+                    self.phase_seq = self.phase_seq.wrapping_add(1);
+                    self.start_phase1b(oracle);
+                }
+            }
+            (
+                RootDoPhase::Phase1b(state)
+                | RootDoPhase::Phase3a(state)
+                | RootDoPhase::LoopOppBr { state, .. },
+                RootDoWaveDelta::OppBr { iters_done, worlds },
+            ) => {
+                for wd in worlds {
+                    let k = wd.world_k;
+                    if k >= state.n_worlds {
+                        continue;
+                    }
+                    let m = state.n_op[k].len().min(wd.d_n_op.len());
+                    for j in 0..m {
+                        state.n_op[k][j] = state.n_op[k][j].saturating_add(wd.d_n_op[j]);
+                        state.w_op[k][j] += wd.d_w_op[j];
+                        let kp = state.n_pair[k][j].len().min(wd.d_n_pair[j].len());
+                        for p in 0..kp {
+                            state.n_pair[k][j][p] =
+                                state.n_pair[k][j][p].saturating_add(wd.d_n_pair[j][p]);
+                            state.w_pair[k][j][p] += wd.d_w_pair[j][p];
+                        }
+                    }
+                    state.n_tot[k] = state.n_tot[k].saturating_add(wd.d_n_tot);
+                }
+                state.done = state.done.saturating_add(*iters_done);
+                if state.done >= state.target {
+                    self.phase_seq = self.phase_seq.wrapping_add(1);
+                    match self.phase {
+                        RootDoPhase::Phase1b(_) => self.finish_phase1b(oracle),
+                        RootDoPhase::Phase3a(_) => self.finish_phase3a(oracle),
+                        RootDoPhase::LoopOppBr { .. } => self.finish_loop_opp_br(oracle),
+                        _ => {}
+                    }
+                }
+            }
+            (
+                RootDoPhase::LoopPolish { done, target },
+                RootDoWaveDelta::Polish { iters_done, worlds },
+            ) => {
+                let ctx = self.ctx.as_mut().unwrap();
+                for wd in worlds {
+                    let k = wd.world_k;
+                    if k >= ctx.n_worlds {
+                        continue;
+                    }
+                    let len = ctx.cell_n[k].len().min(wd.d_cell_n.len());
+                    for idx in 0..len {
+                        ctx.cell_n[k][idx] = ctx.cell_n[k][idx].saturating_add(wd.d_cell_n[idx]);
+                        ctx.cell_w[k][idx] += wd.d_cell_w[idx];
+                    }
+                }
+                *done = done.saturating_add(*iters_done);
+                if *done >= *target {
+                    self.phase_seq = self.phase_seq.wrapping_add(1);
+                    self.finish_polish_and_solve(oracle);
+                }
+            }
+            (
+                RootDoPhase::Phase2(state) | RootDoPhase::LoopOwnBr(state),
+                RootDoWaveDelta::OwnBr {
+                    iters_done,
+                    d_o_n,
+                    d_o_w,
+                },
+            ) => {
+                let len = state.o_n.len().min(d_o_n.len());
+                for kk in 0..len {
+                    state.o_n[kk] = state.o_n[kk].saturating_add(d_o_n[kk]);
+                    state.o_w[kk] += d_o_w[kk];
+                }
+                state.done = state.done.saturating_add(*iters_done);
+                if state.done >= state.target {
+                    self.phase_seq = self.phase_seq.wrapping_add(1);
+                    match self.phase {
+                        RootDoPhase::Phase2(_) => self.finish_phase2(oracle),
+                        RootDoPhase::LoopOwnBr(_) => self.finish_loop_own_br(oracle),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Advance up to `n` iterations, stopping early once certified or `cfg.total_cap` reached.
+    /// 0-ULP invariant to the caller's choice of slice size `n`.
+    pub(crate) fn step(&mut self, oracle: &mut impl RootDoOracle, n: u32) -> u32 {
+        self.ensure_init(oracle);
 
         if matches!(self.phase, RootDoPhase::Done) {
             return oracle.iterations();

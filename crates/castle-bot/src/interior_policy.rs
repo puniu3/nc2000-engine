@@ -270,9 +270,18 @@ impl RichScratch {
                     }
                 }
                 let is_active = sl == act_sl;
-                let item_unchanged = phys_lut.is_some_and(|l| l.orig_item[s][sl] == cur_item);
-                let att_lut_ok = item_unchanged && (!is_active || (!s_focus && !s_dcurl));
-                let def_lut_ok = item_unchanged && (!is_active || (!s_foresight && !s_min));
+                let att_item_ok = phys_lut.is_some_and(|l| {
+                    l.orig_item[s][sl] == cur_item
+                        || (!l.orig_item_affects_att[s][sl]
+                            && !crate::physics::item_affects_phys_att(cur_item))
+                });
+                let def_item_ok = phys_lut.is_some_and(|l| {
+                    l.orig_item[s][sl] == cur_item
+                        || (!l.orig_item_affects_def[s][sl]
+                            && !crate::physics::item_affects_phys_def(cur_item))
+                });
+                let att_lut_ok = att_item_ok && (!is_active || (!s_focus && !s_dcurl));
+                let def_lut_ok = def_item_ok && (!is_active || (!s_foresight && !s_min));
                 meta[s][sl] = RichMonMeta {
                     item_kind,
                     hp_f,

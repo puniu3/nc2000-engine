@@ -20,10 +20,12 @@ use std::sync::Arc;
 use gen2_castle_engine::dex_data::ITEM_NONE;
 use gen2_castle_engine::state::NEUTRAL_BOOSTS_TC;
 use gen2_castle_engine::{init_battle, BattleRng, BattleState, BattleStatic, FastRng, MonStatic};
+use serde::{Deserialize, Serialize};
 
 use crate::belief::{compute_opponent_belief, BeliefEvalConfig, BeliefPool};
 use crate::belief_dag::LeafKind;
-use crate::is_duct::{search_open_is_duct, IsDuctConfig};
+use crate::cf_v8::CfV8WorldLut;
+use crate::is_duct::{search_open_is_duct_with_luts, IsDuctConfig};
 use crate::leaf_net::{
     eval_vnet_static_with_weights_lut_phys, eval_vnet_with_weights_lut, get_global_vnet_alt_arc,
     get_global_vnet_arc, VnetWeights, VnetWorldLut,
@@ -105,9 +107,10 @@ pub fn legal_preview_configs(roster: &[MonStatic; 6]) -> Vec<PreviewPick> {
 }
 
 /// Exact `0-ULP` `6×6` preview lookup table backed by 4 disjoint `3×3` `VnetWorldLut` blocks
-/// plus precomputed 36-lead-pair Turn-0 combat terms (`(race, dps, eot)`).
+/// plus precomputed 36-lead-pair Turn-0 combat terms (`(race, dps, eot)`) and `CfV8WorldLut` blocks.
 pub struct PreviewLut6x6 {
     blocks: [[VnetWorldLut; 2]; 2],
+    cf_blocks: Box<[[CfV8WorldLut; 2]; 2]>,
     /// Clean Turn-0 per-mon intrinsic scores (`phys_lut.full_mon_val_clean`) indexed by `[side][roster_slot]`.
     mon_val_clean: [[f64; 6]; 2],
     /// Clean Turn-0 `(race_margin, dps_diff, eot_diff)` for all `6 × 6` lead pairs (0-ULP exact!).
@@ -123,13 +126,20 @@ impl PreviewLut6x6 {
             let t0 = [own[b0 * 3], own[b0 * 3 + 1], own[b0 * 3 + 2]];
             let t1 = [opp[b1 * 3], opp[b1 * 3 + 1], opp[b1 * 3 + 2]];
             let info = BattleStatic::new(t0, t1);
-            if let Some(w) = weights {
+            let vnet = if let Some(w) = weights {
                 VnetWorldLut::new_with_weights(&info, w)
             } else {
                 VnetWorldLut::new(&info)
-            }
+            };
+            let cf = CfV8WorldLut::new(&info);
+            (vnet, cf)
         };
-        let blocks = [[mk(0, 0), mk(0, 1)], [mk(1, 0), mk(1, 1)]];
+        let (v00, c00) = mk(0, 0);
+        let (v01, c01) = mk(0, 1);
+        let (v10, c10) = mk(1, 0);
+        let (v11, c11) = mk(1, 1);
+        let blocks = [[v00, v01], [v10, v11]];
+        let cf_blocks = Box::new([[c00, c01], [c10, c11]]);
 
         let mut mon_val_clean = [[0.0f64; 6]; 2];
         for r in 0..6 {
@@ -167,6 +177,7 @@ impl PreviewLut6x6 {
 
         Self {
             blocks,
+            cf_blocks,
             mon_val_clean,
             lead_combat,
             v105_preview,
@@ -345,6 +356,45 @@ impl PreviewLut6x6 {
     pub fn slice(&self, p0: [usize; 3], p1: [usize; 3]) -> VnetWorldLut {
         let mut out = self.blocks[0][0].clone();
         self.slice_full_into(p0, p1, &mut out);
+        out
+    }
+
+    /// Slice a `3v3` `(p0, p1)` sub-matchup into an exact `0-ULP` `CfV8WorldLut` (~40 ns, zero damage recalc).
+    #[inline]
+    pub fn slice_cf(&self, p0: [usize; 3], p1: [usize; 3]) -> CfV8WorldLut {
+        let mut out = self.cf_blocks[0][0];
+        for sl in 0..3 {
+            let r0 = p0[sl];
+            let mut m0 = self.cf_blocks[r0 / 3][0].mons[0][r0 % 3];
+            m0.orig_item_src = if m0.orig_item_src != 0 {
+                (sl + 1) as u8
+            } else {
+                0
+            };
+            out.mons[0][sl] = m0;
+
+            let r1 = p1[sl];
+            let mut m1 = self.cf_blocks[0][r1 / 3].mons[1][r1 % 3];
+            m1.orig_item_src = if m1.orig_item_src != 0 {
+                (3 + sl + 1) as u8
+            } else {
+                0
+            };
+            out.mons[1][sl] = m1;
+        }
+        for i in 0..3 {
+            let r0 = p0[i];
+            let b0 = r0 / 3;
+            let s0 = r0 % 3;
+            for j in 0..3 {
+                let r1 = p1[j];
+                let b1 = r1 / 3;
+                let s1 = r1 % 3;
+                let blk = &self.cf_blocks[b0][b1];
+                out.pairs[0][i][j] = blk.pairs[0][s0][s1];
+                out.pairs[1][j][i] = blk.pairs[1][s1][s0];
+            }
+        }
         out
     }
 }
@@ -1282,30 +1332,61 @@ fn solve_bayesian_preview_rm(
     }
 }
 
-/// Evaluate one `(own_pick, opp_pick)` cell per opponent 6-mon world with `IS-DUCT`.
-fn eval_stage2_cell_worlds(
+/// Evaluate a single `(own_pick, opp_pick, world_idx)` cell using pre-sliced `0-ULP` `PreviewLut6x6`.
+#[allow(clippy::too_many_arguments)]
+fn eval_stage2_cell_world_with_lut(
+    own_roster: &[MonStatic; 6],
+    opp_r: &[MonStatic; 6],
+    plut: &PreviewLut6x6,
+    w_idx: usize,
+    p0: [usize; 3],
+    p1: [usize; 3],
+    duct_cfg: &IsDuctConfig,
+    cell_seed: u64,
+) -> f64 {
+    let t0 = [own_roster[p0[0]], own_roster[p0[1]], own_roster[p0[2]]];
+    let t1 = [opp_r[p1[0]], opp_r[p1[1]], opp_r[p1[2]]];
+    let info = BattleStatic::new(t0, t1);
+    let mut init_rng =
+        FastRng::new(cell_seed ^ (w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let st = init_battle(&info, &mut init_rng);
+    let (pre_cf, pre_vnet, pre_phys) = match duct_cfg.leaf_kind {
+        LeafKind::CfV8 => {
+            let cf = plut.slice_cf(p0, p1);
+            let vl = plut.slice(p0, p1);
+            (Some(cf), Some(vl), None)
+        }
+        LeafKind::Vnet | LeafKind::VnetAlt => (None, Some(plut.slice(p0, p1)), None),
+        _ => (None, None, Some(plut.slice(p0, p1).phys_lut)),
+    };
+    let res = search_open_is_duct_with_luts(
+        &st,
+        &info,
+        0,
+        duct_cfg,
+        cell_seed ^ ((w_idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+        pre_cf,
+        pre_vnet,
+        pre_phys,
+    );
+    res.value.clamp(0.0, 1.0)
+}
+
+/// Evaluate one `(own_pick, opp_pick)` cell across all opponent worlds using pre-sliced `PreviewLut6x6`.
+fn eval_stage2_cell_worlds_with_luts(
     own_roster: &[MonStatic; 6],
     opp_worlds: &[([MonStatic; 6], f64)],
+    pluts: &[PreviewLut6x6],
     p0: [usize; 3],
     p1: [usize; 3],
     duct_cfg: &IsDuctConfig,
     cell_seed: u64,
 ) -> Vec<f64> {
-    let t0 = [own_roster[p0[0]], own_roster[p0[1]], own_roster[p0[2]]];
     let mut out = Vec::with_capacity(opp_worlds.len());
     for (k, (opp_r, _)) in opp_worlds.iter().enumerate() {
-        let t1 = [opp_r[p1[0]], opp_r[p1[1]], opp_r[p1[2]]];
-        let info = BattleStatic::new(t0, t1);
-        let mut init_rng = FastRng::new(cell_seed ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let st = init_battle(&info, &mut init_rng);
-        let res = search_open_is_duct(
-            &st,
-            &info,
-            0,
-            duct_cfg,
-            cell_seed ^ ((k as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
-        );
-        out.push(res.value.clamp(0.0, 1.0));
+        out.push(eval_stage2_cell_world_with_lut(
+            own_roster, opp_r, &pluts[k], k, p0, p1, duct_cfg, cell_seed,
+        ));
     }
     out
 }
@@ -1397,33 +1478,48 @@ pub fn solve_preview(
         LeafKind::VnetAlt => get_global_vnet_alt_arc(),
         _ => None,
     };
-    let vnet_ref = vnet_w.as_deref();
 
-    // Stage 1: Exact `0-ULP` zero-alloc `PreviewLut6x6` per-world `m × n` matrices
-    let mut mats = vec![vec![0.0f64; m * n]; nw];
-    for (w_idx, (opp_r, _)) in opp_worlds.iter().enumerate() {
-        let plut = PreviewLut6x6::build(own_roster, opp_r, vnet_ref);
-        let mut lut_buf = plut.alloc_scratch_lut();
-        let mat_w = &mut mats[w_idx];
-        for i in 0..m {
-            let p0 = own_configs[i].picked;
-            plut.slice_side0_into(p0, true, &mut lut_buf);
-            for j in 0..n {
-                let p1 = opp_configs[j].picked;
-                mat_w[i * n + j] = eval_stage1_cell_reuse(
-                    own_roster,
-                    opp_r,
-                    p0,
-                    p1,
-                    &plut,
-                    &mut lut_buf,
-                    true,
-                    cfg.leaf_kind,
-                    vnet_ref,
-                );
+    // Stage 1: Exact `0-ULP` zero-alloc `PreviewLut6x6` per-world `m × n` matrices (parallel across worlds)
+    let n_th_s1 = threads::current_threads();
+    let s1_jobs: Vec<[MonStatic; 6]> = opp_worlds.iter().map(|&(opp_r, _)| opp_r).collect();
+    let own_r_s1 = *own_roster;
+    let own_cfgs_s1 = own_configs.clone();
+    let opp_cfgs_s1 = opp_configs.clone();
+    let leaf_kind_s1 = cfg.leaf_kind;
+    let vnet_w_s1 = vnet_w.clone();
+    let s1_out: Vec<(PreviewLut6x6, Vec<f64>)> =
+        threads::run_parallel_ordered(n_th_s1, s1_jobs, move |opp_r| {
+            let vref = vnet_w_s1.as_deref();
+            let plut = PreviewLut6x6::build(&own_r_s1, &opp_r, vref);
+            let mut lut_buf = plut.alloc_scratch_lut();
+            let mut mat_w = vec![0.0f64; m * n];
+            for i in 0..m {
+                let p0 = own_cfgs_s1[i].picked;
+                plut.slice_side0_into(p0, true, &mut lut_buf);
+                for j in 0..n {
+                    let p1 = opp_cfgs_s1[j].picked;
+                    mat_w[i * n + j] = eval_stage1_cell_reuse(
+                        &own_r_s1,
+                        &opp_r,
+                        p0,
+                        p1,
+                        &plut,
+                        &mut lut_buf,
+                        true,
+                        leaf_kind_s1,
+                        vref,
+                    );
+                }
             }
-        }
+            (plut, mat_w)
+        });
+    let mut pluts_vec = Vec::with_capacity(nw);
+    let mut mats = Vec::with_capacity(nw);
+    for (plut, mat_w) in s1_out {
+        pluts_vec.push(plut);
+        mats.push(mat_w);
     }
+    let pluts_arc = Arc::new(pluts_vec);
 
     let s1_sol = solve_bayesian_preview_rm(m, n, &world_weights, &mats, 400);
     let s1_mats = mats.clone();
@@ -1454,34 +1550,54 @@ pub fn solve_preview(
                          mats_ref: &mut [Vec<f64>],
                          ev_ref: &mut [u32]|
          -> u64 {
-            let todo: Vec<(usize, usize, [usize; 3], [usize; 3], u64)> = pairs
-                .iter()
-                .copied()
-                .filter(|&(i, j)| ev_ref[i * n + j] < target_iters)
-                .map(|(i, j)| {
+            let mut todo_cells: Vec<(usize, usize, [usize; 3], [usize; 3], u64)> = Vec::new();
+            for &(i, j) in pairs {
+                if ev_ref[i * n + j] < target_iters {
                     let cseed = seed
                         ^ seed_salt
                         ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                         ^ ((j as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-                    (i, j, own_configs[i].picked, opp_configs[j].picked, cseed)
-                })
-                .collect();
-            if todo.is_empty() {
+                    todo_cells.push((i, j, own_configs[i].picked, opp_configs[j].picked, cseed));
+                }
+            }
+            if todo_cells.is_empty() {
                 return 0;
             }
-            let sims = (todo.len() as u64) * (target_iters as u64) * (nw as u64);
+            let sims = (todo_cells.len() as u64) * (target_iters as u64) * (nw as u64);
             let n_th = threads::current_threads();
             let own_r = *own_roster;
-            let opp_ws: Vec<([MonStatic; 6], f64)> = opp_worlds.to_vec();
+            let opp_ws: Arc<Vec<[MonStatic; 6]>> =
+                Arc::new(opp_worlds.iter().map(|&(r, _)| r).collect());
+            let pluts_cl = Arc::clone(&pluts_arc);
             let dcfg = make_duct_cfg(target_iters);
-            let results = threads::run_parallel_ordered(n_th, todo, move |(i, j, p0, p1, cseed)| {
-                let vs = eval_stage2_cell_worlds(&own_r, &opp_ws, p0, p1, &dcfg, cseed);
-                (i, j, vs)
-            });
-            for (i, j, vs) in results {
-                for (w_idx, v) in vs.into_iter().enumerate() {
-                    mats_ref[w_idx][i * n + j] = v;
+            // Fan out at `(cell, world)` granularity so even small Polish waves (e.g. 16 cells × 6 worlds = 96 tasks)
+            // keep all cores 100% saturated with zero straggler tail.
+            let mut todo_cw: Vec<(usize, usize, usize, [usize; 3], [usize; 3], u64)> =
+                Vec::with_capacity(todo_cells.len() * nw);
+            for &(i, j, p0, p1, cseed) in &todo_cells {
+                for w_idx in 0..nw {
+                    todo_cw.push((i, j, w_idx, p0, p1, cseed));
                 }
+            }
+            let results = threads::run_parallel_ordered(
+                n_th,
+                todo_cw,
+                move |(i, j, w_idx, p0, p1, cseed)| {
+                    let v = eval_stage2_cell_world_with_lut(
+                        &own_r,
+                        &opp_ws[w_idx],
+                        &pluts_cl[w_idx],
+                        w_idx,
+                        p0,
+                        p1,
+                        &dcfg,
+                        cseed,
+                    );
+                    (i, j, w_idx, v)
+                },
+            );
+            for (i, j, w_idx, v) in results {
+                mats_ref[w_idx][i * n + j] = v;
                 ev_ref[i * n + j] = target_iters;
             }
             sims
@@ -1822,6 +1938,7 @@ enum PreviewSliceStage {
 pub struct PreviewSliceSession {
     own_roster: [MonStatic; 6],
     opp_worlds: Vec<([MonStatic; 6], f64)>,
+    pluts: Vec<PreviewLut6x6>,
     world_weights: Vec<f64>,
     cfg: PreviewConfig,
     seed: u64,
@@ -1881,6 +1998,7 @@ impl PreviewSliceSession {
         let vnet_ref = vnet_w.as_deref();
 
         // Stage 1: fast `0-ULP` zero-alloc `PreviewLut6x6` per-world `m × n` matrices.
+        let mut pluts = Vec::with_capacity(nw);
         let mut mats = vec![vec![0.0f64; m * n]; nw];
         for (w_idx, (opp_r, _)) in opp_worlds.iter().enumerate() {
             let plut = PreviewLut6x6::build(own_roster, opp_r, vnet_ref);
@@ -1904,6 +2022,7 @@ impl PreviewSliceSession {
                     );
                 }
             }
+            pluts.push(plut);
         }
         let s1_sol = solve_bayesian_preview_rm(m, n, &world_weights, &mats, 400);
         let s1_mats = mats.clone();
@@ -1911,6 +2030,7 @@ impl PreviewSliceSession {
         let mut sess = Self {
             own_roster: *own_roster,
             opp_worlds: opp_worlds.to_vec(),
+            pluts,
             world_weights,
             cfg: *cfg,
             seed,
@@ -2408,9 +2528,10 @@ impl PreviewSliceSession {
                     ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                     ^ ((j as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                 let dcfg = self.make_duct_cfg(target_iters);
-                let vs = eval_stage2_cell_worlds(
+                let vs = eval_stage2_cell_worlds_with_luts(
                     &self.own_roster,
                     &self.opp_worlds,
+                    &self.pluts,
                     self.own_configs[i].picked,
                     self.opp_configs[j].picked,
                     &dcfg,
@@ -2437,6 +2558,257 @@ impl PreviewSliceSession {
         }
         true
     }
+
+    /// Export compact portable init bytes (`< 1 KB`) for external parallel preview workers (WASM).
+    pub fn export_parallel_init(&self) -> Vec<u8> {
+        encode_preview_init_bytes(&self.own_roster, &self.opp_worlds, &self.cfg)
+    }
+
+    /// Export the next batch of independent `(i, j, w_idx)` Stage-2 cell-world tasks up to `max_sims`
+    /// simulations across all worlds. Returns `None` once the preview search is complete.
+    pub fn next_parallel_batch(&mut self, max_sims: u32) -> Option<Vec<PreviewCellTask>> {
+        if self.final_solution.is_some() {
+            return None;
+        }
+        let n = self.opp_configs.len();
+        let nw = self.opp_worlds.len();
+        let budget = u64::from(max_sims.max(1));
+        let mut tasks = Vec::new();
+        let mut batch_sims = 0u64;
+
+        while self.final_solution.is_none() {
+            while self.pending_idx < self.pending_cells.len() {
+                let (i, j, target_iters, seed_salt) = self.pending_cells[self.pending_idx];
+                self.pending_idx += 1;
+                if self.eval_iters[i * n + j] >= target_iters {
+                    continue;
+                }
+                let cseed = self.seed
+                    ^ seed_salt
+                    ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ ((j as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let p0 = self.own_configs[i].picked;
+                let p1 = self.opp_configs[j].picked;
+                for w_idx in 0..nw {
+                    tasks.push(PreviewCellTask {
+                        i,
+                        j,
+                        w_idx,
+                        p0,
+                        p1,
+                        target_iters,
+                        cseed,
+                    });
+                }
+                batch_sims = batch_sims.saturating_add(u64::from(target_iters) * (nw as u64));
+                if batch_sims >= budget {
+                    return Some(tasks);
+                }
+            }
+            if !tasks.is_empty() {
+                return Some(tasks);
+            }
+            self.queue_next_stage();
+        }
+        None
+    }
+
+    /// Ingest completed `(i, j, w_idx, val)` cell-world results from external parallel workers.
+    /// Returns `true` once [`Self::solution`] is ready.
+    pub fn ingest_parallel_batch(&mut self, results: &[PreviewCellResult]) -> bool {
+        if self.final_solution.is_some() {
+            return true;
+        }
+        let n = self.opp_configs.len();
+        for r in results {
+            if r.w_idx < self.mats.len() && r.i * n + r.j < self.mats[r.w_idx].len() {
+                self.mats[r.w_idx][r.i * n + r.j] = r.val;
+                if self.eval_iters[r.i * n + r.j] < r.target_iters {
+                    self.eval_iters[r.i * n + r.j] = r.target_iters;
+                }
+                self.stage2_sims = self.stage2_sims.saturating_add(u64::from(r.target_iters));
+            }
+        }
+        if self.pending_idx >= self.pending_cells.len() {
+            self.queue_next_stage();
+        }
+        self.final_solution.is_some()
+    }
+}
+
+/// One independent Stage-2 `(i, j, w_idx)` task dispatched to an external preview worker.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PreviewCellTask {
+    pub i: usize,
+    pub j: usize,
+    pub w_idx: usize,
+    pub p0: [usize; 3],
+    pub p1: [usize; 3],
+    pub target_iters: u32,
+    pub cseed: u64,
+}
+
+/// Result for one Stage-2 `(i, j, w_idx)` task returned by an external preview worker.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PreviewCellResult {
+    pub i: usize,
+    pub j: usize,
+    pub w_idx: usize,
+    pub target_iters: u32,
+    pub val: f64,
+}
+
+/// Stateful per-worker Stage-2 preview evaluator holding pre-built `PreviewLut6x6` per world.
+pub struct PreviewCellWorker {
+    own_roster: [MonStatic; 6],
+    opp_worlds: Vec<[MonStatic; 6]>,
+    pluts: Vec<PreviewLut6x6>,
+    leaf_kind: LeafKind,
+}
+
+impl PreviewCellWorker {
+    pub fn from_init_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let (own_roster, opp_worlds, leaf_kind) = decode_preview_init_bytes(bytes)?;
+        let vnet_w: Option<Arc<VnetWeights>> = match leaf_kind {
+            LeafKind::Vnet | LeafKind::CfV8 => get_global_vnet_arc(),
+            LeafKind::VnetAlt => get_global_vnet_alt_arc(),
+            _ => None,
+        };
+        let vref = vnet_w.as_deref();
+        let pluts: Vec<PreviewLut6x6> = opp_worlds
+            .iter()
+            .map(|opp_r| PreviewLut6x6::build(&own_roster, opp_r, vref))
+            .collect();
+        Ok(Self {
+            own_roster,
+            opp_worlds,
+            pluts,
+            leaf_kind,
+        })
+    }
+
+    pub fn eval_batch(&self, tasks: &[PreviewCellTask]) -> Vec<PreviewCellResult> {
+        let mut out = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            let dcfg = IsDuctConfig {
+                iterations: t.target_iters,
+                max_tt_nodes: (t.target_iters as usize * 2).max(4096),
+                leaf_kind: self.leaf_kind,
+                bound_work_budget: 0,
+                use_root_bayes_lp: false,
+                ..IsDuctConfig::default()
+            };
+            let val = eval_stage2_cell_world_with_lut(
+                &self.own_roster,
+                &self.opp_worlds[t.w_idx],
+                &self.pluts[t.w_idx],
+                t.w_idx,
+                t.p0,
+                t.p1,
+                &dcfg,
+                t.cseed,
+            );
+            out.push(PreviewCellResult {
+                i: t.i,
+                j: t.j,
+                w_idx: t.w_idx,
+                target_iters: t.target_iters,
+                val,
+            });
+        }
+        out
+    }
+}
+
+fn encode_preview_mon(b: &mut Vec<u8>, m: &MonStatic) {
+    b.extend_from_slice(&m.stats_meta.to_le_bytes());
+    b.extend_from_slice(&m.moves);
+    b.push(m.species);
+    b.push(m.item);
+    b.push(m.hp_power);
+    b.push(m.happiness);
+}
+
+fn decode_preview_mon(buf: &[u8], pos: &mut usize) -> Result<MonStatic, String> {
+    if *pos + 16 > buf.len() {
+        return Err("unexpected EOF decoding preview mon".to_string());
+    }
+    let stats_meta = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+    let moves = [buf[*pos + 8], buf[*pos + 9], buf[*pos + 10], buf[*pos + 11]];
+    let species = buf[*pos + 12];
+    let item = buf[*pos + 13];
+    let hp_power = buf[*pos + 14];
+    let happiness = buf[*pos + 15];
+    *pos += 16;
+    Ok(MonStatic {
+        stats_meta,
+        moves,
+        species,
+        item,
+        hp_power,
+        happiness,
+    })
+}
+
+fn encode_preview_init_bytes(
+    own_roster: &[MonStatic; 6],
+    opp_worlds: &[([MonStatic; 6], f64)],
+    cfg: &PreviewConfig,
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(128 + opp_worlds.len() * 96);
+    b.extend_from_slice(&0x4732_4350u32.to_le_bytes()); // magic "G2CP"
+    let lk: u8 = match cfg.leaf_kind {
+        LeafKind::PhysicsFast => 0,
+        LeafKind::PhysicsBellman => 1,
+        LeafKind::PhysicsAuto => 2,
+        LeafKind::Vnet => 3,
+        LeafKind::VnetAlt => 4,
+        LeafKind::CfV8 => 5,
+    };
+    b.push(lk);
+    b.extend_from_slice(&(opp_worlds.len() as u32).to_le_bytes());
+    for m in own_roster {
+        encode_preview_mon(&mut b, m);
+    }
+    for (opp_r, _) in opp_worlds {
+        for m in opp_r {
+            encode_preview_mon(&mut b, m);
+        }
+    }
+    b
+}
+
+fn decode_preview_init_bytes(bytes: &[u8]) -> Result<([MonStatic; 6], Vec<[MonStatic; 6]>, LeafKind), String> {
+    if bytes.len() < 9 {
+        return Err("preview init blob too short".to_string());
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != 0x4732_4350 {
+        return Err(format!("invalid preview init magic: {magic:#x}"));
+    }
+    let leaf_kind = match bytes[4] {
+        0 => LeafKind::PhysicsFast,
+        1 => LeafKind::PhysicsBellman,
+        2 => LeafKind::PhysicsAuto,
+        3 => LeafKind::Vnet,
+        4 => LeafKind::VnetAlt,
+        _ => LeafKind::CfV8,
+    };
+    let nw = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+    let mut pos = 9usize;
+    let mut own_roster = [MonStatic::default(); 6];
+    for m in &mut own_roster {
+        *m = decode_preview_mon(bytes, &mut pos)?;
+    }
+    let mut opp_worlds = Vec::with_capacity(nw);
+    for _ in 0..nw {
+        let mut r = [MonStatic::default(); 6];
+        for m in &mut r {
+            *m = decode_preview_mon(bytes, &mut pos)?;
+        }
+        opp_worlds.push(r);
+    }
+    Ok((own_roster, opp_worlds, leaf_kind))
 }
 
 #[cfg(test)]

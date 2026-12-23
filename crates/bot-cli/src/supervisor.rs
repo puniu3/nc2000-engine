@@ -58,15 +58,11 @@ fn sup_log(msg: &str) {
     safe_eprintln(&format!("[nc2000-bot {}] {msg}", utc_now_iso()));
 }
 
-/// Safe default 0-ULP parallel search thread count for the consumer appliance binary:
-/// matches physical cores on HT desktop/laptop CPUs (`2C/4T -> 2T`, `4C/8T -> 4T`, capped at `4`)
-/// while staying `1T` on 1-vCPU hosts and honoring `BARN_THREADS` / `BARN_THREADS_FILE`.
+/// Full-core parallel search thread count for the consumer appliance binary:
+/// saturates all available CPU cores/hardware threads while active, while still honoring
+/// explicit `BARN_THREADS` / `BARN_THREADS_FILE` / `BARN_MAX_THREADS` overrides.
 fn auto_search_threads_for_logical(logical: usize) -> usize {
-    if logical <= 1 {
-        1
-    } else {
-        (logical / 2).clamp(2, 4)
-    }
+    logical.clamp(1, 32)
 }
 
 fn configure_worker_search_threads() -> usize {
@@ -1013,14 +1009,13 @@ mod tests {
     use super::auto_search_threads_for_logical;
 
     #[test]
-    fn auto_search_threads_matches_physical_core_curve() {
+    fn auto_search_threads_uses_all_logical_cores() {
         assert_eq!(auto_search_threads_for_logical(0), 1);
         assert_eq!(auto_search_threads_for_logical(1), 1);
         assert_eq!(auto_search_threads_for_logical(2), 2);
-        assert_eq!(auto_search_threads_for_logical(3), 2);
-        assert_eq!(auto_search_threads_for_logical(4), 2);
-        assert_eq!(auto_search_threads_for_logical(6), 3);
-        assert_eq!(auto_search_threads_for_logical(8), 4);
-        assert_eq!(auto_search_threads_for_logical(16), 4);
+        assert_eq!(auto_search_threads_for_logical(4), 4);
+        assert_eq!(auto_search_threads_for_logical(8), 8);
+        assert_eq!(auto_search_threads_for_logical(16), 16);
+        assert_eq!(auto_search_threads_for_logical(64), 32);
     }
 }

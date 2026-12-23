@@ -97,6 +97,23 @@ pub struct EndgameRootStats {
 }
 
 impl EndgameRootStats {
+    /// Zero-cost accumulator-only instance for worker shard `record()` deltas (skips
+    /// `tactical_desperation_bonus`, which is computed once on the coordinator).
+    #[inline]
+    pub fn empty_for_record(m: usize, root_turn: u16, base_turn_offset: u16) -> Self {
+        Self {
+            m: m.min(MAX_MAT),
+            root_turn,
+            base_turn_offset,
+            w2: [0.0; MAX_MAT],
+            win_n: [0; MAX_MAT],
+            loss_n: [0; MAX_MAT],
+            win_turns: [0.0; MAX_MAT],
+            survive_turns: [0.0; MAX_MAT],
+            desperation: [0.0; MAX_MAT],
+        }
+    }
+
     pub fn new(
         states: &[BattleState],
         infos: &[BattleStatic],

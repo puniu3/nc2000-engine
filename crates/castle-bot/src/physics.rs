@@ -57,7 +57,7 @@ pub struct PhysActiveClean {
 /// Per-world exact `0-ULP` cache of neutral `exact_single_hit_bounds`, offensive move entries,
 /// and static mon metadata for `eval_physics_detailed_with_lut`.
 #[inline(always)]
-fn item_affects_phys_att(item_id: u8) -> bool {
+pub(crate) fn item_affects_phys_att(item_id: u8) -> bool {
     matches!(
         gen2_castle_engine::dex_data::ITEM_TABLE[item_id as usize].kind,
         ItemKind::ThickClub
@@ -70,7 +70,7 @@ fn item_affects_phys_att(item_id: u8) -> bool {
 }
 
 #[inline(always)]
-fn item_affects_phys_def(item_id: u8) -> bool {
+pub(crate) fn item_affects_phys_def(item_id: u8) -> bool {
     matches!(
         gen2_castle_engine::dex_data::ITEM_TABLE[item_id as usize].kind,
         ItemKind::MetalPowder | ItemKind::BrightPowder

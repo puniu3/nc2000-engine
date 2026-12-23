@@ -9,11 +9,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use gen2_castle_bot::{
-    build_preview_opp_rosters_with_rematch, build_worlds_from_obs_full, materialize_world,
-    parse_pool_teams_json, search_open_is_duct, BattleSliceSession, BeliefDagBot,
-    BeliefPool as CastleBeliefPool, BotDecision as CastleBotDecision, IsDuctConfig,
-    IsDuctRootDoSession, LeafKind, OwnTeamState, PreviewConfig, PreviewSliceSession, RootDoConfig,
-    WorldBuilderConfig, WorldParticle, WorldSet,
+    build_preview_opp_rosters_with_rematch, build_worlds_from_obs_full, get_global_vnet_arc,
+    materialize_world, parse_pool_teams_json, search_open_is_duct, BattleShardWorker,
+    BattleSliceSession, BeliefDagBot, BeliefPool as CastleBeliefPool,
+    BotDecision as CastleBotDecision, IsDuctConfig, IsDuctRootDoSession, LeafKind, OwnTeamState,
+    PreviewCellResult, PreviewCellTask, PreviewCellWorker, PreviewConfig, PreviewSliceSession,
+    RootDoConfig, RootDoWaveCmd, ShardWaveExecCmd, ShardWaveExecOut, WorldBuilderConfig,
+    WorldParticle, WorldSet, WorldShardPlan,
 };
 use gen2_castle_engine::dex_data::{
     hidden_power_from_name, item_from_name, move_from_name, species_from_name, ITEM_NONE,
@@ -132,7 +134,7 @@ fn assets() -> &'static SharedAssets {
             .battle
             .get("adaptive")
             .copied()
-            .unwrap_or(340_000)
+            .unwrap_or(1_000_000)
             .max(200);
         let prod_preview_iters = live_search.unknown_preview.max(200);
         SharedAssets {
@@ -1503,6 +1505,19 @@ enum RefugePendingSession {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParallelKind {
+    Preview,
+    Battle,
+}
+
+struct ParallelDispatchCtx {
+    kind: ParallelKind,
+    init_bytes: Vec<u8>,
+    battle_plans: Vec<WorldShardPlan>,
+    pending_battle_cmd: Option<RootDoWaveCmd>,
+}
+
 /// Information-symmetric `gen2-castle-bot` adapter for Refuge (`RefugeCore` & `EvalMatch`),
 /// strictly reading only player-visible `PlayerChannel` protocol lines + own private request.
 struct Gen2CastleRefugeAgent {
@@ -1514,6 +1529,7 @@ struct Gen2CastleRefugeAgent {
     pending_session: Option<RefugePendingSession>,
     pending_decision: Option<CastleBotDecision>,
     pending_is_preview: bool,
+    parallel_ctx: Option<ParallelDispatchCtx>,
     last_value: f64,
     last_iters: u32,
 }
@@ -1531,7 +1547,7 @@ impl Gen2CastleRefugeAgent {
         let cfg = IsDuctConfig {
             iterations: battle_iters.max(1),
             ucb_c: 0.40,
-            max_tt_nodes: (battle_iters as usize).clamp(72_000, 262_144),
+            max_tt_nodes: (battle_iters as usize).clamp(72_000, 524_288),
             leaf_kind: LeafKind::CfV8,
             hp_buckets: 16,
             use_interior_puct: true,
@@ -1570,6 +1586,7 @@ impl Gen2CastleRefugeAgent {
             pending_session: None,
             pending_decision: None,
             pending_is_preview: false,
+            parallel_ctx: None,
             last_value: 0.5,
             last_iters: 0,
         }
@@ -1607,6 +1624,7 @@ impl Gen2CastleRefugeAgent {
         self.pending_session = None;
         self.pending_decision = None;
         self.pending_is_preview = false;
+        self.parallel_ctx = None;
     }
 
     fn prepare_decision(&mut self, battle: &mut Battle, dex: &Dex, legal: &[SearchChoice]) {
@@ -1778,7 +1796,376 @@ impl Gen2CastleRefugeAgent {
             .and_then(|s| find_choice(dex, legal, &s));
         self.pending_session = None;
         self.pending_is_preview = false;
+        self.parallel_ctx = None;
         chosen.unwrap_or(legal[0])
+    }
+
+    fn finalize_active_session_if_done(&mut self) -> Option<CastleStepStatus> {
+        let is_done = match self.pending_session.as_ref() {
+            Some(RefugePendingSession::Active(bsess)) => bsess.is_done(),
+            _ => false,
+        };
+        if !is_done {
+            return None;
+        }
+        let Some(RefugePendingSession::Active(mut bsess)) = self.pending_session.take() else {
+            return None;
+        };
+        let target = bsess.target_iterations();
+        let is_preview = bsess.is_preview();
+        let dec = bsess.finalize_if_done()?;
+        if let Some(ev) = bsess.take_preview_opp_ev() {
+            self.bot.set_preview_opp_ev(Some(ev));
+        }
+        let iters = dec.iters;
+        self.last_value = dec.value;
+        self.last_iters = iters;
+        self.pending_decision = Some(dec);
+        self.parallel_ctx = None;
+        Some(CastleStepStatus {
+            done: true,
+            iterations: iters,
+            target: target.max(iters),
+            is_preview,
+        })
+    }
+
+    fn parallel_prepare(
+        &mut self,
+        battle: &mut Battle,
+        dex: &Dex,
+        legal: &[SearchChoice],
+        n_workers: usize,
+    ) -> Value {
+        self.prepare_decision(battle, dex, legal);
+        if let Some(ref dec) = self.pending_decision {
+            let iters = if self.pending_is_preview && dec.iters == 0 {
+                self.preview_iters.max(1)
+            } else {
+                dec.iters
+            };
+            return json!({
+                "kind": "done",
+                "active": true,
+                "done": true,
+                "iterations": iters,
+                "target": iters,
+                "isPreview": self.pending_is_preview,
+            });
+        }
+        if let Some(st) = self.finalize_active_session_if_done() {
+            return json!({
+                "kind": "done",
+                "active": true,
+                "done": true,
+                "iterations": st.iterations,
+                "target": st.target,
+                "isPreview": st.is_preview,
+            });
+        }
+        if let Some(ref ctx) = self.parallel_ctx {
+            let (iters, target, is_preview) = match self.pending_session.as_ref() {
+                Some(RefugePendingSession::Active(bsess)) => (
+                    bsess.iterations_done(),
+                    bsess.target_iterations(),
+                    bsess.is_preview(),
+                ),
+                _ => (0, 0, self.pending_is_preview),
+            };
+            return match ctx.kind {
+                ParallelKind::Preview => json!({
+                    "kind": "preview",
+                    "alreadyInitialized": true,
+                    "active": true,
+                    "done": false,
+                    "iterations": iters,
+                    "target": target,
+                    "isPreview": is_preview,
+                }),
+                ParallelKind::Battle => json!({
+                    "kind": "battle",
+                    "alreadyInitialized": true,
+                    "plans": ctx.battle_plans,
+                    "active": true,
+                    "done": false,
+                    "iterations": iters,
+                    "target": target,
+                    "isPreview": is_preview,
+                }),
+            };
+        }
+        let n_w = n_workers.clamp(1, 32);
+        let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session else {
+            return json!({
+                "kind": "serial",
+                "active": self.pending_session.is_some(),
+                "done": false,
+                "iterations": 0,
+                "target": 0,
+                "isPreview": self.pending_is_preview,
+            });
+        };
+        let iters = bsess.iterations_done();
+        let target = bsess.target_iterations();
+        if let Some(psess) = bsess.preview_session_mut() {
+            let init_bytes = psess.export_parallel_init();
+            self.parallel_ctx = Some(ParallelDispatchCtx {
+                kind: ParallelKind::Preview,
+                init_bytes,
+                battle_plans: Vec::new(),
+                pending_battle_cmd: None,
+            });
+            return json!({
+                "kind": "preview",
+                "alreadyInitialized": false,
+                "active": true,
+                "done": false,
+                "iterations": iters,
+                "target": target,
+                "isPreview": true,
+            });
+        }
+        if let Some(isess) = bsess.battle_session_mut() {
+            if let Some((init_bytes, plans)) = isess.export_parallel_init(n_w) {
+                let plans_json = json!(plans);
+                self.parallel_ctx = Some(ParallelDispatchCtx {
+                    kind: ParallelKind::Battle,
+                    init_bytes,
+                    battle_plans: plans,
+                    pending_battle_cmd: None,
+                });
+                return json!({
+                    "kind": "battle",
+                    "alreadyInitialized": false,
+                    "plans": plans_json,
+                    "active": true,
+                    "done": false,
+                    "iterations": iters,
+                    "target": target,
+                    "isPreview": false,
+                });
+            }
+        }
+        json!({
+            "kind": "serial",
+            "active": true,
+            "done": false,
+            "iterations": iters,
+            "target": target,
+            "isPreview": bsess.is_preview(),
+        })
+    }
+
+    fn parallel_init_bytes(&self) -> Vec<u8> {
+        self.parallel_ctx
+            .as_ref()
+            .map(|c| c.init_bytes.clone())
+            .unwrap_or_default()
+    }
+
+    fn parallel_next_step(&mut self, max_sims: u32) -> Value {
+        if let Some(ref dec) = self.pending_decision {
+            return json!({
+                "done": true,
+                "active": true,
+                "iterations": dec.iters,
+                "target": dec.iters,
+                "isPreview": self.pending_is_preview,
+            });
+        }
+        let Some(kind) = self.parallel_ctx.as_ref().map(|c| c.kind) else {
+            return json!({
+                "done": true,
+                "active": false,
+                "iterations": 0,
+                "target": 0,
+                "isPreview": self.pending_is_preview,
+            });
+        };
+        match kind {
+            ParallelKind::Preview => {
+                let batch_opt = {
+                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
+                    else {
+                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": true });
+                    };
+                    let Some(psess) = bsess.preview_session_mut() else {
+                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": true });
+                    };
+                    let cap = if max_sims == 0 { u32::MAX } else { max_sims };
+                    let batch = psess.next_parallel_batch(cap);
+                    let iters = bsess.iterations_done();
+                    let target = bsess.target_iterations();
+                    (batch, iters, target)
+                };
+                match batch_opt.0 {
+                    Some(tasks) => json!({
+                        "done": false,
+                        "kind": "preview",
+                        "tasks": tasks,
+                        "active": true,
+                        "iterations": batch_opt.1,
+                        "target": batch_opt.2,
+                        "isPreview": true,
+                    }),
+                    None => {
+                        let st = self.finalize_active_session_if_done();
+                        let (iters, target) = st
+                            .map(|s| (s.iterations, s.target))
+                            .unwrap_or((batch_opt.1, batch_opt.2));
+                        json!({
+                            "done": true,
+                            "kind": "preview",
+                            "active": true,
+                            "iterations": iters,
+                            "target": target,
+                            "isPreview": true,
+                        })
+                    }
+                }
+            }
+            ParallelKind::Battle => {
+                let plans = self
+                    .parallel_ctx
+                    .as_ref()
+                    .map(|c| c.battle_plans.clone())
+                    .unwrap_or_default();
+                let n_w = plans.len().max(1) as u32;
+                let (coupled_cap, uncoupled_cap) = if max_sims == 0 {
+                    ((2_048u32.saturating_mul(n_w)).clamp(4_096, 24_576), u32::MAX)
+                } else {
+                    (max_sims.clamp(1_024, 24_576), max_sims.clamp(2_048, 65_536))
+                };
+                let wave_opt = {
+                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
+                    else {
+                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": false });
+                    };
+                    let Some(isess) = bsess.battle_session_mut() else {
+                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": false });
+                    };
+                    let wave = isess.next_parallel_wave(&plans, coupled_cap, uncoupled_cap);
+                    let iters = bsess.iterations_done();
+                    let target = bsess.target_iterations();
+                    (wave, iters, target)
+                };
+                match wave_opt.0 {
+                    Some((cmd, cmds)) => {
+                        if let Some(ref mut ctx) = self.parallel_ctx {
+                            ctx.pending_battle_cmd = Some(cmd);
+                        }
+                        json!({
+                            "done": false,
+                            "kind": "battle",
+                            "cmds": cmds,
+                            "active": true,
+                            "iterations": wave_opt.1,
+                            "target": wave_opt.2,
+                            "isPreview": false,
+                        })
+                    }
+                    None => {
+                        let st = self.finalize_active_session_if_done();
+                        let (iters, target) = st
+                            .map(|s| (s.iterations, s.target))
+                            .unwrap_or((wave_opt.1, wave_opt.2));
+                        json!({
+                            "done": true,
+                            "kind": "battle",
+                            "active": true,
+                            "iterations": iters,
+                            "target": target,
+                            "isPreview": false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn parallel_ingest_step(&mut self, results_json: &str) -> Result<Value, String> {
+        let Some(kind) = self.parallel_ctx.as_ref().map(|c| c.kind) else {
+            return Ok(json!({
+                "active": false,
+                "done": true,
+                "iterations": self.last_iters,
+                "target": self.last_iters,
+                "isPreview": self.pending_is_preview,
+            }));
+        };
+        match kind {
+            ParallelKind::Preview => {
+                let results: Vec<PreviewCellResult> = serde_json::from_str(results_json)
+                    .map_err(|e| format!("preview results json: {e}"))?;
+                let (done, iters, target) = {
+                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
+                    else {
+                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": true }));
+                    };
+                    let Some(psess) = bsess.preview_session_mut() else {
+                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": true }));
+                    };
+                    let done = psess.ingest_parallel_batch(&results);
+                    (done, bsess.iterations_done(), bsess.target_iterations())
+                };
+                if done {
+                    if let Some(st) = self.finalize_active_session_if_done() {
+                        return Ok(json!({
+                            "active": true,
+                            "done": true,
+                            "iterations": st.iterations,
+                            "target": st.target,
+                            "isPreview": true,
+                        }));
+                    }
+                }
+                Ok(json!({
+                    "active": true,
+                    "done": done,
+                    "iterations": iters,
+                    "target": target,
+                    "isPreview": true,
+                }))
+            }
+            ParallelKind::Battle => {
+                let outs: Vec<ShardWaveExecOut> = serde_json::from_str(results_json)
+                    .map_err(|e| format!("battle wave outputs json: {e}"))?;
+                let cmd = self
+                    .parallel_ctx
+                    .as_mut()
+                    .and_then(|c| c.pending_battle_cmd.take())
+                    .ok_or_else(|| "no pending battle wave command".to_string())?;
+                let (done, iters, target) = {
+                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
+                    else {
+                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": false }));
+                    };
+                    let Some(isess) = bsess.battle_session_mut() else {
+                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": false }));
+                    };
+                    isess.ingest_parallel_wave(&cmd, &outs);
+                    (bsess.is_done(), bsess.iterations_done(), bsess.target_iterations())
+                };
+                if done {
+                    if let Some(st) = self.finalize_active_session_if_done() {
+                        return Ok(json!({
+                            "active": true,
+                            "done": true,
+                            "iterations": st.iterations,
+                            "target": st.target,
+                            "isPreview": false,
+                        }));
+                    }
+                }
+                Ok(json!({
+                    "active": true,
+                    "done": done,
+                    "iterations": iters,
+                    "target": target,
+                    "isPreview": false,
+                }))
+            }
+        }
     }
 
     fn last_decision_value(&self) -> f64 {
@@ -2007,6 +2394,47 @@ impl RefugeCore {
             "target": st.target,
             "isPreview": st.is_preview,
         })
+    }
+
+    pub fn parallel_prepare(&mut self, n_workers: u32) -> Value {
+        let a = assets();
+        if self.battle.outcome().is_some() {
+            self.bot_agent.cancel_decision();
+            return json!({
+                "kind": "none",
+                "active": false,
+                "done": true,
+                "iterations": 0,
+                "target": 0,
+                "isPreview": false,
+            });
+        }
+        let bot_choices = self.battle.legal_choices(&a.dex, 0);
+        if bot_choices.is_empty() {
+            self.bot_agent.cancel_decision();
+            return json!({
+                "kind": "none",
+                "active": false,
+                "done": true,
+                "iterations": 0,
+                "target": 0,
+                "isPreview": false,
+            });
+        }
+        self.bot_agent
+            .parallel_prepare(&mut self.battle, &a.dex, &bot_choices, n_workers as usize)
+    }
+
+    pub fn parallel_init_bytes(&self) -> Vec<u8> {
+        self.bot_agent.parallel_init_bytes()
+    }
+
+    pub fn parallel_next_step(&mut self, max_sims: u32) -> Value {
+        self.bot_agent.parallel_next_step(max_sims)
+    }
+
+    pub fn parallel_ingest_step(&mut self, results_json: &str) -> Result<Value, String> {
+        self.bot_agent.parallel_ingest_step(results_json)
     }
 
     pub fn select_teams(&mut self, p1_1based: u8, p2_1based: u8, p3_1based: u8) -> Result<Value, String> {
@@ -2525,6 +2953,102 @@ impl RefugeSession {
 
     pub fn ponder_step(&mut self, budget: u32) -> String {
         self.core.ponder_step(budget).to_string()
+    }
+
+    pub fn parallel_prepare(&mut self, n_workers: u32) -> String {
+        self.core.parallel_prepare(n_workers).to_string()
+    }
+
+    pub fn parallel_init_bytes(&self) -> Vec<u8> {
+        self.core.parallel_init_bytes()
+    }
+
+    pub fn parallel_next_step(&mut self, max_sims: u32) -> String {
+        self.core.parallel_next_step(max_sims).to_string()
+    }
+
+    pub fn parallel_ingest_step(&mut self, results_json: String) -> Result<String, JsValue> {
+        self.core
+            .parallel_ingest_step(&results_json)
+            .map(|v| v.to_string())
+            .map_err(|e| JsValue::from_str(&e))
+    }
+}
+
+/// Lightweight warmup for multi-worker WASM search helpers (`search-worker.js`):
+/// initializes only the 38 KB `V9_G` / `CfV8` weights without parsing DEX/learnsets/team pools.
+#[wasm_bindgen]
+pub fn warmup_search_worker() -> String {
+    let _ = get_global_vnet_arc();
+    json!({
+        "ok": true,
+        "schemaVersion": REFUGE_SCHEMA_VERSION,
+    })
+    .to_string()
+}
+
+/// Stateful per-worker WASM search executor for multi-worker Preview & `SteppedRootDo` Battle.
+#[wasm_bindgen]
+pub struct WasmSearchWorker {
+    preview: Option<PreviewCellWorker>,
+    battle: Option<BattleShardWorker>,
+}
+
+#[wasm_bindgen]
+impl WasmSearchWorker {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WasmSearchWorker {
+        let _ = get_global_vnet_arc();
+        WasmSearchWorker {
+            preview: None,
+            battle: None,
+        }
+    }
+
+    pub fn init_preview(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.battle = None;
+        let w = PreviewCellWorker::from_init_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
+        self.preview = Some(w);
+        Ok(())
+    }
+
+    pub fn run_preview_batch(&self, tasks_json: &str) -> Result<String, JsValue> {
+        let w = self
+            .preview
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("preview worker not initialized"))?;
+        let tasks: Vec<PreviewCellTask> = serde_json::from_str(tasks_json)
+            .map_err(|e| JsValue::from_str(&format!("preview tasks json: {e}")))?;
+        let out = w.eval_batch(&tasks);
+        serde_json::to_string(&out)
+            .map_err(|e| JsValue::from_str(&format!("preview results serialize: {e}")))
+    }
+
+    pub fn init_battle(&mut self, bytes: &[u8], plan_json: &str) -> Result<(), JsValue> {
+        self.preview = None;
+        let plan: WorldShardPlan = serde_json::from_str(plan_json)
+            .map_err(|e| JsValue::from_str(&format!("battle shard plan json: {e}")))?;
+        let w = BattleShardWorker::from_init_bytes(bytes, plan)
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.battle = Some(w);
+        Ok(())
+    }
+
+    pub fn run_battle_wave(&mut self, cmd_json: &str) -> Result<String, JsValue> {
+        let w = self
+            .battle
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("battle worker not initialized"))?;
+        let cmd: ShardWaveExecCmd = serde_json::from_str(cmd_json)
+            .map_err(|e| JsValue::from_str(&format!("battle wave cmd json: {e}")))?;
+        let out = w.run_wave(&cmd);
+        serde_json::to_string(&out)
+            .map_err(|e| JsValue::from_str(&format!("battle wave out serialize: {e}")))
+    }
+
+    pub fn clear(&mut self) {
+        self.preview = None;
+        self.battle = None;
     }
 }
 

@@ -42,7 +42,7 @@
   const PUBLIC_URL = "https://puniu3.github.io/nc2000-engine/?evaluate";
 
   const BUDGET_PRESETS = {
-    prod: { label: "本番フル（Adaptive 243k / 選出 720k）", battleIters: 0, previewIters: 0 },
+    prod: { label: "本番フル（Adaptive 1M / 選出 1.5M）", battleIters: 0, previewIters: 0 },
     mid: { label: "高速検証（27k / 選出 72k）", battleIters: 27000, previewIters: 72000 },
     fast: { label: "超高速テスト（3k / 選出 12k）", battleIters: 3000, previewIters: 12000 },
     custom: { label: "カスタム指定", battleIters: 27000, previewIters: 72000 },
@@ -709,7 +709,7 @@
 
   function budgetSummaryText(b) {
     if (!b || b.battleIters === 0) {
-      return "本番フル（Adaptive 243k / 選出 720k）";
+      return "本番フル（Adaptive 1M / 選出 1.5M）";
     }
     return `固定予算（対戦 ${b.battleIters.toLocaleString()} / 選出 ${b.previewIters.toLocaleString()}）`;
   }
