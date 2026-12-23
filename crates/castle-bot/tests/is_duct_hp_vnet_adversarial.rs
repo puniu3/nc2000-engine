@@ -304,9 +304,9 @@ fn is_duct_early_stopping_cuts_dominant_turns_and_preserves_contested_turns() {
     let res_full = gen2_castle_bot::search_open_is_duct(&st_dom, &info_dom, 0, &cfg_full, 42);
 
     // 1a. With Bayesian Root LP enabled (`!root_lp_v1`), safe early stop waits until
-    //     `best_n > 0.92 * 30_000` (27_600 -> checkpoint 28_000) and matches full chosen_action.
+    //     `best_n > 0.92 * 30_000` (27_600 -> checkpoint 28_000 or 29_000) and matches full chosen_action.
     let cfg_es_lp = IsDuctConfig {
-        early_stop_interval: 2_000,
+        early_stop_interval: 1_000,
         ..cfg_full
     };
     let res_dom_lp = gen2_castle_bot::search_open_is_duct(&st_dom, &info_dom, 0, &cfg_es_lp, 42);
