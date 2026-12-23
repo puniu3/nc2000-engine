@@ -336,6 +336,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gen2-castle-bot"
+version = "0.1.0"
+dependencies = [
+ "gen2-castle-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gen2-castle-engine"
+version = "0.1.0"
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -676,6 +689,8 @@ name = "nc2000-bot-cli"
 version = "0.2.0"
 dependencies = [
  "castle-wire",
+ "gen2-castle-bot",
+ "gen2-castle-engine",
  "libc",
  "nc2000-bot",
  "nc2000-engine",
@@ -859,6 +874,8 @@ dependencies = [
 name = "refuge-wasm"
 version = "0.1.0"
 dependencies = [
+ "gen2-castle-bot",
+ "gen2-castle-engine",
  "nc2000-bot",
  "nc2000-engine",
  "serde",

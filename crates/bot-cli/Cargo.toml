@@ -16,6 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 castle-wire = { path = "../castle-wire" }
+gen2-castle-engine = { path = "../castle-engine" }
+gen2-castle-bot = { path = "../castle-bot" }
 nc2000-engine = { path = "../engine" }
 nc2000-bot = { path = "../bot" }
 libc = "0.2"

@@ -10,7 +10,7 @@ use crate::root_do::SteppedRootDo;
 use crate::{Belief, Observer};
 use nc2000_engine::{battle::SearchChoice, dex::Dex};
 
-pub const BATTLE_CAP: u32 = 243_000;
+pub const BATTLE_CAP: u32 = 340_000;
 pub(crate) const INTERVAL: u32 = 13_500;
 const MIN_GAP: f64 = 0.01;
 

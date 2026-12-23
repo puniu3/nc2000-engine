@@ -7,6 +7,8 @@ on:
     paths:
       - 'refuge/**'
       - 'crates/refuge-wasm/**'
+      - 'crates/castle-engine/**'
+      - 'crates/castle-bot/**'
       - 'crates/engine/**'
       - 'crates/bot/**'
       - 'crates/castle-wire/src/vocab.rs'

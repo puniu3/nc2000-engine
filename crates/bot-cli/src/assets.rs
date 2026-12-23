@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::castle::legacy_brain::brain_metadata;
+use crate::castle::castle_brain::brain_metadata;
 
 pub const EMBEDDED_DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
 pub const EMBEDDED_LEARNSETS_JSON: &str = include_str!("../../../data/learnsets-gen2.json");
@@ -45,7 +45,7 @@ pub struct LiveSearchConfig {
 
 impl LiveSearchConfig {
     pub fn adaptive_cap(&self) -> u32 {
-        self.battle.get("adaptive").copied().unwrap_or(243_000)
+        self.battle.get("adaptive").copied().unwrap_or(340_000)
     }
 }
 

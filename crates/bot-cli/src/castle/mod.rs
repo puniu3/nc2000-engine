@@ -11,6 +11,7 @@
 
 pub mod brain;
 pub mod bridge;
+pub mod castle_brain;
 pub mod fsm;
 pub mod legacy_brain;
 pub mod session;
@@ -44,7 +45,8 @@ use crate::castle::fsm::{
     PendingPost, RedirectDecision, RunnerFsm, SelectDecision, ServerErrorDecision,
     UnknownDecision, MAX_POST_RETRIES,
 };
-use crate::castle::legacy_brain::{castle_ruleset_for_lturn, LegacyBrainFactory};
+use crate::castle::castle_brain::Gen2CastleBrainFactory;
+use crate::castle::legacy_brain::castle_ruleset_for_lturn;
 use crate::castle::session::{
     detect_my_side, first_legal_pick, legal_options_json, CastleSession, SessionOptions,
 };
@@ -394,17 +396,11 @@ where
     let adaptive_battle = args.iters.is_none();
     let battle_iters = args.iters.unwrap_or_else(|| ls_cfg.adaptive_cap());
     let preview_iters = args.preview_iters.unwrap_or(ls_cfg.unknown_preview);
-    let search_c = profiles.blind.c;
+    let _search_c = profiles.blind.c;
     let ruleset = castle_ruleset_for_lturn(args.lturn);
 
-    let brain_factory: Arc<dyn CastleBrainFactory> = brain_factory_override.unwrap_or_else(|| {
-        Arc::new(LegacyBrainFactory::from_paths(
-            Arc::clone(&dex),
-            search_c,
-            args.belief_prior.as_deref(),
-            args.pick_prior.as_deref(),
-        ))
-    });
+    let brain_factory: Arc<dyn CastleBrainFactory> =
+        brain_factory_override.unwrap_or_else(|| Arc::new(Gen2CastleBrainFactory::new()));
 
     let seed_pinned = args.seed.is_some();
     let base_seed = args.seed.unwrap_or_else(os_entropy_u64);

@@ -18,14 +18,15 @@ use nc2000_engine::dex::{toid, Dex};
 use nc2000_engine::rules::Ruleset;
 use serde_json::{json, Value};
 
-use crate::assets::{load_dex, os_entropy_u64};
+use crate::assets::os_entropy_u64;
 use crate::castle::brain::{
     CastleBrain, CastleBrainFactory, CastleMonSpec, OwnTrackerView, RematchHistory, SplitMix64,
 };
 use crate::castle::bridge::{build_battle_request, build_preview_request_json, ActionTable};
+use crate::castle::castle_brain::Gen2CastleBrainFactory;
 use crate::castle::legacy_brain::{
     base_meta_pool as legacy_base_meta_pool, castle_ruleset_for_lturn as legacy_ruleset_for_lturn,
-    lturn_from_ruleset, spec_from_pokemon_set, LegacyBrainFactory,
+    lturn_from_ruleset, spec_from_pokemon_set,
 };
 
 /// Engine-agnostic per-session execution options.
@@ -157,21 +158,15 @@ impl CastleSession {
         }
     }
 
-    /// Backwards-compatible constructor backed by [`LegacyBrainFactory`].
+    /// Default constructor backed by [`Gen2CastleBrainFactory`].
     pub fn new(
         bot_name: String,
         own_sets: Vec<PokemonSet>,
         cfg: SessionConfig,
-        meta_pool: MetaPool,
+        _meta_pool: MetaPool,
         game_idx: u64,
     ) -> Self {
-        let factory = Arc::new(LegacyBrainFactory::new(
-            Arc::new(load_dex()),
-            meta_pool,
-            cfg.search_c,
-            cfg.belief_prior,
-            cfg.pick_prior,
-        ));
+        let factory = Arc::new(Gen2CastleBrainFactory::new());
         let opts = SessionOptions {
             lturn: lturn_from_ruleset(cfg.ruleset),
             adaptive_battle: cfg.adaptive_battle,

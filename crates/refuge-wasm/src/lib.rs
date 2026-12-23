@@ -8,10 +8,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use nc2000_bot::belief::DEFAULT_REMATCH_SAME_PROB;
+use gen2_castle_bot::{
+    parse_pool_teams_json, BattleSliceSession, BeliefDagBot, BeliefPool as CastleBeliefPool,
+    BotDecision as CastleBotDecision, IsDuctConfig, LeafKind, PreviewConfig, WorldBuilderConfig,
+};
+use gen2_castle_engine::dex_data::{
+    hidden_power_from_name, item_from_name, move_from_name, species_from_name, ITEM_NONE,
+    MOVE_HIDDENPOWER, MOVE_NONE, SPECIES_OBS_META, SPECIES_TABLE, TYPE_FIGHTING,
+};
+use gen2_castle_engine::MonStatic as CastleMonStatic;
 use nc2000_bot::player::{find_choice, PlayerChannel};
 use nc2000_bot::preview::MetaPool;
-use nc2000_bot::{Agent, BlindAgent, Observer, ProtocolAgent, ProtocolTracker, RmConfig, SplitMix64};
+use nc2000_bot::{ProtocolAgent, RmConfig, SplitMix64};
 use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
 use nc2000_engine::dex::{toid, Dex, MoveId};
 use nc2000_engine::replay::Replay;
@@ -89,6 +97,7 @@ struct SharedAssets {
     learnsets: Learnsets,
     i18n: RawI18nJa,
     meta_pool: Arc<MetaPool>,
+    castle_pool: Arc<CastleBeliefPool>,
     team_pool: Vec<RawPoolTeam>,
     prod_search_c: f64,
     prod_battle_adaptive_cap: u32,
@@ -104,6 +113,9 @@ fn assets() -> &'static SharedAssets {
         let i18n: RawI18nJa = serde_json::from_str(I18N_JA_JSON).expect("embedded i18n-ja.json");
         let meta_pool: MetaPool =
             serde_json::from_str(BELIEF_POOL_JSON).expect("embedded belief-pool-v3.json");
+        let castle_teams = parse_pool_teams_json(BELIEF_POOL_JSON)
+            .expect("parse embedded belief-pool-v3 for gen2-castle-bot");
+        let castle_pool = CastleBeliefPool::with_embedded_priors(castle_teams);
         let raw_pool: RawTeamPool =
             serde_json::from_str(TEAM_POOL_JSON).expect("embedded team-pool-v5.json");
         let live_search: LiveSearchCfg =
@@ -114,7 +126,7 @@ fn assets() -> &'static SharedAssets {
             .battle
             .get("adaptive")
             .copied()
-            .unwrap_or(243_000)
+            .unwrap_or(340_000)
             .max(200);
         let prod_preview_iters = live_search.unknown_preview.max(200);
         SharedAssets {
@@ -122,6 +134,7 @@ fn assets() -> &'static SharedAssets {
             learnsets,
             i18n,
             meta_pool: Arc::new(meta_pool),
+            castle_pool: Arc::new(castle_pool),
             team_pool: raw_pool.teams,
             prod_search_c: profiles.blind.c,
             prod_battle_adaptive_cap,
@@ -1368,6 +1381,405 @@ fn build_js_party_sets(
     Ok((sets, ppups_list, item_ids))
 }
 
+fn castle_mon_from_pokemon_set(set: &PokemonSet) -> CastleMonStatic {
+    let species = species_from_name(&set.species).unwrap_or(0);
+    let level = set.level.clamp(1, 100);
+    let item = if set.item.is_empty() {
+        ITEM_NONE
+    } else {
+        item_from_name(&set.item).unwrap_or(ITEM_NONE)
+    };
+    let mut moves = [MOVE_NONE; 4];
+    let mut explicit_hp: Option<(u8, Option<u8>)> = None;
+    let mut has_frustration = false;
+    for (i, mv_str) in set.moves.iter().take(4).enumerate() {
+        if let Some(mid) = move_from_name(mv_str) {
+            moves[i] = mid;
+            if mid == MOVE_HIDDENPOWER {
+                if let Some((ty, pw)) = hidden_power_from_name(mv_str) {
+                    explicit_hp = Some((ty, pw));
+                }
+            }
+            if mv_str.eq_ignore_ascii_case("frustration") {
+                has_frustration = true;
+            }
+        }
+    }
+    let iv_val = |k: &str, fb: Option<&str>| -> u8 {
+        set.ivs
+            .as_ref()
+            .and_then(|m| {
+                m.get(k)
+                    .copied()
+                    .or_else(|| fb.and_then(|fk| m.get(fk).copied()))
+            })
+            .unwrap_or(30)
+    };
+    let ev_lvl = |k: &str, fb: Option<&str>| -> u8 {
+        let raw = set
+            .evs
+            .as_ref()
+            .and_then(|m| {
+                m.get(k)
+                    .copied()
+                    .or_else(|| fb.and_then(|fk| m.get(fk).copied()))
+            })
+            .unwrap_or(255);
+        ((raw / 4).min(63)) as u8
+    };
+    let atk_dv = (iv_val("atk", None) / 2).min(15);
+    let def_dv = (iv_val("def", None) / 2).min(15);
+    let spe_dv = (iv_val("spe", None) / 2).min(15);
+    let spc_dv = (iv_val("spa", Some("spd")) / 2).min(15);
+    let hp_dv = ((atk_dv & 1) << 3) | ((def_dv & 1) << 2) | ((spe_dv & 1) << 1) | (spc_dv & 1);
+    let (hp_type, hp_power) = if let Some((ty, pw)) = explicit_hp {
+        (ty, pw.unwrap_or(70))
+    } else {
+        let ty = TYPE_FIGHTING + (((atk_dv & 3) << 2) | (def_dv & 3));
+        let top = ((atk_dv >> 3) << 3) | ((def_dv >> 3) << 2) | ((spe_dv >> 3) << 1) | (spc_dv >> 3);
+        let pw = ((5 * top + (spc_dv & 3)) / 2 + 31) as u8;
+        (ty, pw)
+    };
+    let gender = match set.gender.as_deref() {
+        Some("M") | Some("m") => 1,
+        Some("F") | Some("f") => 2,
+        _ => {
+            let meta = SPECIES_OBS_META[species as usize];
+            if meta.fixed_gender != 0 {
+                if meta.fixed_gender == 3 { 0 } else { meta.fixed_gender }
+            } else if atk_dv < meta.female_thresh_16 {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    let sp = SPECIES_TABLE[species as usize];
+    let meta = SPECIES_OBS_META[species as usize];
+    let lv = level as u32;
+    let calc_other = |b: u8, dv: u8, eff: u8| -> u16 {
+        (((2 * b as u32 + 2 * dv as u32 + eff as u32) * lv) / 100 + 5) as u16
+    };
+    let max_hp = (((2 * sp.base_hp as u32 + 2 * hp_dv as u32 + ev_lvl("hp", None) as u32) * lv)
+        / 100
+        + lv
+        + 10) as u16;
+    let stats = [
+        calc_other(sp.base_atk, atk_dv, ev_lvl("atk", None)),
+        calc_other(sp.base_def, def_dv, ev_lvl("def", None)),
+        calc_other(meta.base_spa, spc_dv, ev_lvl("spa", Some("spd"))),
+        calc_other(meta.base_spd, spc_dv, ev_lvl("spd", Some("spa"))),
+        calc_other(sp.base_spe, spe_dv, ev_lvl("spe", None)),
+    ];
+    let happiness = set
+        .happiness
+        .unwrap_or(if has_frustration { 0 } else { 255 });
+    CastleMonStatic::new(
+        species, level, max_hp, stats, moves, item, gender, hp_type, hp_power, happiness,
+    )
+}
+
+struct CastleStepStatus {
+    done: bool,
+    iterations: u32,
+    target: u32,
+    is_preview: bool,
+}
+
+enum RefugePendingSession {
+    Battle(BattleSliceSession),
+    DeferredPreview {
+        req: Value,
+        legal_strings: Vec<String>,
+        progress: u32,
+        target: u32,
+    },
+}
+
+/// Information-symmetric `gen2-castle-bot` adapter for Refuge (`RefugeCore` & `EvalMatch`),
+/// strictly reading only player-visible `PlayerChannel` protocol lines + own private request.
+struct Gen2CastleRefugeAgent {
+    side: usize,
+    channel: PlayerChannel,
+    bot: BeliefDagBot,
+    battle_iters: u32,
+    preview_iters: u32,
+    pending_session: Option<RefugePendingSession>,
+    pending_decision: Option<CastleBotDecision>,
+    pending_is_preview: bool,
+    last_value: f64,
+    last_iters: u32,
+}
+
+impl Gen2CastleRefugeAgent {
+    fn new(
+        side: usize,
+        own_sets: &[PokemonSet],
+        pool: &CastleBeliefPool,
+        seed: u64,
+        battle_iters: u32,
+        preview_iters: u32,
+        adaptive: bool,
+    ) -> Self {
+        let cfg = IsDuctConfig {
+            iterations: battle_iters.max(1),
+            ucb_c: 0.40,
+            max_tt_nodes: (battle_iters as usize).clamp(72_000, 262_144),
+            leaf_kind: LeafKind::CfV8,
+            hp_buckets: 16,
+            use_interior_puct: true,
+            use_root_bayes_lp: true,
+            delegate_1v1_to_dag: true,
+            use_root_do: adaptive,
+            use_endgame_root: true,
+            ..IsDuctConfig::default()
+        };
+        let wb = WorldBuilderConfig {
+            k_worlds: 16,
+            ..WorldBuilderConfig::default()
+        };
+        let mut bot = BeliefDagBot::with_is_duct_configs(side, seed, pool.clone(), cfg, wb);
+        bot.set_exact_hp_feed(true);
+        bot.set_preview_config(Some(PreviewConfig {
+            leaf_kind: LeafKind::CfV8,
+            k_worlds: 6,
+            stage2_iters: 2_400,
+            stage2_top_k: 16,
+            do_guard_rounds: 2,
+            ..PreviewConfig::default()
+        }));
+        bot.set_preview_budget_scaled(preview_iters);
+        bot.set_auto_stage1_preview_belief(true);
+        let roster: Vec<CastleMonStatic> = own_sets.iter().map(castle_mon_from_pokemon_set).collect();
+        if !roster.is_empty() {
+            bot.set_own_roster(&roster);
+        }
+        Self {
+            side,
+            channel: PlayerChannel::new(side),
+            bot,
+            battle_iters: battle_iters.max(1),
+            preview_iters,
+            pending_session: None,
+            pending_decision: None,
+            pending_is_preview: false,
+            last_value: 0.5,
+            last_iters: 0,
+        }
+    }
+
+    fn sync_channel(&mut self, battle: &mut Battle, dex: &Dex) -> Result<Value, String> {
+        let frame = self.channel.frame(battle, dex)?;
+        for line in &frame.lines {
+            self.bot.push_line(line);
+        }
+        Ok(frame.request)
+    }
+
+    fn set_rematch_history(&mut self, history: &[Vec<String>]) -> bool {
+        let ok = self.bot.set_rematch_history_candidates(history);
+        if ok {
+            self.cancel_decision();
+        }
+        ok
+    }
+
+    fn set_rematch_protocol_lines(&mut self, lines: &[String]) -> bool {
+        let ok = self.bot.set_rematch_protocol_lines(self.side, lines);
+        if ok {
+            self.cancel_decision();
+        }
+        ok
+    }
+
+    fn rematch_active(&self) -> bool {
+        self.bot.rematch_active()
+    }
+
+    fn cancel_decision(&mut self) {
+        self.pending_session = None;
+        self.pending_decision = None;
+        self.pending_is_preview = false;
+    }
+
+    fn prepare_decision(&mut self, battle: &mut Battle, dex: &Dex, legal: &[SearchChoice]) {
+        if self.pending_session.is_some() || self.pending_decision.is_some() || legal.is_empty() {
+            return;
+        }
+        let Ok(req) = self.sync_channel(battle, dex) else {
+            return;
+        };
+        let legal_strings: Vec<String> = legal.iter().map(|c| c.to_input(dex)).collect();
+        let is_preview = req
+            .get("teamPreview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || legal_strings
+                .first()
+                .is_some_and(|s| s.starts_with("team "));
+        self.pending_is_preview = is_preview;
+        if is_preview {
+            self.bot.set_preview_budget_scaled(self.preview_iters);
+            self.pending_session = Some(RefugePendingSession::DeferredPreview {
+                req,
+                legal_strings,
+                progress: 0,
+                target: self.preview_iters.max(1),
+            });
+            return;
+        }
+        match self
+            .bot
+            .begin_root_do_session(&req, &legal_strings, self.battle_iters)
+        {
+            Ok(sess) => {
+                self.pending_session = Some(RefugePendingSession::Battle(sess));
+            }
+            Err(_) => {
+                self.pending_decision = Some(CastleBotDecision {
+                    choice: legal_strings.first().cloned(),
+                    iters: 0,
+                    fallbacks: 1,
+                    value: 0.5,
+                    root_policy: None,
+                    threads_stats: Default::default(),
+                });
+            }
+        }
+    }
+
+    fn step_decision(&mut self, slice_iters: u32) -> CastleStepStatus {
+        if let Some(ref dec) = self.pending_decision {
+            let iters = if self.pending_is_preview {
+                self.preview_iters.max(1)
+            } else {
+                dec.iters
+            };
+            return CastleStepStatus {
+                done: true,
+                iterations: iters,
+                target: iters,
+                is_preview: self.pending_is_preview,
+            };
+        }
+        let Some(ref mut sess) = self.pending_session else {
+            return CastleStepStatus {
+                done: true,
+                iterations: 0,
+                target: 0,
+                is_preview: self.pending_is_preview,
+            };
+        };
+        match sess {
+            RefugePendingSession::DeferredPreview {
+                req,
+                legal_strings,
+                progress,
+                target,
+            } => {
+                let target_val = *target;
+                if slice_iters == 0 {
+                    return CastleStepStatus {
+                        done: false,
+                        iterations: *progress,
+                        target: target_val,
+                        is_preview: true,
+                    };
+                }
+                *progress = progress.saturating_add(slice_iters).min(target_val);
+                if *progress < target_val {
+                    return CastleStepStatus {
+                        done: false,
+                        iterations: *progress,
+                        target: target_val,
+                        is_preview: true,
+                    };
+                }
+                let dec = self
+                    .bot
+                    .choose(req, legal_strings, true)
+                    .unwrap_or_else(|_| CastleBotDecision {
+                        choice: legal_strings.first().cloned(),
+                        iters: 0,
+                        fallbacks: 1,
+                        value: 0.5,
+                        root_policy: None,
+                        threads_stats: Default::default(),
+                    });
+                self.last_value = dec.value;
+                self.last_iters = dec.iters.max(target_val);
+                self.pending_session = None;
+                self.pending_decision = Some(dec);
+                CastleStepStatus {
+                    done: true,
+                    iterations: target_val,
+                    target: target_val,
+                    is_preview: true,
+                }
+            }
+            RefugePendingSession::Battle(bsess) => {
+                let target = bsess.target_iterations();
+                let is_preview = bsess.is_preview();
+                if slice_iters == 0 {
+                    return CastleStepStatus {
+                        done: false,
+                        iterations: bsess.iterations_done(),
+                        target,
+                        is_preview,
+                    };
+                }
+                if let Some(dec) = bsess.step(slice_iters) {
+                    let iters = dec.iters;
+                    self.last_value = dec.value;
+                    self.last_iters = iters;
+                    self.pending_session = None;
+                    self.pending_decision = Some(dec);
+                    CastleStepStatus {
+                        done: true,
+                        iterations: iters,
+                        target: target.max(iters),
+                        is_preview,
+                    }
+                } else {
+                    CastleStepStatus {
+                        done: false,
+                        iterations: bsess.iterations_done(),
+                        target,
+                        is_preview,
+                    }
+                }
+            }
+        }
+    }
+
+    fn choose(&mut self, battle: &mut Battle, dex: &Dex, legal: &[SearchChoice]) -> SearchChoice {
+        self.prepare_decision(battle, dex, legal);
+        while self.pending_decision.is_none() && self.pending_session.is_some() {
+            let _ = self.step_decision(u32::MAX);
+        }
+        let chosen = self
+            .pending_decision
+            .take()
+            .and_then(|d| {
+                self.last_value = d.value;
+                self.last_iters = d.iters;
+                d.choice
+            })
+            .and_then(|s| find_choice(dex, legal, &s));
+        self.pending_session = None;
+        self.pending_is_preview = false;
+        chosen.unwrap_or(legal[0])
+    }
+
+    fn last_decision_value(&self) -> f64 {
+        self.last_value
+    }
+
+    fn last_decision_iterations(&self) -> u32 {
+        self.last_iters
+    }
+}
+
 /// Core match controller (shared by WASM export and native Rust unit tests).
 pub struct RefugeCore {
     bot_name: String,
@@ -1377,7 +1789,7 @@ pub struct RefugeCore {
     player_sets: Vec<PokemonSet>,
     player_item_ids: Vec<String>,
     battle: Battle,
-    bot_agent: BlindAgent,
+    bot_agent: Gen2CastleRefugeAgent,
     renderer: CastleLogRenderer,
     turn_logs: Vec<String>,
     last_turn_html: String,
@@ -1472,16 +1884,17 @@ impl RefugeCore {
         } else {
             preview_iters.max(200)
         };
-        let rm_cfg = RmConfig {
-            c: a.prod_search_c,
-            iterations: effective_battle_iters,
-            ..RmConfig::default()
-        };
-        let mut bot_agent = BlindAgent::new(rm_cfg, Arc::clone(&a.meta_pool), rng.next())
-            .with_preview_iterations(effective_preview_iters);
-        if use_adaptive {
-            bot_agent = bot_agent.with_adaptive_battle_budget();
-        }
+        let mut bot_agent = Gen2CastleRefugeAgent::new(
+            0,
+            &bot_sets,
+            &a.castle_pool,
+            rng.next(),
+            effective_battle_iters,
+            effective_preview_iters,
+            use_adaptive,
+        );
+        // Prime initial Team Preview `|poke|` lines so `set_rematch_history` can match immediately.
+        let _ = bot_agent.sync_channel(&mut battle, &a.dex);
 
         let renderer = CastleLogRenderer::new(bot_name.clone(), player_name.clone());
 
@@ -1525,40 +1938,16 @@ impl RefugeCore {
         )
     }
 
-    pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>) {
-        self.bot_agent
-            .set_rematch_observer(prev_obs, DEFAULT_REMATCH_SAME_PROB);
-    }
-
     /// The browser supplies only its most recent log per public roster.
     /// Let the same observer as Castle select the prior before any pondering.
     pub fn set_rematch_history(&mut self, history: &[Vec<String>]) -> bool {
-        let dex = &assets().dex;
-        let preview = |lines: &[String]| {
-            ProtocolTracker::observe_preview_lines(dex, 0, Ruleset::castle_free(), lines)
-        };
-        let Some(current) = preview(&self.battle.log) else {
-            return false;
-        };
-        let candidates = history.iter().map(|lines| preview(lines).map(|obs| (obs, lines)));
-        match current.latest_rematch(candidates) {
-            Some(lines) => self.set_rematch_protocol_lines(lines),
-            None => false,
-        }
+        let _ = self.bot_agent.sync_channel(&mut self.battle, &assets().dex);
+        self.bot_agent.set_rematch_history(history)
     }
 
     pub fn set_rematch_protocol_lines(&mut self, lines: &[String]) -> bool {
-        let a = assets();
-        let Some(obs) =
-            ProtocolTracker::observe_protocol_lines(&a.dex, 0, Ruleset::castle_free(), lines)
-        else {
-            return false;
-        };
-        if !obs.has_set_evidence() {
-            return false;
-        }
-        self.set_rematch_observer(Arc::new(obs));
-        true
+        let _ = self.bot_agent.sync_channel(&mut self.battle, &assets().dex);
+        self.bot_agent.set_rematch_protocol_lines(lines)
     }
 
     pub fn export_protocol_log(&self) -> Vec<String> {
@@ -1570,9 +1959,7 @@ impl RefugeCore {
     }
 
     pub fn rematch_active(&self) -> bool {
-        self.bot_agent
-            .belief()
-            .is_some_and(|b| b.rematch_active())
+        self.bot_agent.rematch_active()
     }
 
     /// Incrementally advance background pondering for the bot's current decision point
@@ -1601,8 +1988,8 @@ impl RefugeCore {
             });
         }
         self.bot_agent
-            .prepare_decision(&self.battle, &a.dex, 0, &bot_choices);
-        let st = self.bot_agent.step_decision(&a.dex, budget);
+            .prepare_decision(&mut self.battle, &a.dex, &bot_choices);
+        let st = self.bot_agent.step_decision(budget);
         json!({
             "active": true,
             "done": st.done,
@@ -1657,7 +2044,7 @@ impl RefugeCore {
         if bot_choices.is_empty() {
             return Err("AI側の選出候補がありません。".into());
         }
-        let bot_pick = self.bot_agent.choose(&self.battle, &a.dex, 0, &bot_choices);
+        let bot_pick = self.bot_agent.choose(&mut self.battle, &a.dex, &bot_choices);
         let player_pick = SearchChoice::Team(picks);
 
         self.battle
@@ -1708,7 +2095,7 @@ impl RefugeCore {
         let bot_pick = if bot_choices.is_empty() {
             None
         } else {
-            Some(self.bot_agent.choose(&self.battle, &a.dex, 0, &bot_choices))
+            Some(self.bot_agent.choose(&mut self.battle, &a.dex, &bot_choices))
         };
 
         self.battle
@@ -1726,7 +2113,7 @@ impl RefugeCore {
             if b_choices.is_empty() {
                 break;
             }
-            let b_pick = self.bot_agent.choose(&self.battle, &a.dex, 0, &b_choices);
+            let b_pick = self.bot_agent.choose(&mut self.battle, &a.dex, &b_choices);
             self.battle
                 .apply_choices(&a.dex, [Some(b_pick), None])
                 .map_err(|e| format!("相手の交代処理に失敗しました: {e:?}"))?;
@@ -2660,11 +3047,11 @@ pub fn eval_validate_team(input_json: String, format: String) -> String {
 }
 
 /// Step-by-step bot-vs-bot evaluator match running `Ruleset::castle_free()` and
-/// symmetric `BlindAgent` (policy-v13) on both sides inside a Web Worker.
+/// symmetric `gen2-castle-bot` (`policy-v14`) on both sides inside a Web Worker.
 #[wasm_bindgen]
 pub struct EvalMatch {
     battle: Battle,
-    agents: [BlindAgent; 2],
+    agents: [Gen2CastleRefugeAgent; 2],
     player_side: usize,
     turn_limit: u32,
     pending_side: Option<usize>,
@@ -2777,24 +3164,29 @@ impl EvalMatch {
         } else {
             preview_iters.max(200)
         };
-        let make_agent = |seed_word: u32| {
+        let make_agent = |side: usize, own_sets: &[PokemonSet], seed_word: u32| {
             let mut r = SplitMix64::new((seed_word as u64) ^ 0xbf58476d1ce4e5b9);
-            let rm_cfg = RmConfig {
-                c: a.prod_search_c,
-                iterations: effective_battle_iters,
-                ..RmConfig::default()
-            };
-            let mut ag = BlindAgent::new(rm_cfg, Arc::clone(&a.meta_pool), r.next())
-                .with_preview_iterations(effective_preview_iters);
-            if use_adaptive {
-                ag = ag.with_adaptive_battle_budget();
-            }
-            ag
+            Gen2CastleRefugeAgent::new(
+                side,
+                own_sets,
+                &a.castle_pool,
+                r.next(),
+                effective_battle_iters,
+                effective_preview_iters,
+                use_adaptive,
+            )
         };
+
+        let mut agents = [
+            make_agent(0, &p1_sets, agent0_seed_word),
+            make_agent(1, &p2_sets, agent1_seed_word),
+        ];
+        let _ = agents[0].sync_channel(&mut battle, &a.dex);
+        let _ = agents[1].sync_channel(&mut battle, &a.dex);
 
         Ok(Self {
             battle,
-            agents: [make_agent(agent0_seed_word), make_agent(agent1_seed_word)],
+            agents,
             player_side: player_side as usize,
             turn_limit: turn_limit.max(1),
             pending_side: None,
@@ -2890,12 +3282,12 @@ impl EvalMatch {
                 return Err("対戦の次の行動要求が見つかりません。".into());
             };
             let legal = self.battle.legal_choices(&a.dex, s);
-            self.agents[s].prepare_decision(&self.battle, &a.dex, s, &legal);
+            self.agents[s].prepare_decision(&mut self.battle, &a.dex, &legal);
             self.pending_side = Some(s);
         }
 
         let s = self.pending_side.unwrap();
-        let st = self.agents[s].step_decision(&a.dex, slice_iters.max(1));
+        let st = self.agents[s].step_decision(slice_iters.max(1));
         if !st.done {
             return Ok(json!({
                 "done": false,
@@ -2908,7 +3300,7 @@ impl EvalMatch {
         }
 
         let legal = self.battle.legal_choices(&a.dex, s);
-        let chosen = self.agents[s].choose(&self.battle, &a.dex, s, &legal);
+        let chosen = self.agents[s].choose(&mut self.battle, &a.dex, &legal);
         if let SearchChoice::Team(slots) = chosen {
             let picked: Vec<u8> = slots.into_iter().filter(|&x| x != 0).collect();
             self.selections[s] = Some(picked);

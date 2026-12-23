@@ -35,6 +35,18 @@ opt-level = 2
 [profile.test.package.nc2000-engine]
 opt-level = 2
 
+[profile.dev.package.gen2-castle-engine]
+opt-level = 2
+
+[profile.test.package.gen2-castle-engine]
+opt-level = 2
+
+[profile.dev.package.gen2-castle-bot]
+opt-level = 2
+
+[profile.test.package.gen2-castle-bot]
+opt-level = 2
+
 [profile.dev.package.conformance]
 opt-level = 1
 

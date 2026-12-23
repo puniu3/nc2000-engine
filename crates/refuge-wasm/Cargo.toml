@@ -10,6 +10,8 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+gen2-castle-engine = { path = "../castle-engine" }
+gen2-castle-bot = { path = "../castle-bot" }
 nc2000-engine = { path = "../engine" }
 nc2000-bot = { path = "../bot", default-features = false }
 serde = { workspace = true }
