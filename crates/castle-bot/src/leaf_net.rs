@@ -1919,11 +1919,36 @@ impl VnetWorldLut {
                 let acc = &mut self.mon_static_acc[s][sl];
                 acc.fill(0.0);
                 acc[..d_mon].copy_from_slice(&weights.b_mon_pad[..d_mon]);
-                for (i, x) in sv.into_iter().enumerate() {
-                    if x != 0.0 {
-                        let row = &weights.w_mon_reord_t[i * d_mon..(i + 1) * d_mon];
-                        for (a, &w) in acc[..d_mon].iter_mut().zip(row) {
-                            *a += w * x;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if VnetWeights::x86_use_avx2_fma() {
+                        unsafe {
+                            VnetWeights::accum_mon_static_x86_avx2(
+                                acc,
+                                d_mon,
+                                &weights.w_mon_reord_t,
+                                &sv,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            VnetWeights::accum_mon_static_x86_sse2(
+                                acc,
+                                d_mon,
+                                &weights.w_mon_reord_t,
+                                &sv,
+                            );
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    for (i, x) in sv.into_iter().enumerate() {
+                        if x != 0.0 {
+                            let row = &weights.w_mon_reord_t[i * d_mon..(i + 1) * d_mon];
+                            for (a, &w) in acc[..d_mon].iter_mut().zip(row) {
+                                *a += w * x;
+                            }
                         }
                     }
                 }
@@ -2026,41 +2051,11 @@ impl VnetWorldLut {
                 } else {
                     let acc = &mut self.mon_static_acc[s][sl];
                     acc.copy_from_slice(&weights.b_mon_pad);
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        if VnetWeights::x86_use_avx2_fma() {
-                            unsafe {
-                                VnetWeights::accum_mon_static_x86_avx2(
-                                    acc,
-                                    &weights.w_mon_reord_t,
-                                    &sv,
-                                );
-                            }
-                        } else {
-                            unsafe {
-                                VnetWeights::accum_mon_static_x86_sse2(
-                                    acc,
-                                    &weights.w_mon_reord_t,
-                                    &sv,
-                                );
-                            }
-                        }
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        let (rows, _) = weights.w_mon_reord_t.as_chunks::<28>();
-                        for (row, x) in rows.iter().zip(sv) {
-                            if x != 0.0 {
-                                for (a, &w) in acc.iter_mut().zip(row) {
-                                    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
-                                    {
-                                        *a = w.mul_add(x, *a);
-                                    }
-                                    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
-                                    {
-                                        *a += w * x;
-                                    }
-                                }
+                    let (rows, _) = weights.w_mon_reord_t.as_chunks::<28>();
+                    for (row, x) in rows.iter().zip(sv) {
+                        if x != 0.0 {
+                            for (a, &w) in acc.iter_mut().zip(row) {
+                                *a = w.mul_add(x, *a);
                             }
                         }
                     }
@@ -6094,39 +6089,60 @@ impl VnetWeights {
     #[cfg(target_arch = "x86_64")]
     #[allow(dead_code)]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn accum_mon_static_x86_avx2(acc: &mut [f32; 28], w_mon_reord_t: &[f32], sv: &[f32]) {
+    unsafe fn accum_mon_static_x86_avx2(
+        acc: &mut [f32; 28],
+        d_mon: usize,
+        w_mon_reord_t: &[f32],
+        sv: &[f32],
+    ) {
         use core::arch::x86_64::*;
+        let v8 = d_mon / 8;
+        let tail4 = (d_mon & 4) != 0;
         let ap = acc.as_mut_ptr();
-        let mut a0 = _mm256_loadu_ps(ap);
-        let mut a1 = _mm256_loadu_ps(ap.add(8));
-        let mut a2 = _mm256_loadu_ps(ap.add(16));
-        let mut a3 = _mm_loadu_ps(ap.add(24));
+        let mut a8 = [_mm256_setzero_ps(); 4];
+        for c in 0..v8 {
+            a8[c] = _mm256_loadu_ps(ap.add(c * 8));
+        }
+        let mut a4 = if tail4 {
+            _mm_loadu_ps(ap.add(v8 * 8))
+        } else {
+            _mm_setzero_ps()
+        };
         let wp = w_mon_reord_t.as_ptr();
         for (row_i, &xk) in sv.iter().enumerate() {
             if xk == 0.0 {
                 continue;
             }
             let vx8 = _mm256_set1_ps(xk);
-            let vx4 = _mm_set1_ps(xk);
-            let row = wp.add(row_i * 28);
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(row), vx8, a0);
-            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(8)), vx8, a1);
-            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(16)), vx8, a2);
-            a3 = _mm_fmadd_ps(_mm_loadu_ps(row.add(24)), vx4, a3);
+            let row = wp.add(row_i * d_mon);
+            for c in 0..v8 {
+                a8[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), vx8, a8[c]);
+            }
+            if tail4 {
+                a4 = _mm_fmadd_ps(_mm_loadu_ps(row.add(v8 * 8)), _mm_set1_ps(xk), a4);
+            }
         }
-        _mm256_storeu_ps(ap, a0);
-        _mm256_storeu_ps(ap.add(8), a1);
-        _mm256_storeu_ps(ap.add(16), a2);
-        _mm_storeu_ps(ap.add(24), a3);
+        for c in 0..v8 {
+            _mm256_storeu_ps(ap.add(c * 8), a8[c]);
+        }
+        if tail4 {
+            _mm_storeu_ps(ap.add(v8 * 8), a4);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[allow(dead_code)]
-    unsafe fn accum_mon_static_x86_sse2(acc: &mut [f32; 28], w_mon_reord_t: &[f32], sv: &[f32]) {
+    unsafe fn accum_mon_static_x86_sse2(
+        acc: &mut [f32; 28],
+        d_mon: usize,
+        w_mon_reord_t: &[f32],
+        sv: &[f32],
+    ) {
         use core::arch::x86_64::*;
+        let v4 = d_mon / 4;
         let ap = acc.as_mut_ptr();
         let mut a = [_mm_setzero_ps(); 7];
-        for c in 0..7 {
+        for c in 0..v4 {
             a[c] = _mm_loadu_ps(ap.add(c * 4));
         }
         let wp = w_mon_reord_t.as_ptr();
@@ -6135,12 +6151,12 @@ impl VnetWeights {
                 continue;
             }
             let vx = _mm_set1_ps(xk);
-            let row = wp.add(row_i * 28);
-            for c in 0..7 {
+            let row = wp.add(row_i * d_mon);
+            for c in 0..v4 {
                 a[c] = _mm_add_ps(a[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx));
             }
         }
-        for c in 0..7 {
+        for c in 0..v4 {
             _mm_storeu_ps(ap.add(c * 4), a[c]);
         }
     }
@@ -6272,47 +6288,15 @@ impl VnetWeights {
                     let x = &f.mon[s][sl][..self.mon_f];
                     if use_reord {
                         let wp = self.w_mon_reord_t.as_ptr();
-                        if d_mon == 28 {
-                            if let Some((acc_lut, _)) =
-                                mon_static.filter(|(_, valid)| valid[s][sl])
-                            {
-                                let lp = acc_lut[s][sl].as_ptr();
-                                for c in 0..v8_d {
-                                    acc8[c] = _mm256_loadu_ps(lp.add(c * 8));
-                                }
-                                if tail4_d {
-                                    acc4 = _mm_loadu_ps(lp.add(v8_d * 8));
-                                }
-                            } else {
-                                let bp = self.b_mon_pad.as_ptr();
-                                for c in 0..v8_d {
-                                    acc8[c] = _mm256_loadu_ps(bp.add(c * 8));
-                                }
-                                if tail4_d {
-                                    acc4 = _mm_loadu_ps(bp.add(v8_d * 8));
-                                }
-                                for (row_i, &k) in MON_STATIC_IDX.iter().enumerate() {
-                                    let xk = *x.get_unchecked(k);
-                                    if xk == 0.0 {
-                                        continue;
-                                    }
-                                    let vx8 = _mm256_set1_ps(xk);
-                                    let row = wp.add(row_i * d_mon);
-                                    for c in 0..v8_d {
-                                        acc8[c] = _mm256_fmadd_ps(
-                                            _mm256_loadu_ps(row.add(c * 8)),
-                                            vx8,
-                                            acc8[c],
-                                        );
-                                    }
-                                    if tail4_d {
-                                        acc4 = _mm_fmadd_ps(
-                                            _mm_loadu_ps(row.add(v8_d * 8)),
-                                            _mm_set1_ps(xk),
-                                            acc4,
-                                        );
-                                    }
-                                }
+                        if let Some((acc_lut, _)) =
+                            mon_static.filter(|(_, valid)| valid[s][sl])
+                        {
+                            let lp = acc_lut[s][sl].as_ptr();
+                            for c in 0..v8_d {
+                                acc8[c] = _mm256_loadu_ps(lp.add(c * 8));
+                            }
+                            if tail4_d {
+                                acc4 = _mm_loadu_ps(lp.add(v8_d * 8));
                             }
                         } else {
                             let bp = self.b_mon_pad.as_ptr();
@@ -6745,33 +6729,12 @@ impl VnetWeights {
                     let x = &f.mon[s][sl][..self.mon_f];
                     if use_reord {
                         let wp = self.w_mon_reord_t.as_ptr();
-                        if d_mon == 28 {
-                            if let Some((acc_lut, _)) =
-                                mon_static.filter(|(_, valid)| valid[s][sl])
-                            {
-                                let lp = acc_lut[s][sl].as_ptr();
-                                for c in 0..v_dmon {
-                                    acc[c] = _mm_loadu_ps(lp.add(c * 4));
-                                }
-                            } else {
-                                let bp = self.b_mon_pad.as_ptr();
-                                for c in 0..v_dmon {
-                                    acc[c] = _mm_loadu_ps(bp.add(c * 4));
-                                }
-                                for (row_i, &k) in MON_STATIC_IDX.iter().enumerate() {
-                                    let xk = *x.get_unchecked(k);
-                                    if xk == 0.0 {
-                                        continue;
-                                    }
-                                    let vx = _mm_set1_ps(xk);
-                                    let row = wp.add(row_i * d_mon);
-                                    for c in 0..v_dmon {
-                                        acc[c] = _mm_add_ps(
-                                            acc[c],
-                                            _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx),
-                                        );
-                                    }
-                                }
+                        if let Some((acc_lut, _)) =
+                            mon_static.filter(|(_, valid)| valid[s][sl])
+                        {
+                            let lp = acc_lut[s][sl].as_ptr();
+                            for c in 0..v_dmon {
+                                acc[c] = _mm_loadu_ps(lp.add(c * 4));
                             }
                         } else {
                             let bp = self.b_mon_pad.as_ptr();
