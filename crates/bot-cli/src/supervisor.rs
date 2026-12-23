@@ -58,6 +58,35 @@ fn sup_log(msg: &str) {
     safe_eprintln(&format!("[nc2000-bot {}] {msg}", utc_now_iso()));
 }
 
+/// Safe default 0-ULP parallel search thread count for the consumer appliance binary:
+/// matches physical cores on HT desktop/laptop CPUs (`2C/4T -> 2T`, `4C/8T -> 4T`, capped at `4`)
+/// while staying `1T` on 1-vCPU hosts and honoring `BARN_THREADS` / `BARN_THREADS_FILE`.
+fn auto_search_threads_for_logical(logical: usize) -> usize {
+    if logical <= 1 {
+        1
+    } else {
+        (logical / 2).clamp(2, 4)
+    }
+}
+
+fn configure_worker_search_threads() -> usize {
+    let env_configured = ["BARN_THREADS_FILE", "BARN_THREADS"].iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    });
+    if !env_configured {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let target = auto_search_threads_for_logical(logical);
+        gen2_castle_bot::threads::set_default_threads(target);
+        nc2000_bot::threads::set_default_threads(target);
+    }
+    gen2_castle_bot::threads::current_threads()
+}
+
 fn emit_ctrl(event: &str) {
     let line = format!("{CTRL_PREFIX}{}", json!({ "event": event }));
     let mut out = io::stdout().lock();
@@ -816,6 +845,9 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
     let _ = load_dex();
     let _ = load_learnsets();
 
+    let search_threads = configure_worker_search_threads();
+    sup_log(&format!("worker configured search_threads={search_threads}"));
+
     let control = ServiceControl::new();
 
     // Stdin command listener: also detects parent Supervisor death (EOF) immediately.
@@ -875,6 +907,7 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                     "ts": utc_now_iso(),
                     "started_at": started_iso,
                     "pid": std::process::id(),
+                    "search_threads": search_threads,
                     "version": version_info(),
                     "discord_enabled": disc_on,
                     "discord_connected": ctrl.is_discord_connected(),
@@ -973,4 +1006,21 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_search_threads_for_logical;
+
+    #[test]
+    fn auto_search_threads_matches_physical_core_curve() {
+        assert_eq!(auto_search_threads_for_logical(0), 1);
+        assert_eq!(auto_search_threads_for_logical(1), 1);
+        assert_eq!(auto_search_threads_for_logical(2), 2);
+        assert_eq!(auto_search_threads_for_logical(3), 2);
+        assert_eq!(auto_search_threads_for_logical(4), 2);
+        assert_eq!(auto_search_threads_for_logical(6), 3);
+        assert_eq!(auto_search_threads_for_logical(8), 4);
+        assert_eq!(auto_search_threads_for_logical(16), 4);
+    }
 }

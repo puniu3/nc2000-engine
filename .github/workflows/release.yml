@@ -79,15 +79,18 @@ jobs:
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Install Rust toolchain with musl target
+      - name: Install Rust toolchain with musl target & llvm-tools (for PGO)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+          components: llvm-tools
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build static x86_64-unknown-linux-musl release
+      - name: Build PGO-optimized static x86_64-unknown-linux-musl release
+        env:
+          NC2000_PGO: '1'
         run: bash tools/build-bot-release.sh
 
       - name: Upload built release bundle

@@ -2026,11 +2026,41 @@ impl VnetWorldLut {
                 } else {
                     let acc = &mut self.mon_static_acc[s][sl];
                     acc.copy_from_slice(&weights.b_mon_pad);
-                    let (rows, _) = weights.w_mon_reord_t.as_chunks::<28>();
-                    for (row, x) in rows.iter().zip(sv) {
-                        if x != 0.0 {
-                            for (a, &w) in acc.iter_mut().zip(row) {
-                                *a = w.mul_add(x, *a);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if VnetWeights::x86_use_avx2_fma() {
+                            unsafe {
+                                VnetWeights::accum_mon_static_x86_avx2(
+                                    acc,
+                                    &weights.w_mon_reord_t,
+                                    &sv,
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                VnetWeights::accum_mon_static_x86_sse2(
+                                    acc,
+                                    &weights.w_mon_reord_t,
+                                    &sv,
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let (rows, _) = weights.w_mon_reord_t.as_chunks::<28>();
+                        for (row, x) in rows.iter().zip(sv) {
+                            if x != 0.0 {
+                                for (a, &w) in acc.iter_mut().zip(row) {
+                                    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+                                    {
+                                        *a = w.mul_add(x, *a);
+                                    }
+                                    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+                                    {
+                                        *a += w * x;
+                                    }
+                                }
                             }
                         }
                     }
@@ -4044,7 +4074,8 @@ pub(crate) fn fast_exp_f32(x: f32) -> f32 {
     p * pow2
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[allow(dead_code)]
 #[inline(always)]
 fn silu_f32(x: f32) -> f32 {
     x / (1.0 + fast_exp_f32(-x))
@@ -4052,7 +4083,8 @@ fn silu_f32(x: f32) -> f32 {
 
 /// 4-lane auto-vectorizable (`fmla.4s` / AVX) dot product with exact sign-preservation:
 /// `dot_f32(w, -x) == -dot_f32(w, x)` bit-for-bit in IEEE-754!
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[allow(dead_code)]
 #[inline(always)]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = [0.0f32; 4];
@@ -4691,12 +4723,21 @@ impl VnetWeights {
             }
             return unsafe { self.eval_features_neon(f) };
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = (mon_static_h, mon_static_h16);
+            return self.eval_features_x86(f, mon_static);
+        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             let _ = (mon_static_h, mon_static_h16);
             return unsafe { self.eval_features_wasm_simd128(f, mon_static) };
         }
-        #[cfg(all(not(target_arch = "aarch64"), not(all(target_arch = "wasm32", target_feature = "simd128"))))]
+        #[cfg(all(
+            not(target_arch = "aarch64"),
+            not(target_arch = "x86_64"),
+            not(all(target_arch = "wasm32", target_feature = "simd128"))
+        ))]
         {
             let _ = (mon_static, mon_static_h, mon_static_h16);
             self.eval_features_scalar(f)
@@ -6024,7 +6065,983 @@ impl VnetWeights {
         antisym_sigmoid(z)
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(all(target_arch = "wasm32", target_feature = "simd128"))))]
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn x86_use_avx2_fma() -> bool {
+        #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
+        {
+            true
+        }
+        #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+        {
+            use core::sync::atomic::{AtomicU8, Ordering};
+            static X86_VNET_DISPATCH: AtomicU8 = AtomicU8::new(0);
+            let mut mode = X86_VNET_DISPATCH.load(Ordering::Relaxed);
+            if mode == 0 {
+                mode = if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    2
+                } else {
+                    1
+                };
+                X86_VNET_DISPATCH.store(mode, Ordering::Relaxed);
+            }
+            mode == 2
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn accum_mon_static_x86_avx2(acc: &mut [f32; 28], w_mon_reord_t: &[f32], sv: &[f32]) {
+        use core::arch::x86_64::*;
+        let ap = acc.as_mut_ptr();
+        let mut a0 = _mm256_loadu_ps(ap);
+        let mut a1 = _mm256_loadu_ps(ap.add(8));
+        let mut a2 = _mm256_loadu_ps(ap.add(16));
+        let mut a3 = _mm_loadu_ps(ap.add(24));
+        let wp = w_mon_reord_t.as_ptr();
+        for (row_i, &xk) in sv.iter().enumerate() {
+            if xk == 0.0 {
+                continue;
+            }
+            let vx8 = _mm256_set1_ps(xk);
+            let vx4 = _mm_set1_ps(xk);
+            let row = wp.add(row_i * 28);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(row), vx8, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(8)), vx8, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(16)), vx8, a2);
+            a3 = _mm_fmadd_ps(_mm_loadu_ps(row.add(24)), vx4, a3);
+        }
+        _mm256_storeu_ps(ap, a0);
+        _mm256_storeu_ps(ap.add(8), a1);
+        _mm256_storeu_ps(ap.add(16), a2);
+        _mm_storeu_ps(ap.add(24), a3);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(dead_code)]
+    unsafe fn accum_mon_static_x86_sse2(acc: &mut [f32; 28], w_mon_reord_t: &[f32], sv: &[f32]) {
+        use core::arch::x86_64::*;
+        let ap = acc.as_mut_ptr();
+        let mut a = [_mm_setzero_ps(); 7];
+        for c in 0..7 {
+            a[c] = _mm_loadu_ps(ap.add(c * 4));
+        }
+        let wp = w_mon_reord_t.as_ptr();
+        for (row_i, &xk) in sv.iter().enumerate() {
+            if xk == 0.0 {
+                continue;
+            }
+            let vx = _mm_set1_ps(xk);
+            let row = wp.add(row_i * 28);
+            for c in 0..7 {
+                a[c] = _mm_add_ps(a[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx));
+            }
+        }
+        for c in 0..7 {
+            _mm_storeu_ps(ap.add(c * 4), a[c]);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn eval_features_x86(
+        &self,
+        f: &VnetFeatures,
+        mon_static: Option<(&[[[f32; 28]; 3]; 2], [[bool; 3]; 2])>,
+    ) -> f64 {
+        if Self::x86_use_avx2_fma() {
+            unsafe { self.eval_features_x86_avx2(f, mon_static) }
+        } else {
+            unsafe { self.eval_features_x86_sse2(f, mon_static) }
+        }
+    }
+
+    /// Runtime-dispatched `x86_64` AVX2+FMA kernel (8-lane `ymm` + optional 4-lane `xmm` tail,
+    /// `mon_static` reuse, fused `bench1` Layer-1 fast path, vectorized SiLU, 0-ULP antisymmetry).
+    #[cfg(target_arch = "x86_64")]
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn eval_features_x86_avx2(
+        &self,
+        f: &VnetFeatures,
+        mon_static: Option<(&[[[f32; 28]; 3]; 2], [[bool; 3]; 2])>,
+    ) -> f64 {
+        use core::arch::x86_64::*;
+
+        #[inline(always)]
+        unsafe fn silu_f32x8(x: __m256) -> __m256 {
+            let neg_x = _mm256_sub_ps(_mm256_setzero_ps(), x);
+            let xc = _mm256_min_ps(
+                _mm256_max_ps(neg_x, _mm256_set1_ps(-87.3)),
+                _mm256_set1_ps(88.7),
+            );
+            let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm256_mul_ps(xc, _mm256_set1_ps(std::f32::consts::LOG2_E)),
+            );
+            let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(std::f32::consts::LN_2), xc);
+            let mut p = _mm256_fmadd_ps(
+                r,
+                _mm256_set1_ps(0.008333334),
+                _mm256_set1_ps(0.041666668),
+            );
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(0.16666667));
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(0.5));
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0));
+            p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0));
+            let ni = _mm256_cvtps_epi32(n);
+            let pow2 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+                ni,
+                _mm256_set1_epi32(127),
+            )));
+            let denom = _mm256_fmadd_ps(p, pow2, _mm256_set1_ps(1.0));
+            _mm256_div_ps(x, denom)
+        }
+
+        #[inline(always)]
+        unsafe fn silu_f32x4_fma(x: __m128) -> __m128 {
+            let neg_x = _mm_sub_ps(_mm_setzero_ps(), x);
+            let xc = _mm_min_ps(
+                _mm_max_ps(neg_x, _mm_set1_ps(-87.3)),
+                _mm_set1_ps(88.7),
+            );
+            let n = _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm_mul_ps(xc, _mm_set1_ps(std::f32::consts::LOG2_E)),
+            );
+            let r = _mm_fnmadd_ps(n, _mm_set1_ps(std::f32::consts::LN_2), xc);
+            let mut p = _mm_fmadd_ps(
+                r,
+                _mm_set1_ps(0.008333334),
+                _mm_set1_ps(0.041666668),
+            );
+            p = _mm_fmadd_ps(r, p, _mm_set1_ps(0.16666667));
+            p = _mm_fmadd_ps(r, p, _mm_set1_ps(0.5));
+            p = _mm_fmadd_ps(r, p, _mm_set1_ps(1.0));
+            p = _mm_fmadd_ps(r, p, _mm_set1_ps(1.0));
+            let ni = _mm_cvtps_epi32(n);
+            let pow2 = _mm_castsi128_ps(_mm_slli_epi32::<23>(_mm_add_epi32(
+                ni,
+                _mm_set1_epi32(127),
+            )));
+            let denom = _mm_fmadd_ps(p, pow2, _mm_set1_ps(1.0));
+            _mm_div_ps(x, denom)
+        }
+
+        let d_mon = self.d_mon;
+        let h1 = self.h1;
+        let h2 = self.h2;
+        let side_dim = self.side_dim();
+        let d_pad = self.d_mon_pad;
+        let h1_pad = self.h1_pad;
+        let h2_pad = self.h2_pad;
+        let v8_d = d_pad / 8;
+        let tail4_d = (d_pad & 4) != 0;
+        let v8_h1 = h1_pad / 8;
+        let tail4_h1 = (h1_pad & 4) != 0;
+        let v8_h2 = h2_pad / 8;
+        let tail4_h2 = (h2_pad & 4) != 0;
+
+        debug_assert!(v8_d <= 8 && v8_h1 <= 16 && v8_h2 <= 8 && side_dim <= 256);
+        let mut side_x = [[0.0f32; 256]; 2];
+        let mut n_b_side = [0usize; 2];
+        let zero8 = _mm256_setzero_ps();
+        let zero4 = _mm_setzero_ps();
+        let use_reord = !self.w_mon_reord_t.is_empty() && (d_mon == 28 || d_mon == 16);
+
+        for s in 0..2 {
+            let act = f.active_idx[s] as usize;
+            let mut e_act = [0.0f32; 64];
+            let mut e_sum = [0.0f32; 64];
+            let mut e_max = [0.0f32; 64];
+            let mut b_enc = [[0.0f32; 64]; 2];
+            let mut n_b = 0usize;
+
+            for sl in 0..3 {
+                if (f.alive_mask[s] & (1u8 << sl)) == 0 {
+                    continue;
+                }
+                let is_rev = (f.rev_mask[s] & (1u8 << sl)) != 0;
+                let mut enc = [0.0f32; 64];
+                if !is_rev {
+                    enc[..d_mon].copy_from_slice(&self.u_emb[..d_mon]);
+                } else {
+                    let mut acc8 = [zero8; 8];
+                    let mut acc4 = zero4;
+                    let x = &f.mon[s][sl][..self.mon_f];
+                    if use_reord {
+                        let wp = self.w_mon_reord_t.as_ptr();
+                        if d_mon == 28 {
+                            if let Some((acc_lut, _)) =
+                                mon_static.filter(|(_, valid)| valid[s][sl])
+                            {
+                                let lp = acc_lut[s][sl].as_ptr();
+                                for c in 0..v8_d {
+                                    acc8[c] = _mm256_loadu_ps(lp.add(c * 8));
+                                }
+                                if tail4_d {
+                                    acc4 = _mm_loadu_ps(lp.add(v8_d * 8));
+                                }
+                            } else {
+                                let bp = self.b_mon_pad.as_ptr();
+                                for c in 0..v8_d {
+                                    acc8[c] = _mm256_loadu_ps(bp.add(c * 8));
+                                }
+                                if tail4_d {
+                                    acc4 = _mm_loadu_ps(bp.add(v8_d * 8));
+                                }
+                                for (row_i, &k) in MON_STATIC_IDX.iter().enumerate() {
+                                    let xk = *x.get_unchecked(k);
+                                    if xk == 0.0 {
+                                        continue;
+                                    }
+                                    let vx8 = _mm256_set1_ps(xk);
+                                    let row = wp.add(row_i * d_mon);
+                                    for c in 0..v8_d {
+                                        acc8[c] = _mm256_fmadd_ps(
+                                            _mm256_loadu_ps(row.add(c * 8)),
+                                            vx8,
+                                            acc8[c],
+                                        );
+                                    }
+                                    if tail4_d {
+                                        acc4 = _mm_fmadd_ps(
+                                            _mm_loadu_ps(row.add(v8_d * 8)),
+                                            _mm_set1_ps(xk),
+                                            acc4,
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            let bp = self.b_mon_pad.as_ptr();
+                            for c in 0..v8_d {
+                                acc8[c] = _mm256_loadu_ps(bp.add(c * 8));
+                            }
+                            if tail4_d {
+                                acc4 = _mm_loadu_ps(bp.add(v8_d * 8));
+                            }
+                            for (row_i, &k) in MON_STATIC_IDX.iter().enumerate() {
+                                let xk = *x.get_unchecked(k);
+                                if xk == 0.0 {
+                                    continue;
+                                }
+                                let vx8 = _mm256_set1_ps(xk);
+                                let row = wp.add(row_i * d_mon);
+                                for c in 0..v8_d {
+                                    acc8[c] = _mm256_fmadd_ps(
+                                        _mm256_loadu_ps(row.add(c * 8)),
+                                        vx8,
+                                        acc8[c],
+                                    );
+                                }
+                                if tail4_d {
+                                    acc4 = _mm_fmadd_ps(
+                                        _mm_loadu_ps(row.add(v8_d * 8)),
+                                        _mm_set1_ps(xk),
+                                        acc4,
+                                    );
+                                }
+                            }
+                        }
+                        let st_off = MON_STATIC_IDX.len();
+                        for (i, &k) in MON_STATUS_IDX.iter().enumerate() {
+                            let xk = *x.get_unchecked(k);
+                            if xk == 0.0 {
+                                continue;
+                            }
+                            let vx8 = _mm256_set1_ps(xk);
+                            let row = wp.add((st_off + i) * d_mon);
+                            for c in 0..v8_d {
+                                acc8[c] = _mm256_fmadd_ps(
+                                    _mm256_loadu_ps(row.add(c * 8)),
+                                    vx8,
+                                    acc8[c],
+                                );
+                            }
+                            if tail4_d {
+                                acc4 = _mm_fmadd_ps(
+                                    _mm_loadu_ps(row.add(v8_d * 8)),
+                                    _mm_set1_ps(xk),
+                                    acc4,
+                                );
+                            }
+                        }
+                        let dyn_off = st_off + MON_STATUS_IDX.len();
+                        for (i, &k) in MON_DYN_IDX.iter().enumerate() {
+                            let xk = *x.get_unchecked(k);
+                            if xk == 0.0 {
+                                continue;
+                            }
+                            let vx8 = _mm256_set1_ps(xk);
+                            let row = wp.add((dyn_off + i) * d_mon);
+                            for c in 0..v8_d {
+                                acc8[c] = _mm256_fmadd_ps(
+                                    _mm256_loadu_ps(row.add(c * 8)),
+                                    vx8,
+                                    acc8[c],
+                                );
+                            }
+                            if tail4_d {
+                                acc4 = _mm_fmadd_ps(
+                                    _mm_loadu_ps(row.add(v8_d * 8)),
+                                    _mm_set1_ps(xk),
+                                    acc4,
+                                );
+                            }
+                        }
+                    } else {
+                        let bp = self.b_mon_pad.as_ptr();
+                        for c in 0..v8_d {
+                            acc8[c] = _mm256_loadu_ps(bp.add(c * 8));
+                        }
+                        if tail4_d {
+                            acc4 = _mm_loadu_ps(bp.add(v8_d * 8));
+                        }
+                        let wp = self.w_mon_t.as_ptr();
+                        for k in 0..self.mon_f {
+                            let xk = *x.get_unchecked(k);
+                            if xk == 0.0 {
+                                continue;
+                            }
+                            let vx8 = _mm256_set1_ps(xk);
+                            let row = wp.add(k * d_pad);
+                            for c in 0..v8_d {
+                                acc8[c] = _mm256_fmadd_ps(
+                                    _mm256_loadu_ps(row.add(c * 8)),
+                                    vx8,
+                                    acc8[c],
+                                );
+                            }
+                            if tail4_d {
+                                acc4 = _mm_fmadd_ps(
+                                    _mm_loadu_ps(row.add(v8_d * 8)),
+                                    _mm_set1_ps(xk),
+                                    acc4,
+                                );
+                            }
+                        }
+                    }
+                    let ep = enc.as_mut_ptr();
+                    for c in 0..v8_d {
+                        _mm256_storeu_ps(ep.add(c * 8), silu_f32x8(acc8[c]));
+                    }
+                    if tail4_d {
+                        _mm_storeu_ps(ep.add(v8_d * 8), silu_f32x4_fma(acc4));
+                    }
+                }
+                if sl == act {
+                    e_act[..d_mon].copy_from_slice(&enc[..d_mon]);
+                } else {
+                    b_enc[n_b][..d_mon].copy_from_slice(&enc[..d_mon]);
+                    n_b += 1;
+                }
+            }
+            n_b_side[s] = n_b;
+
+            if n_b == 1 {
+                e_sum[..d_mon].copy_from_slice(&b_enc[0][..d_mon]);
+                e_max[..d_mon].copy_from_slice(&b_enc[0][..d_mon]);
+            } else if n_b == 2 {
+                let b0p = b_enc[0].as_ptr();
+                let b1p = b_enc[1].as_ptr();
+                let sp = e_sum.as_mut_ptr();
+                let mp = e_max.as_mut_ptr();
+                for c in 0..v8_d {
+                    let v0 = _mm256_loadu_ps(b0p.add(c * 8));
+                    let v1 = _mm256_loadu_ps(b1p.add(c * 8));
+                    _mm256_storeu_ps(sp.add(c * 8), _mm256_add_ps(v0, v1));
+                    _mm256_storeu_ps(mp.add(c * 8), _mm256_max_ps(v0, v1));
+                }
+                if tail4_d {
+                    let off = v8_d * 8;
+                    let v0 = _mm_loadu_ps(b0p.add(off));
+                    let v1 = _mm_loadu_ps(b1p.add(off));
+                    _mm_storeu_ps(sp.add(off), _mm_add_ps(v0, v1));
+                    _mm_storeu_ps(mp.add(off), _mm_max_ps(v0, v1));
+                }
+            }
+
+            let dst = &mut side_x[s];
+            dst[0..d_mon].copy_from_slice(&e_act[..d_mon]);
+            dst[d_mon..2 * d_mon].copy_from_slice(&e_sum[..d_mon]);
+            dst[2 * d_mon..3 * d_mon].copy_from_slice(&e_max[..d_mon]);
+            dst[3 * d_mon..side_dim].copy_from_slice(&f.field[s][..self.fld_f]);
+        }
+
+        let mut xs_buf = [0.0f32; 256];
+        let mut xd_buf = [0.0f32; 256];
+        let mut lin_acc = 0.0f64;
+        let has_lin = !self.w_lin.is_empty();
+        for k in 0..side_dim {
+            let x0 = *side_x[0].get_unchecked(k);
+            let x1 = *side_x[1].get_unchecked(k);
+            let xs = x0 + x1;
+            let xd = x0 - x1;
+            *xs_buf.get_unchecked_mut(k) = xs;
+            *xd_buf.get_unchecked_mut(k) = xd;
+            if has_lin && xd != 0.0 {
+                lin_acc += (*self.w_lin.get_unchecked(k) as f64) * (xd as f64);
+            }
+        }
+
+        // Layer 1 pass A (`a_acc`) and pass D (`d_acc`), using fused `bench1` rows when `max_nb <= 1`
+        let mut a8 = [zero8; 16];
+        let mut a4 = zero4;
+        let b1p = self.b1_pad.as_ptr();
+        for c in 0..v8_h1 {
+            a8[c] = _mm256_loadu_ps(b1p.add(c * 8));
+        }
+        if tail4_h1 {
+            a4 = _mm_loadu_ps(b1p.add(v8_h1 * 8));
+        }
+        let max_nb = n_b_side[0].max(n_b_side[1]);
+        let dense_end = if max_nb >= 2 { 3 * d_mon } else { d_mon };
+        let w1p = self.w1_plus_t.as_ptr();
+        for k in 0..dense_end {
+            let xs = *xs_buf.get_unchecked(k);
+            if xs == 0.0 {
+                continue;
+            }
+            let vs8 = _mm256_set1_ps(xs);
+            let row = w1p.add(k * h1_pad);
+            for c in 0..v8_h1 {
+                a8[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), vs8, a8[c]);
+            }
+            if tail4_h1 {
+                a4 = _mm_fmadd_ps(_mm_loadu_ps(row.add(v8_h1 * 8)), _mm_set1_ps(xs), a4);
+            }
+        }
+        if max_nb == 1 {
+            let w1pb = self.w1_plus_bench1_t.as_ptr();
+            for k in 0..d_mon {
+                let xs = *xs_buf.get_unchecked(d_mon + k);
+                if xs == 0.0 {
+                    continue;
+                }
+                let vs8 = _mm256_set1_ps(xs);
+                let row = w1pb.add(k * h1_pad);
+                for c in 0..v8_h1 {
+                    a8[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), vs8, a8[c]);
+                }
+                if tail4_h1 {
+                    a4 = _mm_fmadd_ps(_mm_loadu_ps(row.add(v8_h1 * 8)), _mm_set1_ps(xs), a4);
+                }
+            }
+        }
+        for k in (3 * d_mon)..side_dim {
+            let xs = *xs_buf.get_unchecked(k);
+            if xs == 0.0 {
+                continue;
+            }
+            let vs8 = _mm256_set1_ps(xs);
+            let row = w1p.add(k * h1_pad);
+            for c in 0..v8_h1 {
+                a8[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), vs8, a8[c]);
+            }
+            if tail4_h1 {
+                a4 = _mm_fmadd_ps(_mm_loadu_ps(row.add(v8_h1 * 8)), _mm_set1_ps(xs), a4);
+            }
+        }
+
+        let mut d8 = [zero8; 16];
+        let mut d4 = zero4;
+        let w1m = self.w1_minus_t.as_ptr();
+        for k in 0..dense_end {
+            let xd = *xd_buf.get_unchecked(k);
+            if xd == 0.0 {
+                continue;
+            }
+            let vd8 = _mm256_set1_ps(xd);
+            let row = w1m.add(k * h1_pad);
+            for c in 0..v8_h1 {
+                d8[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), vd8, d8[c]);
+            }
+            if tail4_h1 {
+                d4 = _mm_fmadd_ps(_mm_loadu_ps(row.add(v8_h1 * 8)), _mm_set1_ps(xd), d4);
+            }
+        }
+        if max_nb == 1 {
+            let w1mb = self.w1_minus_bench1_t.as_ptr();
+            for k in 0..d_mon {
+                let xd = *xd_buf.get_unchecked(d_mon + k);
+                if xd == 0.0 {
+                    continue;
+                }
+                let vd8 = _mm256_set1_ps(xd);
+                let row = w1mb.add(k * h1_pad);
+                for c in 0..v8_h1 {
+                    d8[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), vd8, d8[c]);
+                }
+                if tail4_h1 {
+                    d4 = _mm_fmadd_ps(_mm_loadu_ps(row.add(v8_h1 * 8)), _mm_set1_ps(xd), d4);
+                }
+            }
+        }
+        for k in (3 * d_mon)..side_dim {
+            let xd = *xd_buf.get_unchecked(k);
+            if xd == 0.0 {
+                continue;
+            }
+            let vd8 = _mm256_set1_ps(xd);
+            let row = w1m.add(k * h1_pad);
+            for c in 0..v8_h1 {
+                d8[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), vd8, d8[c]);
+            }
+            if tail4_h1 {
+                d4 = _mm_fmadd_ps(_mm_loadu_ps(row.add(v8_h1 * 8)), _mm_set1_ps(xd), d4);
+            }
+        }
+
+        let mut h01 = [0.0f32; 128];
+        let mut h10 = [0.0f32; 128];
+        let h01p = h01.as_mut_ptr();
+        let h10p = h10.as_mut_ptr();
+        for c in 0..v8_h1 {
+            _mm256_storeu_ps(h01p.add(c * 8), silu_f32x8(_mm256_add_ps(a8[c], d8[c])));
+            _mm256_storeu_ps(h10p.add(c * 8), silu_f32x8(_mm256_sub_ps(a8[c], d8[c])));
+        }
+        if tail4_h1 {
+            let off = v8_h1 * 8;
+            _mm_storeu_ps(h01p.add(off), silu_f32x4_fma(_mm_add_ps(a4, d4)));
+            _mm_storeu_ps(h10p.add(off), silu_f32x4_fma(_mm_sub_ps(a4, d4)));
+        }
+
+        // Layer 2
+        let mut u01_8 = [zero8; 8];
+        let mut u10_8 = [zero8; 8];
+        let mut u01_4 = zero4;
+        let mut u10_4 = zero4;
+        let b2p = self.b2_pad.as_ptr();
+        for c in 0..v8_h2 {
+            let vb = _mm256_loadu_ps(b2p.add(c * 8));
+            u01_8[c] = vb;
+            u10_8[c] = vb;
+        }
+        if tail4_h2 {
+            let vb = _mm_loadu_ps(b2p.add(v8_h2 * 8));
+            u01_4 = vb;
+            u10_4 = vb;
+        }
+        let w2p = self.w2_t.as_ptr();
+        for k in 0..h1 {
+            let s01 = *h01.get_unchecked(k);
+            let s10 = *h10.get_unchecked(k);
+            let v01_8 = _mm256_set1_ps(s01);
+            let v10_8 = _mm256_set1_ps(s10);
+            let row = w2p.add(k * h2_pad);
+            for c in 0..v8_h2 {
+                let vw = _mm256_loadu_ps(row.add(c * 8));
+                u01_8[c] = _mm256_fmadd_ps(vw, v01_8, u01_8[c]);
+                u10_8[c] = _mm256_fmadd_ps(vw, v10_8, u10_8[c]);
+            }
+            if tail4_h2 {
+                let vw = _mm_loadu_ps(row.add(v8_h2 * 8));
+                u01_4 = _mm_fmadd_ps(vw, _mm_set1_ps(s01), u01_4);
+                u10_4 = _mm_fmadd_ps(vw, _mm_set1_ps(s10), u10_4);
+            }
+        }
+        let mut u01_buf = [0.0f32; 64];
+        let mut u10_buf = [0.0f32; 64];
+        let u01p = u01_buf.as_mut_ptr();
+        let u10p = u10_buf.as_mut_ptr();
+        for c in 0..v8_h2 {
+            _mm256_storeu_ps(u01p.add(c * 8), silu_f32x8(u01_8[c]));
+            _mm256_storeu_ps(u10p.add(c * 8), silu_f32x8(u10_8[c]));
+        }
+        if tail4_h2 {
+            let off = v8_h2 * 8;
+            _mm_storeu_ps(u01p.add(off), silu_f32x4_fma(u01_4));
+            _mm_storeu_ps(u10p.add(off), silu_f32x4_fma(u10_4));
+        }
+        let mut out01 = 0.0f64;
+        let mut out10 = 0.0f64;
+        for r in 0..h2 {
+            let wo = *self.w_out.get_unchecked(r) as f64;
+            out01 += wo * (*u01_buf.get_unchecked(r) as f64);
+            out10 += wo * (*u10_buf.get_unchecked(r) as f64);
+        }
+        let raw_res = out01 - out10;
+        let rm = (self.res_max as f64).max(1e-6);
+        let res = rm * (raw_res / rm).tanh();
+        let z = (self.base_scale as f64) * (f.s0_logit as f64) + lin_acc + res;
+        antisym_sigmoid(z)
+    }
+
+    /// Pure baseline SSE2 4-lane kernel (zero SSE4.1/AVX instructions; 100% SIGILL-safe on all x86-64,
+    /// with `mon_static` reuse, fused `bench1` Layer-1 fast path, vectorized SiLU, 0-ULP antisymmetry).
+    #[cfg(target_arch = "x86_64")]
+    #[allow(dead_code)]
+    unsafe fn eval_features_x86_sse2(
+        &self,
+        f: &VnetFeatures,
+        mon_static: Option<(&[[[f32; 28]; 3]; 2], [[bool; 3]; 2])>,
+    ) -> f64 {
+        use core::arch::x86_64::*;
+
+        #[inline(always)]
+        unsafe fn silu_f32x4_sse2(x: __m128) -> __m128 {
+            let neg_x = _mm_sub_ps(_mm_setzero_ps(), x);
+            let xc = _mm_min_ps(
+                _mm_max_ps(neg_x, _mm_set1_ps(-87.3)),
+                _mm_set1_ps(88.7),
+            );
+            // Pure SSE2 round-to-nearest-even (no SSE4.1 `_mm_round_ps`!).
+            let ni = _mm_cvtps_epi32(_mm_mul_ps(xc, _mm_set1_ps(std::f32::consts::LOG2_E)));
+            let n = _mm_cvtepi32_ps(ni);
+            let r = _mm_sub_ps(xc, _mm_mul_ps(n, _mm_set1_ps(std::f32::consts::LN_2)));
+            let mut p = _mm_add_ps(
+                _mm_mul_ps(r, _mm_set1_ps(0.008333334)),
+                _mm_set1_ps(0.041666668),
+            );
+            p = _mm_add_ps(_mm_mul_ps(r, p), _mm_set1_ps(0.16666667));
+            p = _mm_add_ps(_mm_mul_ps(r, p), _mm_set1_ps(0.5));
+            p = _mm_add_ps(_mm_mul_ps(r, p), _mm_set1_ps(1.0));
+            p = _mm_add_ps(_mm_mul_ps(r, p), _mm_set1_ps(1.0));
+            let pow2 = _mm_castsi128_ps(_mm_slli_epi32::<23>(_mm_add_epi32(
+                ni,
+                _mm_set1_epi32(127),
+            )));
+            let denom = _mm_add_ps(_mm_set1_ps(1.0), _mm_mul_ps(p, pow2));
+            _mm_div_ps(x, denom)
+        }
+
+        let d_mon = self.d_mon;
+        let h1 = self.h1;
+        let h2 = self.h2;
+        let side_dim = self.side_dim();
+        let d_pad = self.d_mon_pad;
+        let h1_pad = self.h1_pad;
+        let h2_pad = self.h2_pad;
+        let v_dmon = d_pad / 4;
+        let v_h1 = h1_pad / 4;
+        let v_h2 = h2_pad / 4;
+
+        debug_assert!(v_dmon <= 16 && v_h1 <= 32 && v_h2 <= 16 && side_dim <= 256);
+        let mut side_x = [[0.0f32; 256]; 2];
+        let mut n_b_side = [0usize; 2];
+        let zero = _mm_setzero_ps();
+        let use_reord = !self.w_mon_reord_t.is_empty() && (d_mon == 28 || d_mon == 16);
+
+        for s in 0..2 {
+            let act = f.active_idx[s] as usize;
+            let mut e_act = [0.0f32; 64];
+            let mut e_sum = [0.0f32; 64];
+            let mut e_max = [0.0f32; 64];
+            let mut b_enc = [[0.0f32; 64]; 2];
+            let mut n_b = 0usize;
+
+            for sl in 0..3 {
+                if (f.alive_mask[s] & (1u8 << sl)) == 0 {
+                    continue;
+                }
+                let is_rev = (f.rev_mask[s] & (1u8 << sl)) != 0;
+                let mut enc = [0.0f32; 64];
+                if !is_rev {
+                    enc[..d_mon].copy_from_slice(&self.u_emb[..d_mon]);
+                } else {
+                    let mut acc = [zero; 16];
+                    let x = &f.mon[s][sl][..self.mon_f];
+                    if use_reord {
+                        let wp = self.w_mon_reord_t.as_ptr();
+                        if d_mon == 28 {
+                            if let Some((acc_lut, _)) =
+                                mon_static.filter(|(_, valid)| valid[s][sl])
+                            {
+                                let lp = acc_lut[s][sl].as_ptr();
+                                for c in 0..v_dmon {
+                                    acc[c] = _mm_loadu_ps(lp.add(c * 4));
+                                }
+                            } else {
+                                let bp = self.b_mon_pad.as_ptr();
+                                for c in 0..v_dmon {
+                                    acc[c] = _mm_loadu_ps(bp.add(c * 4));
+                                }
+                                for (row_i, &k) in MON_STATIC_IDX.iter().enumerate() {
+                                    let xk = *x.get_unchecked(k);
+                                    if xk == 0.0 {
+                                        continue;
+                                    }
+                                    let vx = _mm_set1_ps(xk);
+                                    let row = wp.add(row_i * d_mon);
+                                    for c in 0..v_dmon {
+                                        acc[c] = _mm_add_ps(
+                                            acc[c],
+                                            _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            let bp = self.b_mon_pad.as_ptr();
+                            for c in 0..v_dmon {
+                                acc[c] = _mm_loadu_ps(bp.add(c * 4));
+                            }
+                            for (row_i, &k) in MON_STATIC_IDX.iter().enumerate() {
+                                let xk = *x.get_unchecked(k);
+                                if xk == 0.0 {
+                                    continue;
+                                }
+                                let vx = _mm_set1_ps(xk);
+                                let row = wp.add(row_i * d_mon);
+                                for c in 0..v_dmon {
+                                    acc[c] = _mm_add_ps(
+                                        acc[c],
+                                        _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx),
+                                    );
+                                }
+                            }
+                        }
+                        let st_off = MON_STATIC_IDX.len();
+                        for (i, &k) in MON_STATUS_IDX.iter().enumerate() {
+                            let xk = *x.get_unchecked(k);
+                            if xk == 0.0 {
+                                continue;
+                            }
+                            let vx = _mm_set1_ps(xk);
+                            let row = wp.add((st_off + i) * d_mon);
+                            for c in 0..v_dmon {
+                                acc[c] = _mm_add_ps(
+                                    acc[c],
+                                    _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx),
+                                );
+                            }
+                        }
+                        let dyn_off = st_off + MON_STATUS_IDX.len();
+                        for (i, &k) in MON_DYN_IDX.iter().enumerate() {
+                            let xk = *x.get_unchecked(k);
+                            if xk == 0.0 {
+                                continue;
+                            }
+                            let vx = _mm_set1_ps(xk);
+                            let row = wp.add((dyn_off + i) * d_mon);
+                            for c in 0..v_dmon {
+                                acc[c] = _mm_add_ps(
+                                    acc[c],
+                                    _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx),
+                                );
+                            }
+                        }
+                    } else {
+                        let bp = self.b_mon_pad.as_ptr();
+                        for c in 0..v_dmon {
+                            acc[c] = _mm_loadu_ps(bp.add(c * 4));
+                        }
+                        let wp = self.w_mon_t.as_ptr();
+                        for k in 0..self.mon_f {
+                            let xk = *x.get_unchecked(k);
+                            if xk == 0.0 {
+                                continue;
+                            }
+                            let vx = _mm_set1_ps(xk);
+                            let row = wp.add(k * d_pad);
+                            for c in 0..v_dmon {
+                                acc[c] = _mm_add_ps(
+                                    acc[c],
+                                    _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vx),
+                                );
+                            }
+                        }
+                    }
+                    let ep = enc.as_mut_ptr();
+                    for c in 0..v_dmon {
+                        _mm_storeu_ps(ep.add(c * 4), silu_f32x4_sse2(acc[c]));
+                    }
+                }
+                if sl == act {
+                    e_act[..d_mon].copy_from_slice(&enc[..d_mon]);
+                } else {
+                    b_enc[n_b][..d_mon].copy_from_slice(&enc[..d_mon]);
+                    n_b += 1;
+                }
+            }
+            n_b_side[s] = n_b;
+
+            if n_b == 1 {
+                e_sum[..d_mon].copy_from_slice(&b_enc[0][..d_mon]);
+                e_max[..d_mon].copy_from_slice(&b_enc[0][..d_mon]);
+            } else if n_b == 2 {
+                let b0p = b_enc[0].as_ptr();
+                let b1p = b_enc[1].as_ptr();
+                let sp = e_sum.as_mut_ptr();
+                let mp = e_max.as_mut_ptr();
+                for c in 0..v_dmon {
+                    let v0 = _mm_loadu_ps(b0p.add(c * 4));
+                    let v1 = _mm_loadu_ps(b1p.add(c * 4));
+                    _mm_storeu_ps(sp.add(c * 4), _mm_add_ps(v0, v1));
+                    _mm_storeu_ps(mp.add(c * 4), _mm_max_ps(v0, v1));
+                }
+            }
+
+            let dst = &mut side_x[s];
+            dst[0..d_mon].copy_from_slice(&e_act[..d_mon]);
+            dst[d_mon..2 * d_mon].copy_from_slice(&e_sum[..d_mon]);
+            dst[2 * d_mon..3 * d_mon].copy_from_slice(&e_max[..d_mon]);
+            dst[3 * d_mon..side_dim].copy_from_slice(&f.field[s][..self.fld_f]);
+        }
+
+        let mut xs_buf = [0.0f32; 256];
+        let mut xd_buf = [0.0f32; 256];
+        let mut lin_acc = 0.0f64;
+        let has_lin = !self.w_lin.is_empty();
+        for k in 0..side_dim {
+            let x0 = *side_x[0].get_unchecked(k);
+            let x1 = *side_x[1].get_unchecked(k);
+            let xs = x0 + x1;
+            let xd = x0 - x1;
+            *xs_buf.get_unchecked_mut(k) = xs;
+            *xd_buf.get_unchecked_mut(k) = xd;
+            if has_lin && xd != 0.0 {
+                lin_acc += (*self.w_lin.get_unchecked(k) as f64) * (xd as f64);
+            }
+        }
+
+        let mut a_acc = [zero; 32];
+        let b1p = self.b1_pad.as_ptr();
+        for c in 0..v_h1 {
+            a_acc[c] = _mm_loadu_ps(b1p.add(c * 4));
+        }
+        let max_nb = n_b_side[0].max(n_b_side[1]);
+        let dense_end = if max_nb >= 2 { 3 * d_mon } else { d_mon };
+        let w1p = self.w1_plus_t.as_ptr();
+        for k in 0..dense_end {
+            let xs = *xs_buf.get_unchecked(k);
+            if xs == 0.0 {
+                continue;
+            }
+            let vs = _mm_set1_ps(xs);
+            let row = w1p.add(k * h1_pad);
+            for c in 0..v_h1 {
+                a_acc[c] = _mm_add_ps(a_acc[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vs));
+            }
+        }
+        if max_nb == 1 {
+            let w1pb = self.w1_plus_bench1_t.as_ptr();
+            for k in 0..d_mon {
+                let xs = *xs_buf.get_unchecked(d_mon + k);
+                if xs == 0.0 {
+                    continue;
+                }
+                let vs = _mm_set1_ps(xs);
+                let row = w1pb.add(k * h1_pad);
+                for c in 0..v_h1 {
+                    a_acc[c] =
+                        _mm_add_ps(a_acc[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vs));
+                }
+            }
+        }
+        for k in (3 * d_mon)..side_dim {
+            let xs = *xs_buf.get_unchecked(k);
+            if xs == 0.0 {
+                continue;
+            }
+            let vs = _mm_set1_ps(xs);
+            let row = w1p.add(k * h1_pad);
+            for c in 0..v_h1 {
+                a_acc[c] = _mm_add_ps(a_acc[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vs));
+            }
+        }
+
+        let mut d_acc = [zero; 32];
+        let w1m = self.w1_minus_t.as_ptr();
+        for k in 0..dense_end {
+            let xd = *xd_buf.get_unchecked(k);
+            if xd == 0.0 {
+                continue;
+            }
+            let vd = _mm_set1_ps(xd);
+            let row = w1m.add(k * h1_pad);
+            for c in 0..v_h1 {
+                d_acc[c] = _mm_add_ps(d_acc[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vd));
+            }
+        }
+        if max_nb == 1 {
+            let w1mb = self.w1_minus_bench1_t.as_ptr();
+            for k in 0..d_mon {
+                let xd = *xd_buf.get_unchecked(d_mon + k);
+                if xd == 0.0 {
+                    continue;
+                }
+                let vd = _mm_set1_ps(xd);
+                let row = w1mb.add(k * h1_pad);
+                for c in 0..v_h1 {
+                    d_acc[c] =
+                        _mm_add_ps(d_acc[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vd));
+                }
+            }
+        }
+        for k in (3 * d_mon)..side_dim {
+            let xd = *xd_buf.get_unchecked(k);
+            if xd == 0.0 {
+                continue;
+            }
+            let vd = _mm_set1_ps(xd);
+            let row = w1m.add(k * h1_pad);
+            for c in 0..v_h1 {
+                d_acc[c] = _mm_add_ps(d_acc[c], _mm_mul_ps(_mm_loadu_ps(row.add(c * 4)), vd));
+            }
+        }
+
+        let mut h01 = [0.0f32; 128];
+        let mut h10 = [0.0f32; 128];
+        let h01p = h01.as_mut_ptr();
+        let h10p = h10.as_mut_ptr();
+        for c in 0..v_h1 {
+            _mm_storeu_ps(h01p.add(c * 4), silu_f32x4_sse2(_mm_add_ps(a_acc[c], d_acc[c])));
+            _mm_storeu_ps(h10p.add(c * 4), silu_f32x4_sse2(_mm_sub_ps(a_acc[c], d_acc[c])));
+        }
+
+        let mut u01_acc = [zero; 16];
+        let mut u10_acc = [zero; 16];
+        let b2p = self.b2_pad.as_ptr();
+        for c in 0..v_h2 {
+            let vb = _mm_loadu_ps(b2p.add(c * 4));
+            u01_acc[c] = vb;
+            u10_acc[c] = vb;
+        }
+        let w2p = self.w2_t.as_ptr();
+        for k in 0..h1 {
+            let v01 = _mm_set1_ps(*h01.get_unchecked(k));
+            let v10 = _mm_set1_ps(*h10.get_unchecked(k));
+            let row = w2p.add(k * h2_pad);
+            for c in 0..v_h2 {
+                let vw = _mm_loadu_ps(row.add(c * 4));
+                u01_acc[c] = _mm_add_ps(u01_acc[c], _mm_mul_ps(vw, v01));
+                u10_acc[c] = _mm_add_ps(u10_acc[c], _mm_mul_ps(vw, v10));
+            }
+        }
+        let mut u01_buf = [0.0f32; 64];
+        let mut u10_buf = [0.0f32; 64];
+        let u01p = u01_buf.as_mut_ptr();
+        let u10p = u10_buf.as_mut_ptr();
+        for c in 0..v_h2 {
+            _mm_storeu_ps(u01p.add(c * 4), silu_f32x4_sse2(u01_acc[c]));
+            _mm_storeu_ps(u10p.add(c * 4), silu_f32x4_sse2(u10_acc[c]));
+        }
+        let mut out01 = 0.0f64;
+        let mut out10 = 0.0f64;
+        for r in 0..h2 {
+            let wo = *self.w_out.get_unchecked(r) as f64;
+            out01 += wo * (*u01_buf.get_unchecked(r) as f64);
+            out10 += wo * (*u10_buf.get_unchecked(r) as f64);
+        }
+        let raw_res = out01 - out10;
+        let rm = (self.res_max as f64).max(1e-6);
+        let res = rm * (raw_res / rm).tanh();
+        let z = (self.base_scale as f64) * (f.s0_logit as f64) + lin_acc + res;
+        antisym_sigmoid(z)
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            not(target_arch = "aarch64"),
+            not(target_arch = "x86_64"),
+            not(all(target_arch = "wasm32", target_feature = "simd128"))
+        )
+    ))]
+    #[allow(dead_code)]
     fn eval_features_scalar(&self, f: &VnetFeatures) -> f64 {
         let d_mon = self.d_mon;
         let h1 = self.h1;
@@ -6674,6 +7691,64 @@ mod tests {
             let a0 = if m0.is_empty() { Action::PASS } else { m0.nth(rng.random(m0.count() as u32) as usize) };
             let a1 = if m1.is_empty() { Action::PASS } else { m1.nth(rng.random(m1.count() as u32) as usize) };
             step_noop(&mut st, &info, [a0, a1], &mut rng);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnet_x86_avx2_and_sse2_match_scalar_0ulp_antisym_and_mon_static() {
+        let t0 = [
+            mk("Snorlax", 55, 292, [178, 128, 128, 178, 90], &["Double-Edge", "Earthquake", "Curse", "Rest"], "Leftovers", TYPE_DARK),
+            mk("Zapdos", 50, 196, [136, 131, 171, 136, 146], &["Thunderbolt", "Hidden Power", "Rest", "Sleep Talk"], "Mint Berry", TYPE_ICE),
+            mk("Cloyster", 50, 156, [146, 231, 136, 96, 121], &["Surf", "Ice Beam", "Spikes", "Explosion"], "Gold Berry", TYPE_DARK),
+        ];
+        let t1 = [
+            mk("Raikou", 55, 215, [145, 139, 183, 166, 183], &["Thunderbolt", "Crunch", "Rest", "Sleep Talk"], "Leftovers", TYPE_ICE),
+            mk("Skarmory", 50, 171, [131, 191, 91, 121, 121], &["Drill Peck", "Whirlwind", "Curse", "Rest"], "Miracle Berry", TYPE_DARK),
+            mk("Gengar", 50, 166, [116, 111, 181, 126, 161], &["Thunderbolt", "Ice Punch", "Hypnosis", "Explosion"], "Quick Claw", TYPE_DARK),
+        ];
+        let info = BattleStatic::new(t0, t1);
+        let w_arc = get_global_vnet_arc().expect("embedded default V9_G weights");
+        let w = w_arc.as_ref();
+        let lut = VnetWorldLut::new_with_weights(&info, w);
+        let mut rng = Gen5Rng::new(2026);
+        let st = init_battle(&info, &mut rng);
+
+        // Exercise 3v3, 2v1, and 1v1 alive masks to hit dense, fused bench1, and 0-bench paths.
+        let mut states = vec![st];
+        let mut s21 = st;
+        s21.mons[0][2].set_hp(0);
+        s21.mons[1][1].set_hp(0);
+        s21.mons[1][2].set_hp(0);
+        states.push(s21);
+        let mut s11 = s21;
+        s11.mons[0][1].set_hp(0);
+        states.push(s11);
+
+        for s in states {
+            let f = extract_vnet_features_with_lut(&s, &info, [0b111, 0b111], Some(&lut));
+            let (sw_s, sw_i) = swap_battle_sides(&s, &info);
+            let f_sw = extract_vnet_features(&sw_s, &sw_i, [0b111, 0b111]);
+            let v_scalar = w.eval_features_scalar(&f);
+            let v_disp = eval_vnet_with_weights(&s, &info, [0b111, 0b111], w);
+            let v_lut = eval_vnet_with_weights_lut(&s, &info, [0b111, 0b111], w, Some(&lut));
+            assert_eq!(v_lut.to_bits(), v_disp.to_bits(), "x86 0-ULP mon_static parity failed");
+            assert!((v_disp - v_scalar).abs() < 1e-4, "disp={v_disp} scalar={v_scalar}");
+
+            unsafe {
+                let sse01: f64 = w.eval_features_x86_sse2(&f, None);
+                let sse10: f64 = w.eval_features_x86_sse2(&f_sw, None);
+                assert_eq!(sse10.to_bits(), (1.0f64 - sse01).to_bits(), "sse2 0-ULP antisym failed");
+                assert!((sse01 - v_scalar).abs() < 1e-4, "sse2={sse01} scalar={v_scalar}");
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    let avx01: f64 = w.eval_features_x86_avx2(&f, None);
+                    let avx10: f64 = w.eval_features_x86_avx2(&f_sw, None);
+                    assert_eq!(avx10.to_bits(), (1.0f64 - avx01).to_bits(), "avx2 0-ULP antisym failed");
+                    assert!((avx01 - v_scalar).abs() < 1e-4, "avx2={avx01} scalar={v_scalar}");
+                }
+            }
         }
     }
 }
