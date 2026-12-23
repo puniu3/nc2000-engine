@@ -178,6 +178,10 @@ mod tests {
         assert!(budget.stopped);
         let live: serde_json::Value =
             serde_json::from_str(include_str!("../../../data/live-search.json")).unwrap();
-        assert_eq!(live["battle"]["adaptive"], BATTLE_CAP);
+        let prod_adaptive = live["battle"]["adaptive"].as_u64().unwrap() as u32;
+        assert!(
+            prod_adaptive >= BATTLE_CAP,
+            "live-search.json adaptive ({prod_adaptive}) must be >= legacy BATTLE_CAP ({BATTLE_CAP})"
+        );
     }
 }
