@@ -53,6 +53,7 @@ pub use fallback::choose_out_of_scope_fallback;
 pub use chance::{expand_cell_chance, ChanceExpansion, DamageRollMode, LazyCellChance};
 pub use is_duct::{
     search_open_is_duct, search_worlds_is_duct, IsDuctConfig, IsDuctRootDoSession,
+    RootAnalysisCol, RootAnalysisSnapshot,
 };
 pub use root_do::{RootDoConfig, RootDoResult};
 pub use gen2_castle_engine;
@@ -74,7 +75,7 @@ pub use physics::{
 pub use preview::{
     build_preview_opp_rosters, build_preview_opp_rosters_with_rematch, legal_preview_configs,
     solve_large_matrix_game, solve_preview, LargeMatrixSolution, PreviewConfig, PreviewLut6x6,
-    PreviewPick, PreviewSolution, MAX_PREVIEW_CONFIGS,
+    PreviewPick, PreviewSliceSession, PreviewSolution, MAX_PREVIEW_CONFIGS,
 };
 pub use protocol::{
     extract_legal_actions_from_request, BattleSliceSession, BeliefDagBot, BotDecision, BotPolicy,

@@ -15,7 +15,8 @@ use crate::belief_dag::{search_worlds, BeliefDagConfig, OppWorldPolicy};
 use crate::is_duct::{search_worlds_is_duct, IsDuctConfig, IsDuctRootDoSession};
 use crate::observer::{parse_condition, parse_details, ObservedTurnAction, Observer};
 use crate::preview::{
-    build_preview_opp_rosters_with_rematch, solve_preview, PreviewConfig, MAX_PREVIEW_CONFIGS,
+    build_preview_opp_rosters_with_rematch, solve_preview, PreviewConfig, PreviewSliceSession,
+    MAX_PREVIEW_CONFIGS,
 };
 use crate::root_do::RootDoConfig;
 use crate::threads::{self, ThreadStats};
@@ -488,8 +489,8 @@ impl BeliefDagBot {
         Value::Object(obj)
     }
 
-    /// Begin a chunked slice-invariant battle search session (`IsDuctRootDoSession`) for
-    /// non-blocking WASM Web Workers or interactive progress UIs.
+    /// Begin a chunked slice-invariant battle or preview search session for
+    /// non-blocking WASM Web Workers, position analysis, or interactive progress UIs.
     pub fn begin_root_do_session(
         &mut self,
         raw_request: &Value,
@@ -508,11 +509,52 @@ impl BeliefDagBot {
             .unwrap_or(false)
             || legal_actions[0].starts_with("team ");
 
-        if legal_actions.len() == 1 || is_preview || self.obs.out_of_scope {
+        if legal_actions.len() == 1 || self.obs.out_of_scope {
             let dec = self.choose(raw_request, legal_actions, true)?;
             return Ok(BattleSliceSession::Immediate {
                 decision: Some(dec),
                 is_preview,
+            });
+        }
+
+        if is_preview {
+            if let Some(pcfg) = self.preview_cfg {
+                if self.own_roster.iter().all(Option::is_some) {
+                    let own_r = [
+                        self.own_roster[0].unwrap(),
+                        self.own_roster[1].unwrap(),
+                        self.own_roster[2].unwrap(),
+                        self.own_roster[3].unwrap(),
+                        self.own_roster[4].unwrap(),
+                        self.own_roster[5].unwrap(),
+                    ];
+                    let opp_ws = build_preview_opp_rosters_with_rematch(
+                        &self.obs,
+                        self.rematch_arg(),
+                        &self.pool,
+                        &own_r,
+                        pcfg.k_worlds,
+                        &self.wb_cfg.belief_cfg,
+                    );
+                    if !opp_ws.is_empty() {
+                        let pseed = self
+                            .seed
+                            .wrapping_add(self.decisions.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let session = PreviewSliceSession::new(&own_r, &opp_ws, &pcfg, pseed);
+                        self.decisions += 1;
+                        return Ok(BattleSliceSession::Preview {
+                            session: Box::new(session),
+                            own_preview_req_pos: self.own_preview_req_pos,
+                            legal_actions: legal_actions.to_vec(),
+                            finished_opp_ev: None,
+                        });
+                    }
+                }
+            }
+            let dec = self.choose(raw_request, legal_actions, true)?;
+            return Ok(BattleSliceSession::Immediate {
+                decision: Some(dec),
+                is_preview: true,
             });
         }
 
@@ -543,20 +585,30 @@ impl BeliefDagBot {
                     self.preview_opp_ev = Some(sol.opp_ev60);
                 }
             }
+            self.flush_pending_action_belief();
+            if let Some(m) = self.oracle_opp_pick_mask {
+                self.obs.sides[self.side ^ 1].legal_pick_mask = m;
+            }
+            let ab_ref = if self.wb_cfg.belief_cfg.action_pick_beta > 0.0
+                || self.wb_cfg.belief_cfg.action_move_beta > 0.0
+            {
+                Some(&self.action_belief)
+            } else {
+                None
+            };
             let (_bel, worlds, _) = build_worlds_from_obs_full(
                 &self.obs,
                 self.rematch_arg(),
                 &self.pool,
                 &own_team,
                 self.preview_opp_ev.as_ref(),
-                None,
+                ab_ref,
                 &self.wb_cfg,
             );
             if !worlds.particles.is_empty() {
                 let mut cfg = base_cfg;
                 cfg.iterations = battle_iters.max(1);
                 cfg.max_tt_nodes = (cfg.iterations as usize).clamp(72_000, 262_144);
-                cfg.use_root_do = true;
                 let turn_seed = self
                     .seed
                     .wrapping_add(self.decisions.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -581,6 +633,39 @@ impl BeliefDagBot {
             decision: Some(dec),
             is_preview,
         })
+    }
+
+    /// Expose own built [`OwnTeamState`] for external analyzers (`EvalAnalyzer`).
+    pub fn own_team_state(&self) -> Option<OwnTeamState> {
+        self.build_own_team_state()
+    }
+
+    /// Expose own `1`-based Showdown preview positions (`0..6`).
+    #[inline]
+    pub fn own_preview_req_pos(&self) -> [usize; 6] {
+        self.own_preview_req_pos
+    }
+
+    /// Expose own `1`-based Showdown party positions (`0..3`).
+    #[inline]
+    pub fn own_party_req_pos(&self) -> [usize; 3] {
+        self.own_party_req_pos
+    }
+
+    /// Expose the active [`BeliefPool`] and [`WorldBuilderConfig`] for external analyzers.
+    #[inline]
+    pub fn belief_pool(&self) -> &BeliefPool {
+        &self.pool
+    }
+
+    #[inline]
+    pub fn world_builder_cfg(&self) -> &WorldBuilderConfig {
+        &self.wb_cfg
+    }
+
+    /// Ingest a raw request JSON into the observer and own team state without searching.
+    pub fn ingest_request_only(&mut self, raw_request: &Value) {
+        self.ingest_own_request_team(raw_request);
     }
 
     fn ingest_own_request_team(&mut self, req: &Value) {
@@ -1232,11 +1317,17 @@ pub fn extract_legal_actions_from_request(req: &Value) -> (Vec<String>, bool) {
     (Vec::new(), false)
 }
 
-/// Chunked slice-invariant battle search session (`IsDuctRootDoSession`) for WASM/CLI hosts.
+/// Chunked slice-invariant battle or preview search session for WASM/CLI hosts.
 pub enum BattleSliceSession {
     Immediate {
         decision: Option<BotDecision>,
         is_preview: bool,
+    },
+    Preview {
+        session: Box<PreviewSliceSession>,
+        own_preview_req_pos: [usize; 6],
+        legal_actions: Vec<String>,
+        finished_opp_ev: Option<[f64; MAX_PREVIEW_CONFIGS]>,
     },
     Active {
         session: Box<IsDuctRootDoSession>,
@@ -1254,6 +1345,7 @@ impl BattleSliceSession {
     pub fn is_done(&self) -> bool {
         match self {
             Self::Immediate { decision, .. } => decision.is_none(),
+            Self::Preview { session, .. } => session.is_done(),
             Self::Active { session, .. } => session.is_done(),
         }
     }
@@ -1262,6 +1354,7 @@ impl BattleSliceSession {
     pub fn is_preview(&self) -> bool {
         match self {
             Self::Immediate { is_preview, .. } => *is_preview,
+            Self::Preview { .. } => true,
             Self::Active { .. } => false,
         }
     }
@@ -1271,6 +1364,7 @@ impl BattleSliceSession {
         match self {
             Self::Immediate { decision: Some(d), .. } => d.iters,
             Self::Immediate { decision: None, .. } => 0,
+            Self::Preview { session, .. } => session.sims_done(),
             Self::Active { session, .. } => session.iterations(),
         }
     }
@@ -1280,7 +1374,17 @@ impl BattleSliceSession {
         match self {
             Self::Immediate { decision: Some(d), .. } => d.iters,
             Self::Immediate { decision: None, .. } => 0,
+            Self::Preview { session, .. } => session.target_sims(),
             Self::Active { target_iters, .. } => *target_iters,
+        }
+    }
+
+    /// Take the opponent equilibrium preview EV computed when a [`Self::Preview`] session
+    /// completes so the parent [`BeliefDagBot`] can retain it for subsequent battle belief.
+    pub fn take_preview_opp_ev(&mut self) -> Option<[f64; MAX_PREVIEW_CONFIGS]> {
+        match self {
+            Self::Preview { finished_opp_ev, .. } => finished_opp_ev.take(),
+            _ => None,
         }
     }
 
@@ -1288,6 +1392,63 @@ impl BattleSliceSession {
     pub fn step(&mut self, slice_iters: u32) -> Option<BotDecision> {
         match self {
             Self::Immediate { decision, .. } => decision.take(),
+            Self::Preview {
+                session,
+                own_preview_req_pos,
+                legal_actions,
+                finished_opp_ev,
+            } => {
+                if !session.is_done() {
+                    session.step(slice_iters.max(1));
+                }
+                if !session.is_done() {
+                    return None;
+                }
+                let sol = session.solution()?;
+                *finished_opp_ev = Some(sol.opp_ev60);
+                let iters_u32 = sol.stage2_sims.min(u32::MAX as u64) as u32;
+                let rp = build_preview_root_policy_json(sol, own_preview_req_pos, iters_u32);
+                let match_pick = |picked: [usize; 3]| -> Option<String> {
+                    let d0 = own_preview_req_pos[picked[0]];
+                    let d1 = own_preview_req_pos[picked[1]];
+                    let d2 = own_preview_req_pos[picked[2]];
+                    legal_actions
+                        .iter()
+                        .find(|a| {
+                            BeliefDagBot::parse_preview_action_digits(a)
+                                .map(|[a0, a1, a2]| {
+                                    a0 == d0 && ((a1 == d1 && a2 == d2) || (a1 == d2 && a2 == d1))
+                                })
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                };
+                let mut chosen = match_pick(sol.chosen_pick.picked);
+                if chosen.is_none() {
+                    let mut order: Vec<usize> = (0..sol.own_configs.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        sol.play_strat[b]
+                            .total_cmp(&sol.play_strat[a])
+                            .then_with(|| sol.own_strat[b].total_cmp(&sol.own_strat[a]))
+                    });
+                    for idx in order {
+                        if let Some(found) = match_pick(sol.own_configs[idx].picked) {
+                            chosen = Some(found);
+                            break;
+                        }
+                    }
+                }
+                let fb = u32::from(chosen.is_none());
+                let final_choice = chosen.or_else(|| legal_actions.first().cloned());
+                Some(BotDecision {
+                    choice: final_choice,
+                    iters: iters_u32,
+                    fallbacks: fb,
+                    value: sol.value.clamp(0.0, 1.0),
+                    root_policy: Some(rp),
+                    threads_stats: threads::stats(),
+                })
+            }
             Self::Active {
                 session,
                 target_iters: _,

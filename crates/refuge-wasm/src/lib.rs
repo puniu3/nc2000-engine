@@ -9,14 +9,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use gen2_castle_bot::{
-    parse_pool_teams_json, BattleSliceSession, BeliefDagBot, BeliefPool as CastleBeliefPool,
-    BotDecision as CastleBotDecision, IsDuctConfig, LeafKind, PreviewConfig, WorldBuilderConfig,
+    build_preview_opp_rosters_with_rematch, build_worlds_from_obs_full, materialize_world,
+    parse_pool_teams_json, search_open_is_duct, BattleSliceSession, BeliefDagBot,
+    BeliefPool as CastleBeliefPool, BotDecision as CastleBotDecision, IsDuctConfig,
+    IsDuctRootDoSession, LeafKind, OwnTeamState, PreviewConfig, PreviewSliceSession, RootDoConfig,
+    WorldBuilderConfig, WorldParticle, WorldSet,
 };
 use gen2_castle_engine::dex_data::{
     hidden_power_from_name, item_from_name, move_from_name, species_from_name, ITEM_NONE,
-    MOVE_HIDDENPOWER, MOVE_NONE, SPECIES_OBS_META, SPECIES_TABLE, TYPE_FIGHTING,
+    MOVE_HIDDENPOWER, MOVE_KEYS, MOVE_NONE, MOVE_STRUGGLE, SPECIES_KEYS, SPECIES_OBS_META,
+    SPECIES_TABLE, TYPE_FIGHTING,
 };
-use gen2_castle_engine::MonStatic as CastleMonStatic;
+use gen2_castle_engine::state::{Status as CastleStatus, Winner as CastleWinner};
+use gen2_castle_engine::step::step_noop;
+use gen2_castle_engine::{Action as CastleAction, FastRng as CastleFastRng, MonStatic as CastleMonStatic};
 use nc2000_bot::player::{find_choice, PlayerChannel};
 use nc2000_bot::preview::MetaPool;
 use nc2000_bot::{ProtocolAgent, RmConfig, SplitMix64};
@@ -1487,10 +1493,11 @@ struct CastleStepStatus {
 }
 
 enum RefugePendingSession {
-    Battle(BattleSliceSession),
-    DeferredPreview {
-        req: Value,
-        legal_strings: Vec<String>,
+    Active(BattleSliceSession),
+    /// Stage-1-only preview (`stage2_iters == 0`, used by small unit-test budgets) that
+    /// preserves step-wise `ponder_step` progress accounting without delaying Stage-2 preview.
+    Stage1Preview {
+        session: BattleSliceSession,
         progress: u32,
         target: u32,
     },
@@ -1620,20 +1627,21 @@ impl Gen2CastleRefugeAgent {
         self.pending_is_preview = is_preview;
         if is_preview {
             self.bot.set_preview_budget_scaled(self.preview_iters);
-            self.pending_session = Some(RefugePendingSession::DeferredPreview {
-                req,
-                legal_strings,
-                progress: 0,
-                target: self.preview_iters.max(1),
-            });
-            return;
         }
         match self
             .bot
             .begin_root_do_session(&req, &legal_strings, self.battle_iters)
         {
             Ok(sess) => {
-                self.pending_session = Some(RefugePendingSession::Battle(sess));
+                if is_preview && (sess.is_done() || sess.target_iterations() == 0) {
+                    self.pending_session = Some(RefugePendingSession::Stage1Preview {
+                        session: sess,
+                        progress: 0,
+                        target: self.preview_iters.max(1),
+                    });
+                } else {
+                    self.pending_session = Some(RefugePendingSession::Active(sess));
+                }
             }
             Err(_) => {
                 self.pending_decision = Some(CastleBotDecision {
@@ -1650,7 +1658,7 @@ impl Gen2CastleRefugeAgent {
 
     fn step_decision(&mut self, slice_iters: u32) -> CastleStepStatus {
         if let Some(ref dec) = self.pending_decision {
-            let iters = if self.pending_is_preview {
+            let iters = if self.pending_is_preview && dec.iters == 0 {
                 self.preview_iters.max(1)
             } else {
                 dec.iters
@@ -1662,7 +1670,7 @@ impl Gen2CastleRefugeAgent {
                 is_preview: self.pending_is_preview,
             };
         }
-        let Some(ref mut sess) = self.pending_session else {
+        let Some(ref mut pending) = self.pending_session else {
             return CastleStepStatus {
                 done: true,
                 iterations: 0,
@@ -1670,10 +1678,9 @@ impl Gen2CastleRefugeAgent {
                 is_preview: self.pending_is_preview,
             };
         };
-        match sess {
-            RefugePendingSession::DeferredPreview {
-                req,
-                legal_strings,
+        match pending {
+            RefugePendingSession::Stage1Preview {
+                session,
                 progress,
                 target,
             } => {
@@ -1695,17 +1702,17 @@ impl Gen2CastleRefugeAgent {
                         is_preview: true,
                     };
                 }
-                let dec = self
-                    .bot
-                    .choose(req, legal_strings, true)
-                    .unwrap_or_else(|_| CastleBotDecision {
-                        choice: legal_strings.first().cloned(),
-                        iters: 0,
-                        fallbacks: 1,
-                        value: 0.5,
-                        root_policy: None,
-                        threads_stats: Default::default(),
-                    });
+                let dec = session.step(u32::MAX).unwrap_or(CastleBotDecision {
+                    choice: None,
+                    iters: target_val,
+                    fallbacks: 0,
+                    value: 0.5,
+                    root_policy: None,
+                    threads_stats: Default::default(),
+                });
+                if let Some(ev) = session.take_preview_opp_ev() {
+                    self.bot.set_preview_opp_ev(Some(ev));
+                }
                 self.last_value = dec.value;
                 self.last_iters = dec.iters.max(target_val);
                 self.pending_session = None;
@@ -1717,7 +1724,7 @@ impl Gen2CastleRefugeAgent {
                     is_preview: true,
                 }
             }
-            RefugePendingSession::Battle(bsess) => {
+            RefugePendingSession::Active(bsess) => {
                 let target = bsess.target_iterations();
                 let is_preview = bsess.is_preview();
                 if slice_iters == 0 {
@@ -1729,6 +1736,9 @@ impl Gen2CastleRefugeAgent {
                     };
                 }
                 if let Some(dec) = bsess.step(slice_iters) {
+                    if let Some(ev) = bsess.take_preview_opp_ev() {
+                        self.bot.set_preview_opp_ev(Some(ev));
+                    }
                     let iters = dec.iters;
                     self.last_value = dec.value;
                     self.last_iters = iters;
@@ -3816,12 +3826,366 @@ pub fn eval_replay_scenes(spec_json: String) -> Result<String, JsValue> {
         .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Steppable position analyzer restoring `nc2000_bot::analysis::report` for any round
-/// of an evaluation match or `NC2-...` kifu code (blind or open-sheet mode).
+enum EvalAnalyzerBackend {
+    CastlePreview {
+        bot: BeliefDagBot,
+        session: PreviewSliceSession,
+        own_preview_req_pos: [usize; 6],
+        opp_preview_req_pos: [usize; 6],
+    },
+    CastleBattle {
+        bot: BeliefDagBot,
+        session: IsDuctRootDoSession,
+        battle: Battle,
+        own_team: OwnTeamState,
+        active_pi: usize,
+        own_party_req_pos: [usize; 3],
+        legal_strings: Vec<String>,
+        target_iters: u32,
+    },
+    Legacy {
+        agent: ProtocolAgent,
+        target_iters: u32,
+    },
+}
+
+fn castle_status_str(st: CastleStatus) -> &'static str {
+    match st {
+        CastleStatus::None => "",
+        CastleStatus::Brn => "brn",
+        CastleStatus::Par => "par",
+        CastleStatus::Slp => "slp",
+        CastleStatus::Frz => "frz",
+        CastleStatus::Psn => "psn",
+        CastleStatus::Tox => "tox",
+        CastleStatus::Fnt => "fnt",
+    }
+}
+
+fn castle_action_to_showdown(
+    act: CastleAction,
+    own_team: &OwnTeamState,
+    active_pi: usize,
+    own_party_req_pos: [usize; 3],
+    legal_strings: &[String],
+) -> String {
+    if act.is_switch() {
+        let target_pi = act.switch_target();
+        if target_pi < 3 {
+            let pos = own_party_req_pos[target_pi];
+            return format!("switch {pos}");
+        }
+    }
+    if act == CastleAction::FIGHT {
+        if let Some(found) = legal_strings
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case("move struggle"))
+        {
+            return found.clone();
+        }
+        return "move struggle".to_string();
+    }
+    if act.0 < 4 && active_pi < 3 {
+        let mon = own_team.roster[own_team.picked[active_pi]];
+        let mid = mon.moves[act.0 as usize];
+        if mid != MOVE_NONE {
+            if let Some(&key) = MOVE_KEYS.get(mid as usize) {
+                if !key.is_empty() {
+                    return format!("move {key}");
+                }
+            }
+        }
+    }
+    legal_strings
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "move struggle".to_string())
+}
+
+fn castle_action_row_json(
+    act: CastleAction,
+    own_team: &OwnTeamState,
+    active_pi: usize,
+    own_party_req_pos: [usize; 3],
+    legal_strings: &[String],
+) -> Value {
+    let input = castle_action_to_showdown(
+        act,
+        own_team,
+        active_pi,
+        own_party_req_pos,
+        legal_strings,
+    );
+    if act.is_switch() {
+        let target_pi = act.switch_target();
+        let pos = own_party_req_pos.get(target_pi).copied().unwrap_or(target_pi + 1);
+        let sp = own_team
+            .picked
+            .get(target_pi)
+            .and_then(|&r| own_team.roster.get(r))
+            .and_then(|m| SPECIES_KEYS.get(m.species as usize))
+            .copied()
+            .filter(|s| !s.is_empty());
+        json!({
+            "input": input,
+            "kind": "switch",
+            "pos": pos,
+            "species": sp,
+        })
+    } else if let Some(mv) = input.strip_prefix("move ") {
+        json!({
+            "input": input,
+            "kind": "move",
+            "move": mv,
+        })
+    } else {
+        json!({ "input": input, "kind": "pass" })
+    }
+}
+
+fn castle_battle_damage_table(
+    battle: &Battle,
+    dex: &Dex,
+    side: usize,
+    open_info: bool,
+    bot: &BeliefDagBot,
+    top_info: &gen2_castle_engine::BattleStatic,
+    top_state: &gen2_castle_engine::BattleState,
+    top_opp_picked: [usize; 3],
+) -> Value {
+    if open_info {
+        return nc2000_bot::analysis::damage_table(battle, dex, side, None);
+    }
+    // Blind mode: impute the opponent active mon's moves from `gen2-castle-bot`'s top belief
+    // world while tagging each move with whether `Observer` has actually seen it publicly.
+    let opp = 1 - side;
+    let mut b = battle.clone();
+    b.set_log_enabled(false);
+    let opp_act_pi = top_state.active_idx(opp);
+    let imputed = top_info.mon(opp, opp_act_pi);
+    let opp_r_slot = top_opp_picked[opp_act_pi];
+    let revealed_ids: Vec<u8> = bot
+        .observer()
+        .opp()
+        .roster
+        .get(opp_r_slot)
+        .map(|m| m.revealed_moves[..m.n_revealed_moves as usize].to_vec())
+        .unwrap_or_default();
+
+    if let Some(opp_id) = b.active_id(opp) {
+        let mut slots = nc2000_engine::state::MoveSlots::default();
+        for &mid in &imputed.moves {
+            if mid == MOVE_NONE || slots.len() >= 4 {
+                continue;
+            }
+            if let Some(&key) = MOVE_KEYS.get(mid as usize) {
+                if let Some(dex_mid) = dex.moves.id(key) {
+                    let ms = dex.move_static(dex_mid);
+                    let pp = if ms.no_pp_boosts {
+                        ms.pp
+                    } else {
+                        ms.pp * 8 / 5
+                    };
+                    slots.push(nc2000_engine::state::MoveSlot {
+                        id: dex_mid,
+                        pp,
+                        maxpp: pp,
+                        disabled: false,
+                        used: false,
+                        shared: true,
+                    });
+                }
+            }
+        }
+        if !slots.is_empty() {
+            b.poke_mut(opp_id).move_slots = slots;
+        }
+    }
+
+    let mut tbl = nc2000_bot::analysis::damage_table(&b, dex, side, None);
+    if let Some(theirs) = tbl.get_mut("theirs").and_then(Value::as_array_mut) {
+        for row in theirs.iter_mut() {
+            let mv_key = row.get("move").and_then(Value::as_str).unwrap_or("");
+            let cid = move_from_name(mv_key);
+            let is_rev = cid.is_some_and(|id| revealed_ids.contains(&id));
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("revealed".into(), json!(is_rev));
+            }
+        }
+    }
+    tbl
+}
+
+fn castle_principal_line_json(
+    snap: &gen2_castle_bot::RootAnalysisSnapshot,
+    bot: &BeliefDagBot,
+    side: usize,
+    line_plies: usize,
+    line_seed: u64,
+    root_iters: u32,
+) -> Value {
+    if line_plies == 0 {
+        return Value::Null;
+    }
+    let opp = side ^ 1;
+    let info = snap.top_world_info;
+    let mut st = snap.top_world_state;
+    let obs_opp = bot.observer().opp();
+
+    let assumed: Vec<Value> = (0..3)
+        .map(|pi| {
+            let mon = info.mon(opp, pi);
+            let r_slot = snap.top_opp_picked[pi];
+            let sp = SPECIES_KEYS
+                .get(mon.species as usize)
+                .copied()
+                .unwrap_or("");
+            let moves: Vec<&str> = mon
+                .moves
+                .iter()
+                .copied()
+                .filter(|&m| m != MOVE_NONE)
+                .filter_map(|m| MOVE_KEYS.get(m as usize).copied())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let appeared = obs_opp
+                .roster
+                .get(r_slot)
+                .is_some_and(|m| m.appeared);
+            json!({
+                "slot": r_slot,
+                "species": sp,
+                "moves": moves,
+                "appeared": appeared,
+            })
+        })
+        .collect();
+
+    let ply_iters = (root_iters / 10).clamp(200, 3_000);
+    let ply_cfg = IsDuctConfig {
+        iterations: ply_iters,
+        ucb_c: 0.40,
+        max_tt_nodes: (ply_iters as usize * 2).clamp(4_096, 65_536),
+        leaf_kind: LeafKind::CfV8,
+        hp_buckets: 16,
+        use_interior_puct: true,
+        use_root_bayes_lp: true,
+        delegate_1v1_to_dag: true,
+        use_root_do: false,
+        use_endgame_root: true,
+        ..IsDuctConfig::default()
+    };
+
+    let format_act = |act: CastleAction, actor: usize, cur_st: &gen2_castle_engine::BattleState| -> (String, Option<String>) {
+        if act.is_switch() {
+            let tpi = act.switch_target().min(2);
+            let sp = SPECIES_KEYS
+                .get(info.mon(actor, tpi).species as usize)
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            (format!("switch {}", tpi + 1), Some(sp))
+        } else if act == CastleAction::FIGHT {
+            ("move struggle".to_string(), None)
+        } else {
+            let ap = cur_st.active_idx(actor);
+            let mid = info.mon(actor, ap).moves[(act.0 as usize).min(3)];
+            let mk = MOVE_KEYS
+                .get(mid as usize)
+                .copied()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("struggle");
+            (format!("move {mk}"), None)
+        }
+    };
+
+    let mut rng = CastleFastRng::new(line_seed ^ 0xA24B_AED4_963E_E407);
+    let mut steps = Vec::new();
+    for ply in 0..line_plies {
+        if st.winner() != CastleWinner::Ongoing {
+            break;
+        }
+        let p_seed = line_seed.wrapping_add((ply as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mine_act = if ply == 0 {
+            snap.result.chosen_action
+        } else {
+            search_open_is_duct(&st, &info, side, &ply_cfg, p_seed).chosen_action
+        };
+        let opp_res = search_open_is_duct(&st, &info, opp, &ply_cfg, p_seed ^ 0x5555_AAAA);
+        let opp_act = opp_res.chosen_action;
+
+        let (mine_str, mine_target) = format_act(mine_act, side, &st);
+        let (opp_str, opp_target) = format_act(opp_act, opp, &st);
+
+        let before = st;
+        let acts = if side == 0 {
+            [mine_act, opp_act]
+        } else {
+            [opp_act, mine_act]
+        };
+        step_noop(&mut st, &info, acts, &mut rng);
+
+        let mut effects = Vec::new();
+        for s in 0..2 {
+            let active_after = st.active_idx(s);
+            let active_before = before.active_idx(s);
+            for pi in 0..3 {
+                let mb = before.mons[s][pi];
+                let ma = st.mons[s][pi];
+                let switched_in = pi == active_after && active_after != active_before;
+                if mb.hp() != ma.hp() || mb.status() != ma.status() || switched_in {
+                    let mstat = info.mon(s, pi);
+                    let sp = SPECIES_KEYS
+                        .get(mstat.species as usize)
+                        .copied()
+                        .unwrap_or("");
+                    effects.push(json!({
+                        "side": s,
+                        "mine": s == side,
+                        "species": sp,
+                        "hpBefore": mb.hp(),
+                        "hpAfter": ma.hp(),
+                        "maxhp": mstat.max_hp(),
+                        "statusBefore": castle_status_str(mb.status()),
+                        "statusAfter": castle_status_str(ma.status()),
+                        "active": pi == active_after,
+                        "switchedIn": switched_in,
+                    }));
+                }
+            }
+        }
+
+        let outcome = match st.winner() {
+            CastleWinner::Ongoing => Value::Null,
+            CastleWinner::P1 => json!("p1"),
+            CastleWinner::P2 => json!("p2"),
+            CastleWinner::Tie => json!("tie"),
+        };
+
+        steps.push(json!({
+            "mine": mine_str,
+            "theirs": opp_str,
+            "mineTarget": mine_target,
+            "theirsTarget": opp_target,
+            "iterations": if ply == 0 { root_iters } else { ply_iters },
+            "prob": 1.0,
+            "effects": effects,
+            "outcome": outcome,
+        }));
+    }
+
+    json!({
+        "assumed": assumed,
+        "steps": steps,
+    })
+}
+
+/// Steppable position analyzer producing `nc2000-analysis-v1` reports powered by
+/// `gen2-castle-bot` (`policy-v14`, `CfV8/V9_G`) for standard 3-of-6 Castle positions,
+/// with automatic `ProtocolAgent` fallback for non-6-mon fixtures or out-of-scope moves.
 #[wasm_bindgen]
 pub struct EvalAnalyzer {
-    agent: ProtocolAgent,
-    target_iters: u32,
+    backend: EvalAnalyzerBackend,
     done: bool,
     open_info: bool,
     side: usize,
@@ -3850,22 +4214,9 @@ impl EvalAnalyzer {
 
         let mut battle = prep.init_battle(&a.dex)?;
         let mut channel = PlayerChannel::new(side);
-
         let effective_iters = iterations.clamp(200, 300_000);
-        let rm_cfg = RmConfig {
-            c: a.prod_search_c,
-            iterations: effective_iters,
-            ..RmConfig::default()
-        };
         let seed = (seed_word as u64) ^ 0x517cc1b727220a95;
-        let mut agent = ProtocolAgent::new_with_ruleset(
-            &a.dex,
-            side,
-            (*a.meta_pool).clone(),
-            rm_cfg,
-            seed,
-            prep.ruleset,
-        );
+
         let own_sets = if side == 0 {
             prep.p1_sets.clone()
         } else {
@@ -3876,37 +4227,266 @@ impl EvalAnalyzer {
         } else {
             prep.p1_sets.clone()
         };
-        agent.set_own_team(own_sets);
-        if open_info {
-            agent.pin_opponent_from_sets(&a.dex, opp_sets)?;
-        }
 
+        let mut all_frames: Vec<(Vec<String>, Value)> = Vec::with_capacity(target_round + 1);
         for r in 0..target_round {
             let frame = channel.frame(&mut battle, &a.dex)?;
-            for line in &frame.lines {
-                agent.push_line(&a.dex, line);
-            }
+            all_frames.push((frame.lines, frame.request));
             let choices = prep.resolve_round(&a.dex, &mut battle, r)?;
             battle
                 .apply_choices(&a.dex, choices)
                 .map_err(|e| format!("ラウンド {r} の再生に失敗しました: {e:?}"))?;
         }
+        let final_frame = channel.frame(&mut battle, &a.dex)?;
+        let turn = battle.turn;
+        let legal = battle.legal_choices(&a.dex, side);
+        if legal.is_empty() {
+            return Err("このラウンドでは指定サイドに行動選択がありません（待機ターンです）。".into());
+        }
+        let legal_strings: Vec<String> = legal.iter().map(|c| c.to_input(&a.dex)).collect();
+        let is_preview = final_frame
+            .request
+            .get("teamPreview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || legal_strings
+                .first()
+                .is_some_and(|s| s.starts_with("team "));
 
-        let frame = channel.frame(&mut battle, &a.dex)?;
-        for line in &frame.lines {
+        // Use production `gen2-castle-bot` (`policy-v14`) for standard 3-of-6 Castle games
+        // whenever there is a real decision (`legal.len() > 1`) and the game is in scope.
+        let can_try_castle = prep.ruleset == Ruleset::castle_free()
+            && own_sets.len() == 6
+            && opp_sets.len() == 6
+            && legal.len() > 1;
+
+        if can_try_castle {
+            let duct_cfg = IsDuctConfig {
+                iterations: effective_iters,
+                ucb_c: 0.40,
+                max_tt_nodes: (effective_iters as usize).clamp(72_000, 262_144),
+                leaf_kind: LeafKind::CfV8,
+                hp_buckets: 16,
+                use_interior_puct: true,
+                use_root_bayes_lp: true,
+                delegate_1v1_to_dag: true,
+                use_root_do: false,
+                use_endgame_root: true,
+                ..IsDuctConfig::default()
+            };
+            let wb = WorldBuilderConfig {
+                k_worlds: 16,
+                ..WorldBuilderConfig::default()
+            };
+            let mut bot = BeliefDagBot::with_is_duct_configs(
+                side,
+                seed,
+                (*a.castle_pool).clone(),
+                duct_cfg,
+                wb,
+            );
+            bot.set_exact_hp_feed(true);
+            let own_roster_vec: Vec<CastleMonStatic> =
+                own_sets.iter().map(castle_mon_from_pokemon_set).collect();
+            bot.set_own_roster(&own_roster_vec);
+
+            for (lines, req) in &all_frames {
+                for line in lines {
+                    bot.push_line(line);
+                }
+                bot.ingest_request_only(req);
+            }
+            for line in &final_frame.lines {
+                bot.push_line(line);
+            }
+            bot.ingest_request_only(&final_frame.request);
+
+            if !bot.observer().out_of_scope {
+                let own_r: [CastleMonStatic; 6] = [
+                    own_roster_vec[0],
+                    own_roster_vec[1],
+                    own_roster_vec[2],
+                    own_roster_vec[3],
+                    own_roster_vec[4],
+                    own_roster_vec[5],
+                ];
+                let opp_r_vec: Vec<CastleMonStatic> =
+                    opp_sets.iter().map(castle_mon_from_pokemon_set).collect();
+                let opp_r: [CastleMonStatic; 6] = [
+                    opp_r_vec[0],
+                    opp_r_vec[1],
+                    opp_r_vec[2],
+                    opp_r_vec[3],
+                    opp_r_vec[4],
+                    opp_r_vec[5],
+                ];
+
+                if is_preview {
+                    let pcfg = if effective_iters <= 2_000 {
+                        PreviewConfig {
+                            leaf_kind: LeafKind::CfV8,
+                            k_worlds: if open_info { 1 } else { 4 },
+                            stage2_top_k: 8,
+                            stage2_iters: 0,
+                            do_guard_rounds: 0,
+                            ..PreviewConfig::default()
+                        }
+                    } else {
+                        PreviewConfig {
+                            leaf_kind: LeafKind::CfV8,
+                            k_worlds: if open_info { 1 } else { 6 },
+                            stage2_top_k: 16,
+                            stage2_iters: (effective_iters / 250).clamp(120, 2_400),
+                            do_guard_rounds: 2,
+                            ..PreviewConfig::default()
+                        }
+                    };
+                    let opp_ws = if open_info {
+                        vec![(opp_r, 1.0)]
+                    } else {
+                        build_preview_opp_rosters_with_rematch(
+                            bot.observer(),
+                            None,
+                            bot.belief_pool(),
+                            &own_r,
+                            pcfg.k_worlds,
+                            &bot.world_builder_cfg().belief_cfg,
+                        )
+                    };
+                    if !opp_ws.is_empty() {
+                        let session = PreviewSliceSession::new(&own_r, &opp_ws, &pcfg, seed);
+                        let done = session.is_done();
+                        let own_preview_req_pos = bot.own_preview_req_pos();
+                        return Ok(Self {
+                            backend: EvalAnalyzerBackend::CastlePreview {
+                                bot,
+                                session,
+                                own_preview_req_pos,
+                                opp_preview_req_pos: [1, 2, 3, 4, 5, 6],
+                            },
+                            done,
+                            open_info,
+                            side,
+                            round: target_round,
+                            turn,
+                        });
+                    }
+                } else if let Some(own_team) = bot.own_team_state() {
+                    let opp = side ^ 1;
+                    let worlds_opt: Option<WorldSet> = if open_info {
+                        if battle.sides[opp].party.len() == 3 {
+                            let opp_picked = [
+                                battle.sides[opp].party[0] as usize,
+                                battle.sides[opp].party[1] as usize,
+                                battle.sides[opp].party[2] as usize,
+                            ];
+                            let opp_mons = [
+                                opp_r[opp_picked[0]],
+                                opp_r[opp_picked[1]],
+                                opp_r[opp_picked[2]],
+                            ];
+                            let (st, inf) = materialize_world(
+                                bot.observer(),
+                                &own_team,
+                                opp_picked,
+                                opp_mons,
+                            );
+                            Some(WorldSet {
+                                particles: vec![WorldParticle {
+                                    state: st,
+                                    info: inf,
+                                    weight: 1.0,
+                                    raw_weight: 1.0,
+                                    opp_picked,
+                                    own_picked: own_team.picked,
+                                    threat_mask: 0,
+                                }],
+                                exact_cartesian: true,
+                                legal_picks: 1,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        let (_bel, ws, _) = build_worlds_from_obs_full(
+                            bot.observer(),
+                            None,
+                            bot.belief_pool(),
+                            &own_team,
+                            bot.preview_opp_ev(),
+                            None,
+                            bot.world_builder_cfg(),
+                        );
+                        (!ws.particles.is_empty()).then_some(ws)
+                    };
+                    if let Some(worlds) = worlds_opt {
+                        let active_pi = worlds.particles[0].state.active_idx(side);
+                        let do_cfg = RootDoConfig::for_budget(duct_cfg.iterations);
+                        let session =
+                            IsDuctRootDoSession::new(&worlds, side, &duct_cfg, seed, do_cfg);
+                        let done = session.is_done();
+                        let own_party_req_pos = bot.own_party_req_pos();
+                        return Ok(Self {
+                            backend: EvalAnalyzerBackend::CastleBattle {
+                                bot,
+                                session,
+                                battle,
+                                own_team,
+                                active_pi,
+                                own_party_req_pos,
+                                legal_strings,
+                                target_iters: effective_iters,
+                            },
+                            done,
+                            open_info,
+                            side,
+                            round: target_round,
+                            turn,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Legacy fallback for non-6-mon fixtures, single forced actions, non-castle-free rulesets,
+        // or out-of-scope moves.
+        let rm_cfg = RmConfig {
+            c: a.prod_search_c,
+            iterations: effective_iters,
+            ..RmConfig::default()
+        };
+        let mut agent = ProtocolAgent::new_with_ruleset(
+            &a.dex,
+            side,
+            (*a.meta_pool).clone(),
+            rm_cfg,
+            seed,
+            prep.ruleset,
+        );
+        agent.set_own_team(own_sets);
+        if open_info {
+            agent.pin_opponent_from_sets(&a.dex, opp_sets)?;
+        }
+        for (lines, _) in &all_frames {
+            for line in lines {
+                agent.push_line(&a.dex, line);
+            }
+        }
+        for line in &final_frame.lines {
             agent.push_line(&a.dex, line);
         }
-        let req_str = frame.request.to_string();
+        let req_str = final_frame.request.to_string();
         let needs_decision = agent.on_request(&a.dex, &req_str)?;
         if !needs_decision {
             return Err("このラウンドでは指定サイドに行動選択がありません（待機ターンです）。".into());
         }
         let done = agent.search().is_none();
-        let turn = battle.turn;
 
         Ok(Self {
-            agent,
-            target_iters: effective_iters,
+            backend: EvalAnalyzerBackend::Legacy {
+                agent,
+                target_iters: effective_iters,
+            },
             done,
             open_info,
             side,
@@ -3917,23 +4497,53 @@ impl EvalAnalyzer {
 
     fn step_inner(&mut self, slice_iters: u32) -> Result<Value, String> {
         let a = assets();
-        if !self.done {
-            let cur = self.agent.iterations();
-            let rem = self.target_iters.saturating_sub(cur);
-            if rem == 0 {
-                self.done = true;
-            } else {
-                let n = slice_iters.max(1).min(rem);
-                let after = self.agent.step(&a.dex, n)?;
-                if after >= self.target_iters || after == cur {
-                    self.done = true;
+        let (iterations, target) = match &mut self.backend {
+            EvalAnalyzerBackend::CastlePreview { session, .. } => {
+                if !self.done {
+                    session.step(slice_iters.max(1));
+                    if session.is_done() {
+                        self.done = true;
+                    }
                 }
+                (session.sims_done(), session.target_sims())
             }
-        }
+            EvalAnalyzerBackend::CastleBattle {
+                session,
+                target_iters,
+                ..
+            } => {
+                if !self.done {
+                    session.step(slice_iters.max(1));
+                    if session.is_done() {
+                        self.done = true;
+                    }
+                }
+                (session.iterations(), *target_iters)
+            }
+            EvalAnalyzerBackend::Legacy {
+                agent,
+                target_iters,
+            } => {
+                if !self.done {
+                    let cur = agent.iterations();
+                    let rem = target_iters.saturating_sub(cur);
+                    if rem == 0 {
+                        self.done = true;
+                    } else {
+                        let n = slice_iters.max(1).min(rem);
+                        let after = agent.step(&a.dex, n)?;
+                        if after >= *target_iters || after == cur {
+                            self.done = true;
+                        }
+                    }
+                }
+                (agent.iterations(), *target_iters)
+            }
+        };
         Ok(json!({
             "done": self.done,
-            "iterations": self.agent.iterations(),
-            "target": self.target_iters,
+            "iterations": iterations,
+            "target": target,
             "turn": self.turn,
             "round": self.round,
             "side": self.side,
@@ -3941,20 +4551,461 @@ impl EvalAnalyzer {
         }))
     }
 
+    fn report_castle_preview(
+        &self,
+        bot: &BeliefDagBot,
+        session: &PreviewSliceSession,
+        own_preview_req_pos: &[usize; 6],
+        opp_preview_req_pos: &[usize; 6],
+    ) -> Value {
+        let Some(sol) = session.solution() else {
+            return json!({"schema": nc2000_bot::analysis::SCHEMA, "error": "preview search incomplete"});
+        };
+        let m = sol.own_configs.len();
+        let n = sol.opp_configs.len();
+        let mat = session.weighted_payoff_matrix();
+        let total_sims = sol.stage2_sims.max(1) as f64;
+
+        let mut row_order: Vec<usize> = (0..m).collect();
+        row_order.sort_by(|&a, &b| {
+            sol.own_strat[b]
+                .total_cmp(&sol.own_strat[a])
+                .then_with(|| sol.play_strat[b].total_cmp(&sol.play_strat[a]))
+        });
+        row_order.truncate(16);
+
+        let mut col_order: Vec<usize> = (0..n).collect();
+        col_order.sort_by(|&a, &b| sol.opp_strat[b].total_cmp(&sol.opp_strat[a]));
+        col_order.truncate(16);
+
+        let col_sum: f64 = col_order.iter().map(|&j| sol.opp_strat[j].max(0.0)).sum();
+        let mix_theirs: Vec<f64> = if col_sum > 1e-12 {
+            col_order
+                .iter()
+                .map(|&j| sol.opp_strat[j].max(0.0) / col_sum)
+                .collect()
+        } else if !col_order.is_empty() {
+            vec![1.0 / col_order.len() as f64; col_order.len()]
+        } else {
+            Vec::new()
+        };
+
+        let format_team = |picked: [usize; 3], req_pos: &[usize; 6]| -> (String, [u8; 3]) {
+            let s0 = req_pos[picked[0]] as u8;
+            let s1 = req_pos[picked[1]] as u8;
+            let s2 = req_pos[picked[2]] as u8;
+            (format!("team {s0}, {s1}, {s2}"), [s0, s1, s2])
+        };
+
+        let actions: Vec<Value> = row_order
+            .iter()
+            .map(|&i| {
+                let (input, slots) = format_team(sol.own_configs[i].picked, own_preview_req_pos);
+                let frac = sol.own_strat[i].max(0.0);
+                let eq: f64 = col_order
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, &j)| mat[i * n + j] * mix_theirs[ci])
+                    .sum::<f64>()
+                    .clamp(0.0, 1.0);
+                let worst = col_order
+                    .iter()
+                    .map(|&j| mat[i * n + j])
+                    .fold(f64::INFINITY, f64::min);
+                json!({
+                    "input": input,
+                    "kind": "team",
+                    "slots": slots,
+                    "visits": (frac * total_sims).round() as u32,
+                    "mean": eq,
+                    "frac": frac,
+                    "equity": eq,
+                    "worst": if worst.is_finite() { Some(worst.clamp(0.0, 1.0)) } else { None },
+                    "mix": sol.play_strat[i],
+                    "dominated": false,
+                    "reason": Value::Null,
+                })
+            })
+            .collect();
+
+        let cols: Vec<Value> = col_order
+            .iter()
+            .map(|&j| {
+                let (input, slots) = format_team(sol.opp_configs[j].picked, opp_preview_req_pos);
+                json!({
+                    "input": input,
+                    "kind": "team",
+                    "slots": slots,
+                    "available": 1.0,
+                })
+            })
+            .collect();
+
+        let cell_n = (sol.stage2_sims / ((m.max(1) * n.max(1)) as u64)).max(1) as u32;
+        let cells: Vec<Value> = row_order
+            .iter()
+            .map(|&i| {
+                Value::Array(
+                    col_order
+                        .iter()
+                        .map(|&j| json!({"n": cell_n, "mean": mat[i * n + j].clamp(0.0, 1.0)}))
+                        .collect(),
+                )
+            })
+            .collect();
+
+        let (best_input, _) = format_team(sol.chosen_pick.picked, own_preview_req_pos);
+        json!({
+            "schema": nc2000_bot::analysis::SCHEMA,
+            "side": self.side,
+            "turn": self.turn,
+            "iterations": sol.stage2_sims.max(1) as u32,
+            "preview": true,
+            "belief": bot.belief_info_json(),
+            "actions": actions,
+            "equilibrium": {
+                "value": sol.value.clamp(0.0, 1.0),
+                "theirs": mix_theirs,
+            },
+            "matrix": {
+                "cols": cols,
+                "cells": cells,
+            },
+            "damage": { "mine": [], "theirs": [] },
+            "line": Value::Null,
+            "openInfo": self.open_info,
+            "round": self.round,
+            "best": best_input,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn report_castle_battle(
+        &self,
+        bot: &BeliefDagBot,
+        session: &IsDuctRootDoSession,
+        battle: &Battle,
+        own_team: &OwnTeamState,
+        active_pi: usize,
+        own_party_req_pos: [usize; 3],
+        legal_strings: &[String],
+        line_plies: usize,
+        line_seed: u32,
+    ) -> Value {
+        let a = assets();
+        let snap = session.root_analysis_snapshot();
+        let rows = snap.own_actions.len();
+        let total_visits: u32 = snap.own_visits.iter().sum();
+
+        let mut order: Vec<usize> = (0..rows).collect();
+        order.sort_by(|&i, &j| {
+            snap.own_visits[j]
+                .cmp(&snap.own_visits[i])
+                .then_with(|| snap.own_means[j].total_cmp(&snap.own_means[i]))
+        });
+
+        let ncols_all = snap.opp_cols.len();
+        let ordered_cells: Vec<Vec<Option<(u32, f64)>>> = order
+            .iter()
+            .map(|&r| snap.cells[r].clone())
+            .collect();
+
+        // Solve equilibrium over displayed columns with sufficient evidence (min cell >= 20, or >= 1 fallback).
+        const MIN_CELL: u32 = 20;
+        let thick = |c: Option<(u32, f64)>| c.filter(|(n, _)| *n >= MIN_CELL).map(|(_, m)| m);
+        let mut keep: Vec<usize> = (0..ncols_all)
+            .filter(|&c| ordered_cells.iter().any(|row| thick(row[c]).is_some()))
+            .collect();
+        let use_min_cell = !keep.is_empty();
+        if !use_min_cell {
+            keep = (0..ncols_all)
+                .filter(|&c| ordered_cells.iter().any(|row| row[c].is_some()))
+                .collect();
+        }
+        let cell_val = |c: Option<(u32, f64)>| {
+            if use_min_cell {
+                thick(c)
+            } else {
+                c.map(|(_, m)| m)
+            }
+        };
+
+        let (eq_val, equity_vec, worst_vec, mix_mine, mix_theirs): (
+            Option<f64>,
+            Vec<Option<f64>>,
+            Vec<Option<f64>>,
+            Vec<f64>,
+            Option<Vec<f64>>,
+        ) = if rows == 0 || keep.is_empty() {
+            let eqs: Vec<Option<f64>> = order
+                .iter()
+                .map(|&i| (snap.own_visits[i] > 0).then_some(snap.own_means[i]))
+                .collect();
+            let mut mm = vec![0.0; rows];
+            if !mm.is_empty() {
+                mm[0] = 1.0;
+            }
+            let v = if total_visits > 0 {
+                Some(snap.result.value.clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            (v, eqs, vec![None; rows], mm, None)
+        } else {
+            let ncols = keep.len();
+            let mut flat = vec![0.0f64; rows * ncols];
+            for r in 0..rows {
+                let fb = snap.own_means[order[r]].clamp(0.0, 1.0);
+                for (c, &col) in keep.iter().enumerate() {
+                    flat[r * ncols + c] = cell_val(ordered_cells[r][col]).unwrap_or(fb);
+                }
+            }
+            let sol = nc2000_bot::exact::solve_matrix_full(&flat, rows, ncols);
+            let normalize = |v: &[f64]| -> Vec<f64> {
+                let clamped: Vec<f64> = v
+                    .iter()
+                    .map(|&p| if p.is_finite() && p > 0.0 { p } else { 0.0 })
+                    .collect();
+                let s: f64 = clamped.iter().sum();
+                if s > 0.0 {
+                    clamped.into_iter().map(|p| p / s).collect()
+                } else {
+                    vec![1.0 / v.len().max(1) as f64; v.len()]
+                }
+            };
+            let x = normalize(&sol.x);
+            let y_kept = normalize(&sol.y);
+            let eqs: Vec<Option<f64>> = (0..rows)
+                .map(|r| {
+                    Some(
+                        (0..ncols)
+                            .map(|c| flat[r * ncols + c] * y_kept[c])
+                            .sum::<f64>()
+                            .clamp(0.0, 1.0),
+                    )
+                })
+                .collect();
+            let val: f64 = (0..rows)
+                .map(|r| eqs[r].unwrap_or(0.0) * x[r])
+                .sum::<f64>()
+                .clamp(0.0, 1.0);
+            let worsts: Vec<Option<f64>> = (0..rows)
+                .map(|r| {
+                    keep.iter().any(|&c| cell_val(ordered_cells[r][c]).is_some()).then(|| {
+                        (0..ncols)
+                            .map(|c| flat[r * ncols + c])
+                            .fold(f64::INFINITY, f64::min)
+                            .clamp(0.0, 1.0)
+                    })
+                })
+                .collect();
+            let mut mt = vec![0.0; ncols_all];
+            for (c, &col) in keep.iter().enumerate() {
+                mt[col] = y_kept[c];
+            }
+            (Some(val), eqs, worsts, x, Some(mt))
+        };
+
+        let actions: Vec<Value> = order
+            .iter()
+            .enumerate()
+            .map(|(rank, &i)| {
+                let mut row = castle_action_row_json(
+                    snap.own_actions[i],
+                    own_team,
+                    active_pi,
+                    own_party_req_pos,
+                    legal_strings,
+                );
+                let vi = snap.own_visits[i];
+                row["visits"] = json!(vi);
+                row["mean"] = json!(if vi > 0 { Some(snap.own_means[i]) } else { None::<f64> });
+                row["frac"] = json!(if total_visits > 0 {
+                    f64::from(vi) / f64::from(total_visits)
+                } else if rows == 0 {
+                    0.0
+                } else {
+                    1.0 / rows as f64
+                });
+                row["equity"] = json!(equity_vec.get(rank).copied().flatten());
+                row["worst"] = json!(worst_vec.get(rank).copied().flatten());
+                row["mix"] = json!(mix_mine.get(rank).copied());
+                row["dominated"] = json!(false);
+                row["reason"] = Value::Null;
+                row
+            })
+            .collect();
+
+        let obs_opp = bot.observer().opp();
+        let cols: Vec<Value> = snap
+            .opp_cols
+            .iter()
+            .map(|c| {
+                if let Some(r_slot) = c.switch_roster_slot {
+                    let known = self.open_info
+                        || obs_opp
+                            .roster
+                            .get(r_slot)
+                            .is_some_and(|m| m.appeared);
+                    let sp = known
+                        .then(|| {
+                            obs_opp
+                                .roster
+                                .get(r_slot)
+                                .and_then(|m| SPECIES_KEYS.get(m.species as usize))
+                                .copied()
+                                .filter(|s| !s.is_empty())
+                        })
+                        .flatten();
+                    let pos = snap
+                        .top_opp_picked
+                        .iter()
+                        .position(|&s| s == r_slot)
+                        .map(|p| p + 1)
+                        .unwrap_or(r_slot + 1);
+                    json!({
+                        "input": format!("switch {pos}"),
+                        "kind": "switch",
+                        "pos": pos,
+                        "species": sp,
+                        "available": c.available,
+                    })
+                } else {
+                    let mk = c
+                        .move_id
+                        .and_then(|id| {
+                            if id == MOVE_STRUGGLE {
+                                Some("struggle")
+                            } else {
+                                MOVE_KEYS.get(id as usize).copied()
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("struggle");
+                    json!({
+                        "input": format!("move {mk}"),
+                        "kind": "move",
+                        "move": mk,
+                        "available": c.available,
+                    })
+                }
+            })
+            .collect();
+
+        let cells: Vec<Value> = ordered_cells
+            .iter()
+            .map(|row| {
+                Value::Array(
+                    row.iter()
+                        .map(|c| match c {
+                            Some((n, mean)) => json!({"n": n, "mean": mean}),
+                            None => Value::Null,
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+
+        let damage = castle_battle_damage_table(
+            battle,
+            &a.dex,
+            self.side,
+            self.open_info,
+            bot,
+            &snap.top_world_info,
+            &snap.top_world_state,
+            snap.top_opp_picked,
+        );
+        let line = castle_principal_line_json(
+            &snap,
+            bot,
+            self.side,
+            line_plies,
+            line_seed as u64,
+            snap.iterations,
+        );
+        let best = castle_action_to_showdown(
+            snap.result.chosen_action,
+            own_team,
+            active_pi,
+            own_party_req_pos,
+            legal_strings,
+        );
+
+        json!({
+            "schema": nc2000_bot::analysis::SCHEMA,
+            "side": self.side,
+            "turn": self.turn,
+            "iterations": snap.iterations,
+            "preview": false,
+            "belief": bot.belief_info_json(),
+            "actions": actions,
+            "equilibrium": {
+                "value": eq_val,
+                "theirs": mix_theirs,
+            },
+            "matrix": {
+                "cols": cols,
+                "cells": cells,
+            },
+            "damage": damage,
+            "line": line,
+            "openInfo": self.open_info,
+            "round": self.round,
+            "best": best,
+        })
+    }
+
     fn report_inner(&self, line_plies: usize, line_seed: u32) -> Value {
         let a = assets();
-        let mut rep = nc2000_bot::analysis::report(
-            &self.agent,
-            &a.dex,
-            line_plies.min(10),
-            line_seed as u64,
-        );
-        if let Some(obj) = rep.as_object_mut() {
-            obj.insert("openInfo".into(), json!(self.open_info));
-            obj.insert("round".into(), json!(self.round));
-            obj.insert("best".into(), json!(self.agent.search().and_then(|s| s.best()).map(|c| c.to_input(&a.dex))));
+        match &self.backend {
+            EvalAnalyzerBackend::CastlePreview {
+                bot,
+                session,
+                own_preview_req_pos,
+                opp_preview_req_pos,
+            } => self.report_castle_preview(bot, session, own_preview_req_pos, opp_preview_req_pos),
+            EvalAnalyzerBackend::CastleBattle {
+                bot,
+                session,
+                battle,
+                own_team,
+                active_pi,
+                own_party_req_pos,
+                legal_strings,
+                ..
+            } => self.report_castle_battle(
+                bot,
+                session,
+                battle,
+                own_team,
+                *active_pi,
+                *own_party_req_pos,
+                legal_strings,
+                line_plies.min(10),
+                line_seed,
+            ),
+            EvalAnalyzerBackend::Legacy { agent, .. } => {
+                let mut rep = nc2000_bot::analysis::report(
+                    agent,
+                    &a.dex,
+                    line_plies.min(10),
+                    line_seed as u64,
+                );
+                if let Some(obj) = rep.as_object_mut() {
+                    obj.insert("openInfo".into(), json!(self.open_info));
+                    obj.insert("round".into(), json!(self.round));
+                    obj.insert(
+                        "best".into(),
+                        json!(agent
+                            .search()
+                            .and_then(|s| s.best())
+                            .map(|c| c.to_input(&a.dex))),
+                    );
+                }
+                rep
+            }
         }
-        rep
     }
 }
 

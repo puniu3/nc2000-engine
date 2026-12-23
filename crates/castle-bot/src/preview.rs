@@ -1806,6 +1806,639 @@ pub fn solve_preview(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewSliceStage {
+    CoarseInit,
+    DoGuard(usize),
+    Polish,
+    Done,
+}
+
+/// Chunked, slice-invariant Team Preview solver (`Stage 1 -> Stage 2 Coarse -> DO Guard -> Polish`)
+/// for non-blocking WASM Web Worker pondering and progress UIs.
+///
+/// Produces the exact 0-ULP bit-identical [`PreviewSolution`] as [`solve_preview`] regardless of
+/// slice sizes.
+pub struct PreviewSliceSession {
+    own_roster: [MonStatic; 6],
+    opp_worlds: Vec<([MonStatic; 6], f64)>,
+    world_weights: Vec<f64>,
+    cfg: PreviewConfig,
+    seed: u64,
+    own_configs: Vec<PreviewPick>,
+    opp_configs: Vec<PreviewPick>,
+    s1_mats: Vec<Vec<f64>>,
+    mats: Vec<Vec<f64>>,
+    s1_sol: BayesianPreviewSolution,
+    active_rows: Vec<usize>,
+    active_cols: Vec<usize>,
+    eval_iters: Vec<u32>,
+    coarse_iters: u32,
+    stage: PreviewSliceStage,
+    pending_cells: Vec<(usize, usize, u32, u64)>,
+    pending_idx: usize,
+    stage2_sims: u64,
+    estimated_total_sims: u64,
+    final_solution: Option<PreviewSolution>,
+}
+
+impl PreviewSliceSession {
+    pub fn new(
+        own_roster: &[MonStatic; 6],
+        opp_worlds: &[([MonStatic; 6], f64)],
+        cfg: &PreviewConfig,
+        seed: u64,
+    ) -> Self {
+        assert!(
+            !opp_worlds.is_empty(),
+            "PreviewSliceSession requires >= 1 opponent world"
+        );
+        threads::poll_threads_now();
+
+        let own_configs = legal_preview_configs(own_roster);
+        let opp_configs = legal_preview_configs(&opp_worlds[0].0);
+        let m = own_configs.len();
+        let n = opp_configs.len();
+        let nw = opp_worlds.len();
+        let world_weights: Vec<f64> = {
+            let mut ws: Vec<f64> = opp_worlds.iter().map(|&(_, w)| w.max(0.0)).collect();
+            let s: f64 = ws.iter().sum();
+            if s > 0.0 {
+                for w in &mut ws {
+                    *w /= s;
+                }
+            } else {
+                ws.fill(1.0 / (nw as f64));
+            }
+            ws
+        };
+
+        let vnet_w: Option<Arc<VnetWeights>> = match cfg.leaf_kind {
+            LeafKind::Vnet | LeafKind::CfV8 => get_global_vnet_arc(),
+            LeafKind::VnetAlt => get_global_vnet_alt_arc(),
+            _ => None,
+        };
+        let vnet_ref = vnet_w.as_deref();
+
+        // Stage 1: fast `0-ULP` zero-alloc `PreviewLut6x6` per-world `m × n` matrices.
+        let mut mats = vec![vec![0.0f64; m * n]; nw];
+        for (w_idx, (opp_r, _)) in opp_worlds.iter().enumerate() {
+            let plut = PreviewLut6x6::build(own_roster, opp_r, vnet_ref);
+            let mut lut_buf = plut.alloc_scratch_lut();
+            let mat_w = &mut mats[w_idx];
+            for i in 0..m {
+                let p0 = own_configs[i].picked;
+                plut.slice_side0_into(p0, true, &mut lut_buf);
+                for j in 0..n {
+                    let p1 = opp_configs[j].picked;
+                    mat_w[i * n + j] = eval_stage1_cell_reuse(
+                        own_roster,
+                        opp_r,
+                        p0,
+                        p1,
+                        &plut,
+                        &mut lut_buf,
+                        true,
+                        cfg.leaf_kind,
+                        vnet_ref,
+                    );
+                }
+            }
+        }
+        let s1_sol = solve_bayesian_preview_rm(m, n, &world_weights, &mats, 400);
+        let s1_mats = mats.clone();
+
+        let mut sess = Self {
+            own_roster: *own_roster,
+            opp_worlds: opp_worlds.to_vec(),
+            world_weights,
+            cfg: *cfg,
+            seed,
+            own_configs,
+            opp_configs,
+            s1_mats,
+            mats,
+            s1_sol,
+            active_rows: Vec::new(),
+            active_cols: Vec::new(),
+            eval_iters: vec![0u32; m * n],
+            coarse_iters: 0,
+            stage: PreviewSliceStage::Done,
+            pending_cells: Vec::new(),
+            pending_idx: 0,
+            stage2_sims: 0,
+            estimated_total_sims: 1,
+            final_solution: None,
+        };
+
+        if cfg.stage2_iters > 0 && m > 1 && n > 1 {
+            sess.coarse_iters = if cfg.stage2_iters >= 400 {
+                (cfg.stage2_iters / 4).clamp(128, 240)
+            } else {
+                cfg.stage2_iters
+            };
+            sess.active_rows = shortlist_configs(
+                &sess.own_configs,
+                &sess.s1_sol.row_strat,
+                &sess.s1_sol.row_ev,
+                cfg.stage2_top_k,
+            );
+            sess.active_cols = shortlist_configs(
+                &sess.opp_configs,
+                &sess.s1_sol.col_strat_avg,
+                &sess.s1_sol.opp_ev,
+                cfg.stage2_top_k,
+            );
+            let mut init_cells =
+                Vec::with_capacity(sess.active_rows.len() * sess.active_cols.len());
+            for &i in &sess.active_rows {
+                for &j in &sess.active_cols {
+                    init_cells.push((i, j, sess.coarse_iters, 0u64));
+                }
+            }
+            let init_est =
+                (init_cells.len() as u64) * (sess.coarse_iters as u64) * (nw as u64);
+            let polish_est = if sess.coarse_iters < cfg.stage2_iters {
+                (16u64) * (cfg.stage2_iters as u64) * (nw as u64)
+            } else {
+                0
+            };
+            sess.estimated_total_sims = (init_est + polish_est).max(1);
+            sess.pending_cells = init_cells;
+            sess.pending_idx = 0;
+            sess.stage = PreviewSliceStage::CoarseInit;
+        } else {
+            sess.finalize_stage1_only();
+        }
+        sess
+    }
+
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        self.final_solution.is_some()
+    }
+
+    #[inline]
+    pub fn sims_done(&self) -> u32 {
+        self.stage2_sims.min(u32::MAX as u64) as u32
+    }
+
+    #[inline]
+    pub fn target_sims(&self) -> u32 {
+        self.estimated_total_sims
+            .max(self.stage2_sims)
+            .min(u32::MAX as u64) as u32
+    }
+
+    #[inline]
+    pub fn solution(&self) -> Option<&PreviewSolution> {
+        self.final_solution.as_ref()
+    }
+
+    /// World-weighted average payoff matrix (`m × n`, row-major `[own_i * n + opp_j]`).
+    pub fn weighted_payoff_matrix(&self) -> Vec<f64> {
+        let m = self.own_configs.len();
+        let n = self.opp_configs.len();
+        let mut out = vec![0.0f64; m * n];
+        for (w, &ww) in self.world_weights.iter().enumerate() {
+            let mat = &self.mats[w];
+            for idx in 0..(m * n) {
+                out[idx] += ww * mat[idx];
+            }
+        }
+        out
+    }
+
+    fn solve_sub(&self, sweeps: u32) -> (BayesianPreviewSolution, Vec<f64>) {
+        let n = self.opp_configs.len();
+        let nw = self.opp_worlds.len();
+        let sub_m = self.active_rows.len();
+        let sub_n = self.active_cols.len();
+        let mut sub_mats = vec![vec![0.0f64; sub_m * sub_n]; nw];
+        let mut biases = vec![0.0f64; nw];
+        for w in 0..nw {
+            let mut diff_sum = 0.0;
+            let mut diff_cnt = 0usize;
+            for (ri, &i) in self.active_rows.iter().enumerate() {
+                for (cj, &j) in self.active_cols.iter().enumerate() {
+                    let v2 = self.mats[w][i * n + j];
+                    sub_mats[w][ri * sub_n + cj] = v2;
+                    diff_sum += v2 - self.s1_mats[w][i * n + j];
+                    diff_cnt += 1;
+                }
+            }
+            biases[w] = if diff_cnt > 0 {
+                diff_sum / diff_cnt as f64
+            } else {
+                0.0
+            };
+        }
+        let sol = solve_bayesian_preview_rm(sub_m, sub_n, &self.world_weights, &sub_mats, sweeps);
+        (sol, biases)
+    }
+
+    fn make_duct_cfg(&self, iters: u32) -> IsDuctConfig {
+        IsDuctConfig {
+            iterations: iters,
+            max_tt_nodes: (iters as usize * 2).max(4096),
+            leaf_kind: self.cfg.leaf_kind,
+            bound_work_budget: 0,
+            use_root_bayes_lp: false,
+            ..IsDuctConfig::default()
+        }
+    }
+
+    fn queue_next_stage(&mut self) {
+        let m = self.own_configs.len();
+        let n = self.opp_configs.len();
+        let nw = self.opp_worlds.len();
+        loop {
+            match self.stage {
+                PreviewSliceStage::CoarseInit => {
+                    self.stage = PreviewSliceStage::DoGuard(0);
+                }
+                PreviewSliceStage::DoGuard(round) => {
+                    if round >= self.cfg.do_guard_rounds {
+                        self.stage = PreviewSliceStage::Polish;
+                        continue;
+                    }
+                    let (sub_sol, biases) = self.solve_sub(600);
+                    let mut best_new_r = None;
+                    let mut best_new_rv = sub_sol.value + 0.005;
+                    for i in 0..m {
+                        if self.active_rows.contains(&i) {
+                            continue;
+                        }
+                        let mut ev = 0.0;
+                        for w in 0..nw {
+                            let mut ev_w = 0.0;
+                            for (cj, &j) in self.active_cols.iter().enumerate() {
+                                ev_w += sub_sol.col_strats[w][cj]
+                                    * (self.s1_mats[w][i * n + j] + biases[w]).clamp(0.0, 1.0);
+                            }
+                            ev += self.world_weights[w] * ev_w;
+                        }
+                        if ev > best_new_rv {
+                            best_new_rv = ev;
+                            best_new_r = Some(i);
+                        }
+                    }
+                    let mut best_new_c = None;
+                    let mut best_new_c_viol = 0.005f64;
+                    for j in 0..n {
+                        if self.active_cols.contains(&j) {
+                            continue;
+                        }
+                        let mut viol = 0.0;
+                        for w in 0..nw {
+                            let mut ev_w = 0.0;
+                            for (ri, &i) in self.active_rows.iter().enumerate() {
+                                ev_w += sub_sol.row_strat[ri]
+                                    * (self.s1_mats[w][i * n + j] + biases[w]).clamp(0.0, 1.0);
+                            }
+                            viol += self.world_weights[w] * (sub_sol.world_values[w] - ev_w).max(0.0);
+                        }
+                        if viol > best_new_c_viol {
+                            best_new_c_viol = viol;
+                            best_new_c = Some(j);
+                        }
+                    }
+                    if best_new_r.is_none() && best_new_c.is_none() {
+                        self.stage = PreviewSliceStage::Polish;
+                        continue;
+                    }
+                    let mut extra = Vec::new();
+                    if let Some(nr) = best_new_r {
+                        self.active_rows.push(nr);
+                        self.active_rows.sort_unstable();
+                        for &j in &self.active_cols {
+                            if self.eval_iters[nr * n + j] < self.coarse_iters {
+                                extra.push((nr, j, self.coarse_iters, 0u64));
+                            }
+                        }
+                    }
+                    if let Some(nc) = best_new_c {
+                        self.active_cols.push(nc);
+                        self.active_cols.sort_unstable();
+                        for &i in &self.active_rows {
+                            if self.eval_iters[i * n + nc] < self.coarse_iters
+                                && !extra.iter().any(|&(ei, ej, _, _)| ei == i && ej == nc)
+                            {
+                                extra.push((i, nc, self.coarse_iters, 0u64));
+                            }
+                        }
+                    }
+                    self.stage = PreviewSliceStage::DoGuard(round + 1);
+                    if !extra.is_empty() {
+                        self.estimated_total_sims = self.estimated_total_sims.saturating_add(
+                            (extra.len() as u64) * (self.coarse_iters as u64) * (nw as u64),
+                        );
+                        self.pending_cells = extra;
+                        self.pending_idx = 0;
+                        return;
+                    }
+                }
+                PreviewSliceStage::Polish => {
+                    self.stage = PreviewSliceStage::Done;
+                    if self.coarse_iters < self.cfg.stage2_iters {
+                        let (coarse_sol, _) = self.solve_sub(800);
+                        let best_sec = coarse_sol
+                            .row_security
+                            .iter()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let mut r_ord: Vec<usize> = (0..self.active_rows.len()).collect();
+                        r_ord.sort_by(|&a, &b| {
+                            coarse_sol.row_strat[b]
+                                .total_cmp(&coarse_sol.row_strat[a])
+                                .then_with(|| coarse_sol.row_ev[b].total_cmp(&coarse_sol.row_ev[a]))
+                        });
+                        let polish_rows: Vec<usize> = r_ord
+                            .into_iter()
+                            .filter(|&ri| {
+                                coarse_sol.row_strat[ri] >= 0.01
+                                    || coarse_sol.row_ev[ri] >= coarse_sol.value - 0.035
+                                    || coarse_sol.row_security[ri] >= best_sec - 0.025
+                            })
+                            .take(6)
+                            .map(|ri| self.active_rows[ri])
+                            .collect();
+                        let mut c_ord: Vec<usize> = (0..self.active_cols.len()).collect();
+                        c_ord.sort_by(|&a, &b| {
+                            coarse_sol.col_strat_avg[b]
+                                .total_cmp(&coarse_sol.col_strat_avg[a])
+                                .then_with(|| coarse_sol.opp_ev[b].total_cmp(&coarse_sol.opp_ev[a]))
+                        });
+                        let best_opp_ev = coarse_sol
+                            .opp_ev
+                            .iter()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let polish_cols: Vec<usize> = c_ord
+                            .into_iter()
+                            .filter(|&cj| {
+                                coarse_sol.col_strat_avg[cj] >= 0.01
+                                    || coarse_sol.opp_ev[cj] >= best_opp_ev - 0.035
+                            })
+                            .take(6)
+                            .map(|cj| self.active_cols[cj])
+                            .collect();
+                        let mut polish = Vec::with_capacity(polish_rows.len() * polish_cols.len());
+                        for &i in &polish_rows {
+                            for &j in &polish_cols {
+                                if self.eval_iters[i * n + j] < self.cfg.stage2_iters {
+                                    polish.push((
+                                        i,
+                                        j,
+                                        self.cfg.stage2_iters,
+                                        0xA5A5_5A5A_1234_5678u64,
+                                    ));
+                                }
+                            }
+                        }
+                        if !polish.is_empty() {
+                            let polish_sims = (polish.len() as u64)
+                                * (self.cfg.stage2_iters as u64)
+                                * (nw as u64);
+                            self.estimated_total_sims = self.stage2_sims.saturating_add(polish_sims);
+                            self.pending_cells = polish;
+                            self.pending_idx = 0;
+                            return;
+                        }
+                    }
+                    self.finalize_stage2();
+                    return;
+                }
+                PreviewSliceStage::Done => {
+                    self.finalize_stage2();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finalize_stage1_only(&mut self) {
+        let m = self.own_configs.len();
+        let mut best_i = 0usize;
+        for i in 1..m {
+            if self.s1_sol.row_security[i] > self.s1_sol.row_security[best_i] + 1e-12
+                || ((self.s1_sol.row_security[i] - self.s1_sol.row_security[best_i]).abs() <= 1e-12
+                    && self.s1_sol.row_strat[i] > self.s1_sol.row_strat[best_i])
+            {
+                best_i = i;
+            }
+        }
+        let mut play_strat = vec![0.0; m];
+        let mut chosen_i = best_i;
+        if self.s1_sol.value > self.s1_sol.row_security[best_i] + self.cfg.mix_margin {
+            let floor = self.cfg.mix_prob_floor.clamp(0.0, 0.5);
+            let mut p_sum = 0.0;
+            for i in 0..m {
+                if self.s1_sol.row_strat[i] >= floor {
+                    play_strat[i] = self.s1_sol.row_strat[i];
+                    p_sum += self.s1_sol.row_strat[i];
+                }
+            }
+            if p_sum > 1e-12 {
+                for x in &mut play_strat {
+                    *x /= p_sum;
+                }
+                let mut rng = FastRng::new(self.seed ^ 0x517C_C1B7_2722_0A95);
+                let u = (rng.random(1_000_000) as f64) * 1e-6;
+                let mut acc = 0.0;
+                chosen_i = best_i;
+                for (i, &p) in play_strat.iter().enumerate() {
+                    acc += p;
+                    if u < acc && p > 0.0 {
+                        chosen_i = i;
+                        break;
+                    }
+                }
+                if play_strat[chosen_i] <= 0.0 {
+                    chosen_i = best_i;
+                }
+            } else {
+                play_strat[best_i] = 1.0;
+            }
+        } else {
+            play_strat[best_i] = 1.0;
+        }
+        let mut opp_ev60 = [0.0f64; MAX_PREVIEW_CONFIGS];
+        for (j, oc) in self.opp_configs.iter().enumerate() {
+            opp_ev60[oc.cfg_idx] = self.s1_sol.opp_ev[j];
+        }
+        self.final_solution = Some(PreviewSolution {
+            own_configs: self.own_configs.clone(),
+            opp_configs: self.opp_configs.clone(),
+            own_strat: self.s1_sol.row_strat.clone(),
+            play_strat,
+            opp_strat: self.s1_sol.col_strat_avg.clone(),
+            chosen_pick: self.own_configs[chosen_i],
+            value: self.s1_sol.value.clamp(0.0, 1.0),
+            v_lo: self.s1_sol.v_lo.clamp(0.0, 1.0),
+            v_hi: self.s1_sol.v_hi.clamp(0.0, 1.0),
+            opp_ev60,
+            stage2_sims: self.stage2_sims,
+        });
+    }
+
+    fn finalize_stage2(&mut self) {
+        let m = self.own_configs.len();
+        let n = self.opp_configs.len();
+        let nw = self.opp_worlds.len();
+        let sub_m = self.active_rows.len();
+        let (sub_sol, biases) = self.solve_sub(1200);
+
+        let mut full_p = vec![0.0; m];
+        for (ri, &i) in self.active_rows.iter().enumerate() {
+            full_p[i] = sub_sol.row_strat[ri];
+        }
+        let mut full_q = vec![0.0; n];
+        for (cj, &j) in self.active_cols.iter().enumerate() {
+            full_q[j] = sub_sol.col_strat_avg[cj];
+        }
+
+        let mut opp_ev_vec = vec![0.0; n];
+        let eq_opp_val = (1.0 - sub_sol.value).clamp(0.0, 1.0);
+        for j in 0..n {
+            if let Some(cj) = self.active_cols.iter().position(|&c| c == j) {
+                opp_ev_vec[j] = sub_sol.opp_ev[cj];
+            } else {
+                let mut s = 0.0;
+                for w in 0..nw {
+                    let mut sw = 0.0;
+                    for (ri, &i) in self.active_rows.iter().enumerate() {
+                        sw += sub_sol.row_strat[ri]
+                            * (self.s1_mats[w][i * n + j] + biases[w]).clamp(0.0, 1.0);
+                    }
+                    s += self.world_weights[w] * sw;
+                }
+                opp_ev_vec[j] = (1.0 - s).clamp(0.0, eq_opp_val);
+            }
+        }
+
+        let mut best_ri = 0usize;
+        for ri in 1..sub_m {
+            if sub_sol.row_security[ri] > sub_sol.row_security[best_ri] + 1e-12
+                || ((sub_sol.row_security[ri] - sub_sol.row_security[best_ri]).abs() <= 1e-12
+                    && sub_sol.row_strat[ri] > sub_sol.row_strat[best_ri])
+            {
+                best_ri = ri;
+            }
+        }
+        let mut play_strat = vec![0.0; m];
+        let mut chosen_i = self.active_rows[best_ri];
+        if sub_sol.value > sub_sol.row_security[best_ri] + self.cfg.mix_margin {
+            let floor = self.cfg.mix_prob_floor.clamp(0.0, 0.5);
+            let mut p_sum = 0.0;
+            for (ri, &i) in self.active_rows.iter().enumerate() {
+                if sub_sol.row_strat[ri] >= floor {
+                    play_strat[i] = sub_sol.row_strat[ri];
+                    p_sum += sub_sol.row_strat[ri];
+                }
+            }
+            if p_sum > 1e-12 {
+                for x in &mut play_strat {
+                    *x /= p_sum;
+                }
+                let mut rng = FastRng::new(self.seed ^ 0x517C_C1B7_2722_0A95);
+                let u = (rng.random(1_000_000) as f64) * 1e-6;
+                let mut acc = 0.0;
+                chosen_i = self.active_rows[best_ri];
+                for (i, &p) in play_strat.iter().enumerate() {
+                    acc += p;
+                    if u < acc && p > 0.0 {
+                        chosen_i = i;
+                        break;
+                    }
+                }
+                if play_strat[chosen_i] <= 0.0 {
+                    chosen_i = self.active_rows[best_ri];
+                }
+            } else {
+                play_strat[chosen_i] = 1.0;
+            }
+        } else {
+            play_strat[chosen_i] = 1.0;
+        }
+
+        let mut opp_ev60 = [0.0f64; MAX_PREVIEW_CONFIGS];
+        for (j, oc) in self.opp_configs.iter().enumerate() {
+            opp_ev60[oc.cfg_idx] = opp_ev_vec[j];
+        }
+        self.estimated_total_sims = self.stage2_sims.max(1);
+        self.final_solution = Some(PreviewSolution {
+            own_configs: self.own_configs.clone(),
+            opp_configs: self.opp_configs.clone(),
+            own_strat: full_p,
+            play_strat,
+            opp_strat: full_q,
+            chosen_pick: self.own_configs[chosen_i],
+            value: sub_sol.value.clamp(0.0, 1.0),
+            v_lo: sub_sol.v_lo.clamp(0.0, 1.0),
+            v_hi: sub_sol.v_hi.clamp(0.0, 1.0),
+            opp_ev60,
+            stage2_sims: self.stage2_sims,
+        });
+    }
+
+    /// Advance Stage-2 cell evaluations by at least one cell (up to `slice_sims` simulations).
+    /// Returns `true` once [`Self::solution`] is ready.
+    pub fn step(&mut self, slice_sims: u32) -> bool {
+        if self.final_solution.is_some() {
+            return true;
+        }
+        if slice_sims == 0 {
+            return false;
+        }
+        let n = self.opp_configs.len();
+        let nw = self.opp_worlds.len() as u64;
+        let budget = u64::from(slice_sims);
+        let mut spent = 0u64;
+
+        while self.final_solution.is_none() {
+            while self.pending_idx < self.pending_cells.len() {
+                let (i, j, target_iters, seed_salt) = self.pending_cells[self.pending_idx];
+                self.pending_idx += 1;
+                if self.eval_iters[i * n + j] >= target_iters {
+                    continue;
+                }
+                let cseed = self.seed
+                    ^ seed_salt
+                    ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ ((j as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let dcfg = self.make_duct_cfg(target_iters);
+                let vs = eval_stage2_cell_worlds(
+                    &self.own_roster,
+                    &self.opp_worlds,
+                    self.own_configs[i].picked,
+                    self.opp_configs[j].picked,
+                    &dcfg,
+                    cseed,
+                );
+                for (w_idx, v) in vs.into_iter().enumerate() {
+                    self.mats[w_idx][i * n + j] = v;
+                }
+                self.eval_iters[i * n + j] = target_iters;
+                let cell_sims = u64::from(target_iters) * nw;
+                self.stage2_sims = self.stage2_sims.saturating_add(cell_sims);
+                spent = spent.saturating_add(cell_sims);
+                if spent >= budget {
+                    return false;
+                }
+            }
+            self.queue_next_stage();
+            if self.final_solution.is_some() {
+                return true;
+            }
+            if spent >= budget {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

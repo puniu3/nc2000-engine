@@ -47,6 +47,22 @@ pub fn base_meta_pool() -> MetaPool {
     serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON).expect("embedded belief-pool-v3")
 }
 
+/// Shared [`LegacyBrainFactory`] instance used when a Castle host room enforces a finite
+/// turn limit (`L_TURN > 0`), where `gen2-castle-engine` (`L_TURN = 0`) delegates to the
+/// turn-limit-aware `nc2000-bot` engine.
+pub(crate) fn shared_legacy_factory() -> &'static LegacyBrainFactory {
+    static FACTORY: OnceLock<LegacyBrainFactory> = OnceLock::new();
+    FACTORY.get_or_init(|| {
+        LegacyBrainFactory::new(
+            Arc::new(load_dex()),
+            base_meta_pool(),
+            search_profiles().blind.c,
+            None,
+            None,
+        )
+    })
+}
+
 pub fn castle_ruleset_for_lturn(lturn: u16) -> Ruleset {
     if lturn == 0 {
         Ruleset::castle_free()
@@ -260,6 +276,7 @@ impl CastleBrain for LegacyCastleBrain {
             iterations: self.agent.iterations(),
             root_policy: serde_json::from_str(&self.agent.root_policy(&self.dex)).ok(),
             belief_info: serde_json::from_str(&self.agent.belief_info()).ok(),
+            fallback: None,
         })
     }
 
@@ -275,6 +292,7 @@ impl CastleBrain for LegacyCastleBrain {
             iterations: self.agent.iterations(),
             root_policy: serde_json::from_str(&self.agent.root_policy(&self.dex)).ok(),
             belief_info: serde_json::from_str(&self.agent.belief_info()).ok(),
+            fallback: None,
         })
     }
 

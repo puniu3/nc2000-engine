@@ -2959,6 +2959,135 @@ impl IsDuctDoState {
         Some(leader)
     }
 
+    fn build_fixed_search_result(
+        &self,
+        shared: &RootShared,
+        tt_len: usize,
+    ) -> SearchResult {
+        let root_m = shared.root_m;
+        let k_cnt = shared.infos.len();
+        let cfg = &shared.cfg;
+        let root_own_slice = &shared.root_own_acts[..root_m];
+        let actual_iters = self.iters_done.max(1);
+        let tot_f = actual_iters as f64;
+
+        let mut pol = Vec::with_capacity(root_m);
+        let mut act_q = Vec::with_capacity(root_m);
+        let mut best_i = 0usize;
+        let mut best_n = 0u32;
+        let mut best_q = f64::NEG_INFINITY;
+        let mut root_val = 0.0f64;
+        for i in 0..root_m {
+            let ni = self.root_own_n[i];
+            let pi = ni as f64 / tot_f;
+            let qi = if ni > 0 {
+                (self.root_own_w[i] / f64::from(ni)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            pol.push(pi);
+            act_q.push(qi);
+            root_val += pi * qi;
+            if ni > best_n || (ni == best_n && qi > best_q) {
+                best_n = ni;
+                best_q = qi;
+                best_i = i;
+            }
+        }
+
+        let mut endgame_override_idx: Option<usize> = None;
+        if let Some((eg_i, regime)) = self.endgame_best(shared) {
+            if matches!(
+                regime,
+                EndgameRegime::FastWin | EndgameRegime::SafeWin | EndgameRegime::ComebackLoss
+            ) {
+                endgame_override_idx = Some(eg_i);
+            }
+        }
+
+        let use_root_lp = cfg.use_root_bayes_lp && root_m > 1;
+        let late_total: u32 = self.std_iters.saturating_sub(self.lp_warmup);
+        let mut play_pol = vec![0.0; root_m];
+        let mut chosen_i = best_i;
+        if let Some(eg_i) = endgame_override_idx {
+            chosen_i = eg_i;
+            play_pol[eg_i] = 1.0;
+        } else if use_root_lp
+            && actual_iters >= 256
+            && (cfg.root_lp_v1 || (f64::from(best_n) / tot_f) <= 0.92)
+        {
+            let sol = solve_root_lp_helper(
+                shared,
+                &self.root_own_n,
+                &self.root_own_w,
+                &self.root_opp_n,
+                &self.root_joint_n,
+                &self.root_joint_w,
+                &self.root_late_n,
+                &self.root_late_w,
+                late_total,
+            );
+            if sol.value > sol.row_security[best_i] + cfg.root_lp_mix_margin {
+                let floor = cfg.mix_prob_floor.clamp(0.0, 0.5);
+                let mut p_sum = 0.0;
+                for i in 0..root_m {
+                    if sol.row_strat[i] >= floor {
+                        play_pol[i] = sol.row_strat[i];
+                        p_sum += sol.row_strat[i];
+                    }
+                }
+                if p_sum > 1e-12 {
+                    for p in &mut play_pol {
+                        *p /= p_sum;
+                    }
+                    let mut m_rng = FastRng::new(self.decision_seed ^ 0x517C_C1B7_2722_0A95);
+                    let u = (m_rng.random(1_000_000) as f64) * 1e-6;
+                    let mut acc = 0.0;
+                    chosen_i = root_m - 1;
+                    for (i, &p) in play_pol.iter().enumerate() {
+                        acc += p;
+                        if u < acc && p > 0.0 {
+                            chosen_i = i;
+                            break;
+                        }
+                    }
+                    if play_pol[chosen_i] <= 0.0 {
+                        chosen_i = best_i;
+                    }
+                } else {
+                    play_pol[best_i] = 1.0;
+                }
+            } else {
+                play_pol[best_i] = 1.0;
+            }
+        } else {
+            play_pol[best_i] = 1.0;
+        }
+
+        let _ = k_cnt;
+        SearchResult {
+            own_actions: root_own_slice.to_vec(),
+            policy: pol,
+            play_policy: play_pol,
+            chosen_action: root_own_slice[chosen_i],
+            value: root_val.clamp(0.0, 1.0),
+            v_lo: 0.0,
+            v_hi: 1.0,
+            action_q: act_q.clone(),
+            action_security: act_q,
+            nodes_expanded: actual_iters as usize,
+            total_nodes: tt_len + 1,
+            waves: 1,
+            max_depth_reached: self.max_depth_reached,
+            leaf_evals: self.leaf_evals,
+            depth_exp_counts: self.depth_exp_counts,
+            used_bound_solver: false,
+            cert_hits: self.cert_hits,
+            threads_stats: threads::stats(),
+            opp_world_policies: build_opp_world_policies(shared, &self.root_opp_n),
+        }
+    }
+
     fn build_search_result(
         &self,
         shared: &RootShared,
@@ -3107,13 +3236,45 @@ impl<'a> RootDoOracle for IsDuctDoRunner<'a> {
     }
 }
 
-/// Self-contained slice-invariant `SteppedRootDo` session (ideal for chunked WASM
-/// frame-slicing, live CLI progress reporting, and slice-invariance certification).
+/// Aggregated root-level matrix & visit snapshot for position analysis (`EvalAnalyzer`).
+#[derive(Clone, Debug)]
+pub struct RootAnalysisCol {
+    /// Representative engine action (moves identified by move ID, switches by target roster slot).
+    pub action: Action,
+    /// For move actions: canonical move ID (`gen2-castle-engine`).
+    pub move_id: Option<u8>,
+    /// For switch actions: opponent roster slot (`0..6`).
+    pub switch_roster_slot: Option<usize>,
+    /// World-weighted legality availability in `[0.0, 1.0]`.
+    pub available: f64,
+    /// Total visits to this opponent column across all own actions and worlds.
+    pub total_visits: u32,
+}
+
+/// Complete root analysis snapshot exported by [`IsDuctRootDoSession::root_analysis_snapshot`].
+#[derive(Clone, Debug)]
+pub struct RootAnalysisSnapshot {
+    pub own_actions: Vec<Action>,
+    pub own_visits: Vec<u32>,
+    pub own_means: Vec<f64>,
+    pub opp_cols: Vec<RootAnalysisCol>,
+    /// `cells[own_idx][opp_col_idx] = Some((visits, mean_winrate_for_own))`.
+    pub cells: Vec<Vec<Option<(u32, f64)>>>,
+    pub iterations: u32,
+    pub top_world_state: BattleState,
+    pub top_world_info: BattleStatic,
+    pub top_opp_picked: [usize; 3],
+    pub result: SearchResult,
+}
+
+/// Self-contained slice-invariant `IS-DUCT` / `SteppedRootDo` session (ideal for chunked
+/// WASM frame-slicing, live CLI progress reporting, position analysis, and slice-invariance).
 pub struct IsDuctRootDoSession {
     shared: RootShared,
     scratch: DuctScratch,
     state: IsDuctDoState,
-    driver: SteppedRootDo,
+    driver: Option<SteppedRootDo>,
+    fixed_cap: u32,
     terminal_res: Option<SearchResult>,
 }
 
@@ -3128,7 +3289,29 @@ impl IsDuctRootDoSession {
         let own = own_side & 1;
         let opp = own ^ 1;
         let root = prepare_root(worlds);
-        let terminal_res = root.terminal_result(own);
+        let mut terminal_res = root.terminal_result(own);
+
+        // Match `search_worlds_is_duct`: soundly close multi-world 1v1 roots via `BeliefDag(d_fold=1)`.
+        if terminal_res.is_none()
+            && cfg.bound_work_budget > 0
+            && cfg.delegate_1v1_to_dag
+            && root.states.len() > 1
+            && root.states.iter().all(is_normal_1v1)
+        {
+            let mut dag = BeliefDagConfig {
+                leaf_kind: cfg.leaf_kind,
+                bound_work_budget: cfg.bound_work_budget,
+                enable_interior_noop_mask: cfg.enable_interior_noop_mask,
+                ..BeliefDagConfig::default()
+            };
+            dag.node_budget = dag.node_budget.min(cfg.bound_work_budget as usize);
+            dag.max_depth = dag.max_depth.min(cfg.max_depth.max(1));
+            let dag_res = search_prepared(root.clone(), own, &dag, seed);
+            if dag_res.v_hi - dag_res.v_lo <= 1e-4 {
+                terminal_res = Some(dag_res);
+            }
+        }
+
         let SearchRoot {
             states: init_states,
             infos,
@@ -3147,6 +3330,31 @@ impl IsDuctRootDoSession {
         } else {
             extract_actions(&init_states[0], &infos[0], own)
         };
+
+        // Match `search_worlds_is_duct`: close single-world (or non-delegated) 1v1 endgames directly.
+        if terminal_res.is_none()
+            && cfg.bound_work_budget > 0
+            && (k_cnt == 1 || !cfg.delegate_1v1_to_dag)
+        {
+            let dag_cfg = BeliefDagConfig {
+                d_fold: 0,
+                leaf_kind: cfg.leaf_kind,
+                enable_endgame_solver: true,
+                bound_work_budget: cfg.bound_work_budget,
+                ..BeliefDagConfig::default()
+            };
+            if let Some(res) = try_solve_1v1_endgame_root(
+                &init_states,
+                &infos,
+                &root_weights,
+                own,
+                &root_own_acts[..root_m],
+                &dag_cfg,
+                seed,
+            ) {
+                terminal_res = Some(res);
+            }
+        }
         let mut cdf = Vec::with_capacity(k_cnt);
         let mut acc = 0.0;
         for &w in &root_weights {
@@ -3230,11 +3438,17 @@ impl IsDuctRootDoSession {
             cfg: *cfg,
         };
         let state = IsDuctDoState::new(&shared, seed);
+        let (driver, fixed_cap) = if cfg.use_root_do {
+            (Some(SteppedRootDo::new(do_cfg)), do_cfg.total_cap)
+        } else {
+            (None, cfg.iterations.max(1))
+        };
         Self {
             shared,
             scratch: DuctScratch::new(),
             state,
-            driver: SteppedRootDo::new(do_cfg),
+            driver,
+            fixed_cap,
             terminal_res,
         }
     }
@@ -3243,34 +3457,200 @@ impl IsDuctRootDoSession {
         if self.terminal_res.is_some() {
             return 0;
         }
-        let mut runner = IsDuctDoRunner {
-            shared: &self.shared,
-            scratch: &mut self.scratch,
-            state: &mut self.state,
-        };
-        self.driver.step(&mut runner, n)
+        match self.driver {
+            Some(ref mut drv) => {
+                let mut runner = IsDuctDoRunner {
+                    shared: &self.shared,
+                    scratch: &mut self.scratch,
+                    state: &mut self.state,
+                };
+                drv.step(&mut runner, n)
+            }
+            None => {
+                let rem = self.fixed_cap.saturating_sub(self.state.iters_done);
+                let chunk = n.min(rem);
+                for _ in 0..chunk {
+                    self.state.run_one_sim(&self.shared, &mut self.scratch, None);
+                }
+                self.state.iters_done
+            }
+        }
     }
 
     #[inline]
     pub fn is_done(&self) -> bool {
-        self.terminal_res.is_some() || self.driver.is_done()
+        self.terminal_res.is_some()
+            || match &self.driver {
+                Some(drv) => drv.is_done(),
+                None => self.state.iters_done >= self.fixed_cap,
+            }
     }
 
     #[inline]
     pub fn iterations(&self) -> u32 {
-        self.state.iters_done
+        if let Some(ref tr) = self.terminal_res {
+            tr.nodes_expanded as u32
+        } else {
+            self.state.iters_done
+        }
     }
 
     #[inline]
     pub fn result(&self) -> Option<&RootDoResult> {
-        self.driver.result()
+        self.driver.as_ref().and_then(|d| d.result())
     }
 
     pub fn to_search_result(&self) -> SearchResult {
         if let Some(ref tr) = self.terminal_res {
             return tr.clone();
         }
-        self.state
-            .build_search_result(&self.shared, self.scratch.tt.len(), self.driver.result())
+        match &self.driver {
+            Some(drv) => self
+                .state
+                .build_search_result(&self.shared, self.scratch.tt.len(), drv.result()),
+            None => self
+                .state
+                .build_fixed_search_result(&self.shared, self.scratch.tt.len()),
+        }
+    }
+
+    /// Export root visits, joint payoff matrix across opponent actions, and top belief world
+    /// for position-analysis UIs (`EvalAnalyzer`).
+    pub fn root_analysis_snapshot(&self) -> RootAnalysisSnapshot {
+        let res = self.to_search_result();
+        let own_m = self.shared.root_m;
+        let own_actions = self.shared.root_own_acts[..own_m].to_vec();
+        let own_visits: Vec<u32> = if self.terminal_res.is_some() {
+            let n_tot = res.nodes_expanded.max(1) as f64;
+            res.policy
+                .iter()
+                .map(|&p| (p * n_tot).round() as u32)
+                .collect()
+        } else {
+            self.state.root_own_n[..own_m].to_vec()
+        };
+        let own_means: Vec<f64> = if self.terminal_res.is_some() {
+            res.action_q.clone()
+        } else {
+            (0..own_m)
+                .map(|i| {
+                    let ni = self.state.root_own_n[i];
+                    if ni > 0 {
+                        (self.state.root_own_w[i] / f64::from(ni)).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    }
+                })
+                .collect()
+        };
+
+        // Group opponent actions across worlds by semantic identity:
+        // - Moves by canonical move ID
+        // - Switches by opponent roster slot `0..6`
+        // - `Action::FIGHT` (Struggle) as a single column
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum OppColKey {
+            Move(u8),
+            Switch(usize),
+            Fight,
+        }
+        let mut keys: Vec<OppColKey> = Vec::new();
+        let mut cols: Vec<RootAnalysisCol> = Vec::new();
+        let mut cell_n: Vec<Vec<u32>> = vec![Vec::new(); own_m];
+        let mut cell_w: Vec<Vec<f64>> = vec![Vec::new(); own_m];
+
+        let opp = self.shared.opp;
+        for (k, info) in self.shared.infos.iter().enumerate() {
+            let w_k = self.shared.root_weights[k];
+            let opp_act_pi = self.shared.init_states[k].active_idx(opp);
+            let opp_mon = info.mon(opp, opp_act_pi);
+            let (opp_acts, n_k) = &self.shared.root_opp_acts[k];
+            for j in 0..*n_k {
+                let act = opp_acts[j];
+                let (key, move_id, switch_roster_slot) = if act.is_switch() {
+                    let pi = act.switch_target();
+                    let r_slot = self.shared.opp_picked[k].get(pi).copied().unwrap_or(pi);
+                    (OppColKey::Switch(r_slot), None, Some(r_slot))
+                } else if act == Action::FIGHT {
+                    (OppColKey::Fight, Some(gen2_castle_engine::dex_data::MOVE_STRUGGLE), None)
+                } else if act.0 < 4 {
+                    let mid = opp_mon.moves[act.0 as usize];
+                    (OppColKey::Move(mid), Some(mid), None)
+                } else {
+                    continue;
+                };
+                let c_idx = if let Some(pos) = keys.iter().position(|&x| x == key) {
+                    pos
+                } else {
+                    keys.push(key);
+                    cols.push(RootAnalysisCol {
+                        action: act,
+                        move_id,
+                        switch_roster_slot,
+                        available: 0.0,
+                        total_visits: 0,
+                    });
+                    for row in &mut cell_n {
+                        row.push(0);
+                    }
+                    for row in &mut cell_w {
+                        row.push(0.0);
+                    }
+                    cols.len() - 1
+                };
+                cols[c_idx].available += w_k;
+                if self.terminal_res.is_none() {
+                    for i in 0..own_m {
+                        let nj = self.state.root_joint_n[k][i][j];
+                        if nj > 0 {
+                            cell_n[i][c_idx] = cell_n[i][c_idx].saturating_add(nj);
+                            cell_w[i][c_idx] += self.state.root_joint_w[k][i][j];
+                            cols[c_idx].total_visits = cols[c_idx].total_visits.saturating_add(nj);
+                        }
+                    }
+                }
+            }
+        }
+        for col in &mut cols {
+            col.available = col.available.clamp(0.0, 1.0);
+        }
+
+        let mut col_order: Vec<usize> = (0..cols.len()).collect();
+        col_order.sort_by(|&a, &b| {
+            cols[b]
+                .total_visits
+                .cmp(&cols[a].total_visits)
+                .then_with(|| cols[b].available.total_cmp(&cols[a].available))
+        });
+
+        let opp_cols: Vec<RootAnalysisCol> = col_order.iter().map(|&c| cols[c].clone()).collect();
+        let cells: Vec<Vec<Option<(u32, f64)>>> = (0..own_m)
+            .map(|i| {
+                col_order
+                    .iter()
+                    .map(|&c| {
+                        let n = cell_n[i][c];
+                        if n > 0 {
+                            Some((n, (cell_w[i][c] / f64::from(n)).clamp(0.0, 1.0)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        RootAnalysisSnapshot {
+            own_actions,
+            own_visits,
+            own_means,
+            opp_cols,
+            cells,
+            iterations: self.iterations(),
+            top_world_state: self.shared.init_states[0],
+            top_world_info: self.shared.infos[0],
+            top_opp_picked: self.shared.opp_picked[0],
+            result: res,
+        }
     }
 }

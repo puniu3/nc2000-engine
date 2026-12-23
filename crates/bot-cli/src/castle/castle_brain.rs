@@ -30,7 +30,7 @@ use crate::castle::brain::{
     RematchHistory,
 };
 use crate::castle::bridge::build_battle_request;
-use crate::castle::legacy_brain::spec_from_pokemon_set;
+use crate::castle::legacy_brain::{shared_legacy_factory, spec_from_pokemon_set};
 use crate::castle::transport::prepare_castle_team;
 use crate::teams::{embedded_v5_pool, import_showdown_txt};
 
@@ -271,15 +271,27 @@ impl CastleBrainFactory for Gen2CastleBrainFactory {
         if !roster.is_empty() {
             bot.set_own_roster(&roster);
         }
+        let legacy_lturn_brain = if lturn > 0 {
+            Some(shared_legacy_factory().create_brain(my_side, own_sets, lturn, seed, rematch))
+        } else {
+            None
+        };
         let mut brain = Gen2CastleBrain {
             bot,
+            my_side,
+            own_sets: own_sets.to_vec(),
+            seed,
             lturn,
+            rematch: rematch.cloned(),
+            recorded_lines: Vec::new(),
+            legacy_lturn_brain,
             pending_req: None,
             pending_legal: Vec::new(),
             owes_choice: false,
         };
         if let Some(hist) = rematch {
-            brain.set_rematch_history(hist);
+            brain.bot
+                .set_rematch_protocol_lines(hist.side, &hist.llog_lines);
         }
         Box::new(brain)
     }
@@ -294,24 +306,59 @@ impl CastleBrainFactory for Gen2CastleBrainFactory {
 }
 
 /// Live per-match [`CastleBrain`] powered by `gen2-castle-bot` (`64 B` engine + `CfV8/V9_G` Hybrid).
+///
+/// For `L_TURN = 0` (`castle-free`, the standard Castle room rule), all observation and search
+/// run natively in `gen2-castle-bot`. If a host room enforces a finite turn limit (`L_TURN > 0`),
+/// search seamlessly delegates to the turn-limit-aware `LegacyCastleBrain` with full protocol
+/// and rematch history synchronized.
 pub struct Gen2CastleBrain {
     bot: BeliefDagBot,
+    my_side: usize,
+    own_sets: Vec<CastleMonSpec>,
+    seed: u64,
     lturn: u16,
+    rematch: Option<RematchHistory>,
+    recorded_lines: Vec<String>,
+    legacy_lturn_brain: Option<Box<dyn CastleBrain>>,
     pending_req: Option<Value>,
     pending_legal: Vec<String>,
     owes_choice: bool,
 }
 
+impl Gen2CastleBrain {
+    fn fallback_reason(&self, fallbacks: u32) -> Option<String> {
+        if fallbacks == 0 {
+            return None;
+        }
+        if self.bot.observer().out_of_scope {
+            Some("out-of-scope-fallback".to_string())
+        } else {
+            Some("search-fallback".to_string())
+        }
+    }
+}
+
 impl CastleBrain for Gen2CastleBrain {
     fn push_line(&mut self, line: &str) {
+        self.recorded_lines.push(line.to_string());
         self.bot.push_line(line);
+        if let Some(ref mut legacy) = self.legacy_lturn_brain {
+            legacy.push_line(line);
+        }
     }
 
     fn tracker_view(&self) -> &dyn OwnTrackerView {
-        Gen2CastleTrackerView::from_observer(self.bot.observer())
+        if let Some(ref legacy) = self.legacy_lturn_brain {
+            legacy.tracker_view()
+        } else {
+            Gen2CastleTrackerView::from_observer(self.bot.observer())
+        }
     }
 
     fn on_request(&mut self, req_json: &str) -> Result<bool, String> {
+        if let Some(ref mut legacy) = self.legacy_lturn_brain {
+            return legacy.on_request(req_json);
+        }
         let val: Value =
             serde_json::from_str(req_json).map_err(|e| format!("parse request json: {e}"))?;
         let (legal, owes) = extract_legal_actions_from_request(&val);
@@ -325,41 +372,74 @@ impl CastleBrain for Gen2CastleBrain {
     }
 
     fn step_preview(&mut self, preview_iters: u32) -> Result<BrainDecision, String> {
+        if let Some(ref mut legacy) = self.legacy_lturn_brain {
+            return legacy.step_preview(preview_iters);
+        }
         let Some(ref req) = self.pending_req else {
             return Err("step_preview called before on_request".to_string());
         };
         self.bot.set_preview_budget_scaled(preview_iters);
         let dec = self.bot.choose(req, &self.pending_legal, self.owes_choice)?;
         self.owes_choice = false;
+        let fallback = self.fallback_reason(dec.fallbacks);
         Ok(BrainDecision {
             choice: dec.choice,
             iterations: dec.iters,
             root_policy: dec.root_policy,
             belief_info: Some(self.bot.belief_info_json()),
+            fallback,
         })
     }
 
     fn step_battle(&mut self, adaptive: bool, battle_iters: u32) -> Result<BrainDecision, String> {
+        if let Some(ref mut legacy) = self.legacy_lturn_brain {
+            return legacy.step_battle(adaptive, battle_iters);
+        }
         let Some(ref req) = self.pending_req else {
             return Err("step_battle called before on_request".to_string());
         };
         self.bot.set_battle_budget(battle_iters.max(1), adaptive);
         let dec = self.bot.choose(req, &self.pending_legal, self.owes_choice)?;
         self.owes_choice = false;
+        let fallback = self.fallback_reason(dec.fallbacks);
         Ok(BrainDecision {
             choice: dec.choice,
             iterations: dec.iters,
             root_policy: dec.root_policy,
             belief_info: Some(self.bot.belief_info_json()),
+            fallback,
         })
     }
 
     fn belief_info(&self) -> Option<Value> {
-        Some(self.bot.belief_info_json())
+        if let Some(ref legacy) = self.legacy_lturn_brain {
+            legacy.belief_info()
+        } else {
+            Some(self.bot.belief_info_json())
+        }
     }
 
     fn set_lturn(&mut self, lturn: u16) {
         self.lturn = lturn;
+        if lturn == 0 {
+            self.legacy_lturn_brain = None;
+            return;
+        }
+        if let Some(ref mut legacy) = self.legacy_lturn_brain {
+            legacy.set_lturn(lturn);
+            return;
+        }
+        let mut legacy = shared_legacy_factory().create_brain(
+            self.my_side,
+            &self.own_sets,
+            lturn,
+            self.seed,
+            self.rematch.as_ref(),
+        );
+        for line in &self.recorded_lines {
+            legacy.push_line(line);
+        }
+        self.legacy_lturn_brain = Some(legacy);
     }
 
     fn ruleset_id(&self) -> String {
@@ -371,8 +451,12 @@ impl CastleBrain for Gen2CastleBrain {
     }
 
     fn set_rematch_history(&mut self, history: &RematchHistory) {
+        self.rematch = Some(history.clone());
         self.bot
             .set_rematch_protocol_lines(history.side, &history.llog_lines);
+        if let Some(ref mut legacy) = self.legacy_lturn_brain {
+            legacy.set_rematch_history(history);
+        }
     }
 }
 

@@ -60,6 +60,7 @@ jobs:
         run: |
           cargo run --locked --release -p castle-wire --example fuzz_wire -- --iters 25000 --threads 4
           cargo run --locked --release -p nc2000-bot-cli --example castle_twin_fuzz -- --games 40 --threads 4 --chaos
+          cargo run --locked --release -p nc2000-bot-cli --example castle_twin_fuzz -- --games 8 --threads 4 --lturn 0 --search-iters 8000 --chaos
 
   build:
     name: Build Static Musl Binary

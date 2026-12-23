@@ -91,6 +91,8 @@ pub struct BrainDecision {
     pub iterations: u32,
     pub root_policy: Option<Value>,
     pub belief_info: Option<Value>,
+    /// Non-`None` when the brain fell back (e.g. out-of-scope move or search unavailable).
+    pub fallback: Option<String>,
 }
 
 /// Pure wire-level rematch history extracted from local `matches.jsonl*` + `llog/*.html`

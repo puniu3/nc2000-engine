@@ -374,6 +374,9 @@ impl CastleSession {
                     agent_choice = dec.choice;
                     root_policy = dec.root_policy;
                     belief_info = dec.belief_info;
+                    if dec.fallback.is_some() {
+                        fallback = dec.fallback;
+                    }
                 }
             },
             Ok(false) => {
@@ -862,13 +865,15 @@ impl CastleSession {
         let agent_choice = dec.choice;
         let root_policy = dec.root_policy;
         let belief_info = dec.belief_info;
+        let brain_fallback = dec.fallback;
 
-        let (form_value, resolution, fallback) = resolve_choice_with_table(
+        let (form_value, resolution, table_fallback) = resolve_choice_with_table(
             &table,
             agent_choice.as_deref(),
             root_policy.as_ref(),
             &playable,
         );
+        let fallback = table_fallback.or(brain_fallback);
 
         Ok(TurnDecision {
             form_value,

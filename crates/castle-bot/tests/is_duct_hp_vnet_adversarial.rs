@@ -29,6 +29,27 @@ use gen2_castle_engine::state::{
 use gen2_castle_engine::step::exact_single_hit_bounds;
 use gen2_castle_engine::{Action, BattleRng, Gen5Rng};
 use serde_json::json;
+use std::sync::{Mutex, MutexGuard};
+
+static THREADS_LOCK: Mutex<()> = Mutex::new(());
+
+struct ThreadCountGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ThreadCountGuard {
+    fn lock_with(threads: usize) -> Self {
+        let lock = THREADS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        gen2_castle_bot::threads::set_default_threads(threads);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for ThreadCountGuard {
+    fn drop(&mut self) {
+        gen2_castle_bot::threads::set_default_threads(1);
+    }
+}
 
 fn mv(name: &str) -> u8 {
     move_from_name(name).unwrap_or_else(|| panic!("unknown move {name}"))
@@ -252,10 +273,12 @@ fn is_duct_d1_infoset_eliminates_indistinguishable_depth1_strategy_fusion() {
 
     // Same Depth-1 strategy-fusion puzzle must also pass under Multi-World Root-Parallel
     // mode (`T = 2`) with `0-ULP` repeatability across repeated runs.
-    gen2_castle_bot::threads::set_default_threads(2);
-    let par_a = search_worlds_is_duct(&ws, 0, &d1_cfg, 1);
-    let par_b = search_worlds_is_duct(&ws, 0, &d1_cfg, 1);
-    gen2_castle_bot::threads::set_default_threads(1);
+    let (par_a, par_b) = {
+        let _tg = ThreadCountGuard::lock_with(2);
+        let a = search_worlds_is_duct(&ws, 0, &d1_cfg, 1);
+        let b = search_worlds_is_duct(&ws, 0, &d1_cfg, 1);
+        (a, b)
+    };
 
     assert_eq!(par_a.chosen_action, Action::move_slot(1));
     assert!(
@@ -274,6 +297,7 @@ fn is_duct_d1_infoset_eliminates_indistinguishable_depth1_strategy_fusion() {
 
 #[test]
 fn is_duct_early_stopping_cuts_dominant_turns_and_preserves_contested_turns() {
+    let _tg = ThreadCountGuard::lock_with(1);
     // 1. Dominant position: Seismic Toss (slot 1) wins Turn 1 (1.0), all other moves lose (0.0).
     let own = mon(
         "Scyther",
