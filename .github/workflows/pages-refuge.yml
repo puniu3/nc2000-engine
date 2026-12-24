@@ -7,8 +7,6 @@ on:
     paths:
       - 'refuge/**'
       - 'crates/refuge-wasm/**'
-      - 'crates/castle-engine/**'
-      - 'crates/castle-bot/**'
       - 'crates/engine/**'
       - 'crates/bot/**'
       - 'crates/castle-wire/src/vocab.rs'
@@ -54,19 +52,14 @@ jobs:
       - name: Verify refuge/data.js and PDINPUT item codes
         run: python3 tools/build-refuge-data.py --check
 
-      - name: Install wasm-pack and binaryen (wasm-opt)
-        run: |
-          sudo apt-get update && sudo apt-get install -y binaryen
-          curl -sSf https://drager.github.io/wasm-pack/installer/init.sh | sh
+      - name: Install wasm-pack
+        run: curl -sSf https://drager.github.io/wasm-pack/installer/init.sh | sh
 
       - name: Test refuge-wasm natively
         run: cargo test --locked -p refuge-wasm --release
 
       - name: Build refuge-wasm for web
-        run: |
-          wasm-pack build crates/refuge-wasm --target web --release --no-pack --out-dir ../../refuge/pkg -- --locked
-          wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals -o refuge/pkg/refuge_wasm_bg.wasm.opt refuge/pkg/refuge_wasm_bg.wasm
-          mv refuge/pkg/refuge_wasm_bg.wasm.opt refuge/pkg/refuge_wasm_bg.wasm
+        run: wasm-pack build crates/refuge-wasm --target web --release --no-pack --out-dir ../../refuge/pkg -- --locked
 
       - name: Run Refuge JS/WASM regression tests
         run: node --test refuge/tests/*.test.cjs refuge/tests/*.test.mjs
@@ -74,7 +67,7 @@ jobs:
       - name: Stage static Pages artifact
         run: |
           mkdir -p pages-dist/pkg
-          cp refuge/index.html refuge/app.js refuge/data.js refuge/pd0.js refuge/wasm-backend.js refuge/worker.js refuge/search-worker.js refuge/evaluate-core.js refuge/evaluate-analysis.js refuge/evaluate-worker.js refuge/evaluate.js refuge/evaluate.css pages-dist/
+          cp refuge/index.html refuge/app.js refuge/data.js refuge/pd0.js refuge/wasm-backend.js refuge/worker.js refuge/evaluate-core.js refuge/evaluate-analysis.js refuge/evaluate-worker.js refuge/evaluate.js refuge/evaluate.css pages-dist/
           cp refuge/pkg/refuge_wasm.js refuge/pkg/refuge_wasm_bg.wasm pages-dist/pkg/
           touch pages-dist/.nojekyll
           ls -lh pages-dist pages-dist/pkg

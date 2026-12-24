@@ -10,7 +10,7 @@ use crate::root_do::SteppedRootDo;
 use crate::{Belief, Observer};
 use nc2000_engine::{battle::SearchChoice, dex::Dex};
 
-pub const BATTLE_CAP: u32 = 340_000;
+pub const BATTLE_CAP: u32 = 243_000;
 pub(crate) const INTERVAL: u32 = 13_500;
 const MIN_GAP: f64 = 0.01;
 
@@ -178,10 +178,6 @@ mod tests {
         assert!(budget.stopped);
         let live: serde_json::Value =
             serde_json::from_str(include_str!("../../../data/live-search.json")).unwrap();
-        let prod_adaptive = live["battle"]["adaptive"].as_u64().unwrap() as u32;
-        assert!(
-            prod_adaptive >= BATTLE_CAP,
-            "live-search.json adaptive ({prod_adaptive}) must be >= legacy BATTLE_CAP ({BATTLE_CAP})"
-        );
+        assert_eq!(live["battle"]["adaptive"], BATTLE_CAP);
     }
 }

@@ -2348,9 +2348,6 @@ fn verify_side_against_engine(
 
     for (idx, (dec, truth)) in battle_decs.iter().zip(truths.iter()).enumerate() {
         let Some(req_str) = dec["request"].as_str() else {
-            if dec["resolution"].as_str() == Some("sole-legal-option") {
-                continue;
-            }
             errs.push(format!("side {side} decision #{idx} missing request_json"));
             continue;
         };
@@ -2553,7 +2550,6 @@ fn run_one_twin_game(
     seed: u64,
     lturn: u16,
     deck_mode: &str,
-    search_iters: Option<u32>,
     chaos: ChaosConfig,
     work_root: &Path,
     repro_dir: Option<&Path>,
@@ -2645,9 +2641,7 @@ fn run_one_twin_game(
         lturn: lt,
         no_human_delay: true,
         random: false,
-        probe_driver: search_iters.is_none(),
-        iters: search_iters,
-        preview_iters: search_iters,
+        probe_driver: true,
         log_dir: Some(log_p.display().to_string()),
         quiet: true,
         ..CastleArgs::default()
@@ -2809,7 +2803,6 @@ fn main() {
     let mut threads: usize = 4;
     let mut lturn: u16 = 40;
     let mut deck_mode = "mixed".to_string();
-    let mut search_iters: Option<u32> = None;
     let mut chaos_on = false;
     let mut repro_dir = PathBuf::from("/tmp/castle-twin-repros");
 
@@ -2834,11 +2827,6 @@ fn main() {
             }
             "--deck-mode" if i + 1 < args.len() => {
                 deck_mode = args[i + 1].clone();
-                i += 2;
-            }
-            "--search-iters" if i + 1 < args.len() => {
-                let n: u32 = args[i + 1].parse().expect("valid --search-iters");
-                search_iters = (n > 0).then_some(n);
                 i += 2;
             }
             "--chaos" => {
@@ -2932,7 +2920,6 @@ fn main() {
                 seed,
                 lturn,
                 &deck_mode,
-                search_iters,
                 chaos,
                 &work_root,
                 Some(&repro_dir),

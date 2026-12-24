@@ -2,21 +2,17 @@
 //!
 //! Architecture:
 //!   `castle-wire` (external pure crate) — HTML/Wire -> State & (State, ActionCommit) -> HttpOp
-//!   `brain.rs`        — engine-agnostic `CastleBrain` / `CastleBrainFactory` / `OwnTrackerView`
-//!   `legacy_brain.rs` — legacy `nc2000-bot` implementation of `CastleBrain`
-//!   `transport.rs`    — `CastleTransport` trait, `PbsTcpTransport`, `prepare_castle_team`
-//!   `bridge.rs`       — `ActionTable`, `build_preview_request_json`, `build_battle_request`
-//!   `session.rs`      — I/O-free 1-game session wrapping persistent `CastleBrain` + `LlogCursor`
-//!   `mod.rs`          — thin polling/submission shell, plaintext logs, NDJSON `--events-stdout`
+//!   `transport.rs` — `CastleTransport` trait, `PbsTcpTransport`, `prepare_castle_team`
+//!   `bridge.rs`    — `ActionTable`, `build_preview_request_json`, `build_battle_request`
+//!   `session.rs`   — I/O-free 1-game session wrapping persistent `ProtocolAgent` + `LlogCursor`
+//!   `mod.rs`       — thin polling/submission shell, plaintext logs, NDJSON `--events-stdout`
 
-pub mod brain;
 pub mod bridge;
-pub mod castle_brain;
 pub mod fsm;
-pub mod legacy_brain;
 pub mod session;
 pub mod transport;
 
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,31 +20,29 @@ use std::time::{Duration, Instant};
 
 use castle_wire::{
     commit_action, decode_llog, decode_page, decode_pdat, decode_preview, encode_euc_jp_percent,
-    resolve_outcome, resolve_pdinput_return, verify_battle_post_accepted,
-    verify_select_post_outcome, ActionCommit, CommitError, CompanionKind, EntryMode,
-    FinishedReason, HttpOp, LlogOptions, MatchOutcome, PageState, PreviewRoster, RoomContext,
-    RoomUrl, SelectConfirmForm, SelectPostOutcome, Vocab, WaitReason,
+    norm_trainer_compare, resolve_outcome, resolve_pdinput_return, verify_battle_post_accepted,
+    verify_select_post_outcome, ActionCommit, BattleSubmitKey, CommitError, CompanionKind,
+    EntryMode, FinishedReason, HttpOp, LlogOptions, MatchOutcome, PageState, PreviewRoster,
+    RoomContext, RoomUrl, SelectConfirmForm, SelectPostOutcome, Vocab, WaitReason,
 };
+use nc2000_bot::{BeliefPrior, Observer, PickPrior, ProtocolTracker, SplitMix64};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::Dex;
+use nc2000_engine::rules::Ruleset;
 use serde_json::{json, Value};
 
 use crate::assets::{
     live_search, load_dex, load_learnsets, os_entropy_u64, provenance, search_profiles,
     utc_now_file_stamp, utc_now_iso,
 };
-use crate::castle::brain::{
-    find_latest_rematch_history, CastleBrainFactory, SplitMix64,
-};
 use crate::castle::fsm::{
     BattleTurnDecision, CheckDecision, EntryDecision, FinishedDecision, PdinputDecision,
     PendingPost, RedirectDecision, RunnerFsm, SelectDecision, ServerErrorDecision,
     UnknownDecision, MAX_POST_RETRIES,
 };
-use crate::castle::castle_brain::Gen2CastleBrainFactory;
-use crate::castle::legacy_brain::castle_ruleset_for_lturn;
 use crate::castle::session::{
-    detect_my_side, first_legal_pick, legal_options_json, CastleSession, SessionOptions,
+    base_meta_pool, castle_ruleset_for_lturn, detect_my_side, first_legal_pick, legal_options_json,
+    CastleSession, SessionConfig,
 };
 use crate::castle::transport::{prepare_castle_team, CastleTransport, PbsTcpTransport};
 use crate::logger::{append_jsonl, safe_eprintln, safe_println, write_text_atomic};
@@ -194,36 +188,6 @@ pub fn run(args: CastleArgs) -> Result<(), String> {
     run_with_hooks(args, || false, |_, _, _| {})
 }
 
-/// Run the production Castle polling loop with a caller-supplied [`CastleBrainFactory`]
-/// (e.g., `gen2-castle-bot` `64 B` engine).
-pub fn run_with_brain_factory(
-    mut args: CastleArgs,
-    factory: Arc<dyn CastleBrainFactory>,
-) -> Result<(), String> {
-    args.poll_ms = args.poll_ms.max(500);
-    run_loop(
-        args,
-        Some(factory),
-        || false,
-        |_, _, _| {},
-        || {},
-        |ctx, game_idx, team, pd0, session, on_entry, on_match_start| {
-            let mut transport = PbsTcpTransport::new();
-            play_one_game(
-                ctx,
-                &mut transport,
-                game_idx,
-                team,
-                pd0,
-                session,
-                on_entry,
-                on_match_start,
-            )
-        },
-    )
-    .map(|_| ())
-}
-
 pub fn run_with_hooks<S, F>(
     args: CastleArgs,
     is_shutdown: S,
@@ -268,7 +232,6 @@ where
     args.poll_ms = args.poll_ms.max(500);
     run_loop(
         args,
-        None,
         is_shutdown,
         on_entry,
         on_match_start,
@@ -335,7 +298,6 @@ where
 {
     run_loop(
         args,
-        None,
         is_shutdown,
         on_entry,
         on_match_start,
@@ -356,7 +318,6 @@ where
 
 fn run_loop<S, F, M, P>(
     args: CastleArgs,
-    brain_factory_override: Option<Arc<dyn CastleBrainFactory>>,
     is_shutdown: S,
     mut on_entry: F,
     mut on_match_start: M,
@@ -388,7 +349,7 @@ where
     };
 
     let room_url = RoomUrl::parse(&args.room).map_err(|e| e.to_string())?;
-    let dex = Arc::new(load_dex());
+    let dex = load_dex();
     let learnsets = load_learnsets();
     let ls_cfg = live_search();
     let profiles = search_profiles();
@@ -396,15 +357,32 @@ where
     let adaptive_battle = args.iters.is_none();
     let battle_iters = args.iters.unwrap_or_else(|| ls_cfg.adaptive_cap());
     let preview_iters = args.preview_iters.unwrap_or(ls_cfg.unknown_preview);
-    let _search_c = profiles.blind.c;
+    let search_c = profiles.blind.c;
     let ruleset = castle_ruleset_for_lturn(args.lturn);
 
-    let brain_factory: Arc<dyn CastleBrainFactory> =
-        brain_factory_override.unwrap_or_else(|| Arc::new(Gen2CastleBrainFactory::new()));
+    let belief_prior = args
+        .belief_prior
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| {
+            let bp = BeliefPrior::from_json(&raw);
+            if bp.is_empty() {
+                None
+            } else {
+                Some(Arc::new(bp))
+            }
+        });
+    let pick_prior = args
+        .pick_prior
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| PickPrior::from_json(&raw).ok())
+        .map(Arc::new);
 
     let seed_pinned = args.seed.is_some();
     let base_seed = args.seed.unwrap_or_else(os_entropy_u64);
     let mut team_rng = SplitMix64::new(base_seed);
+    let meta_pool = base_meta_pool();
 
     let (pool, pool_label): (TeamPool, String) = if let Some(dir) = &args.team_dir {
         (
@@ -461,8 +439,9 @@ where
             sets: canonical_sets,
         };
 
-        let session_opts = SessionOptions {
-            lturn: args.lturn,
+        let session_cfg = SessionConfig {
+            ruleset,
+            search_c,
             adaptive_battle,
             battle_iters,
             preview_iters,
@@ -470,6 +449,8 @@ where
             probe_driver: args.probe_driver,
             seed_pinned,
             base_seed,
+            belief_prior: belief_prior.clone(),
+            pick_prior: pick_prior.clone(),
         };
 
         let ctx = GameCtx {
@@ -486,11 +467,11 @@ where
             game_idx,
             &prepared_team,
             &pd0_cookie,
-            CastleSession::with_factory(
+            CastleSession::new(
                 args.name.clone(),
                 prepared_team.sets.clone(),
-                session_opts,
-                Arc::clone(&brain_factory),
+                session_cfg,
+                meta_pool.clone(),
                 game_idx,
             ),
             &mut on_entry,
@@ -685,9 +666,9 @@ where
                     "team_label": chosen_team.label,
                     "own_team": chosen_team.sets,
                     "seed": session.agent_seed(),
-                    "ruleset": session.ruleset_id(),
+                    "ruleset": session.ruleset().canonical_id(),
                     "llog_file": llog_file,
-                    "provenance": provenance("nc2000-bot-castle", "blind", &session.ruleset_id()),
+                    "provenance": provenance("nc2000-bot-castle", "blind", &session.ruleset().canonical_id()),
                 }),
             );
         }
@@ -718,13 +699,14 @@ where
     let adopt_host_lturn = |host_lturn: Option<u16>, joined_as_p2: bool, session: &mut CastleSession| {
         if joined_as_p2 && ctx.args.lturn == 0 {
             if let Some(lturn) = host_lturn {
-                if lturn != session.lturn() {
-                    session.set_lturn(lturn);
+                let target = castle_ruleset_for_lturn(lturn);
+                if target != session.ruleset() {
+                    session.set_ruleset(target);
                     diag(
                         ctx.args,
                         &format!(
                             "adopted host room L_TURN={lturn} -> ruleset={}",
-                            session.ruleset_id()
+                            session.ruleset().canonical_id()
                         ),
                     );
                 }
@@ -1145,7 +1127,7 @@ where
                     if !rematch_checked {
                         rematch_checked = true;
                         if let Some(root) = ctx.castle_log_root {
-                            restore_rematch(root, &mut session, &preview_roster);
+                            restore_rematch(root, ctx.dex, &mut session, &preview_roster);
                         }
                     }
                     let dec = session.decide_preview_roster(ctx.dex, preview_roster)?;
@@ -1185,7 +1167,7 @@ where
                                 "root_policy": dec.root_policy,
                                 "belief_info": dec.belief_info,
                                 "fallback": dec.fallback,
-                                "ruleset": session.ruleset_id(),
+                                "ruleset": session.ruleset().canonical_id(),
                             }),
                         );
                     }
@@ -1524,7 +1506,7 @@ where
                     if let (Some(root), Some(ref lh)) = (ctx.castle_log_root, &llog_html) {
                         if let Ok(reconstructed) = decode_preview(lh, Vocab::shared()) {
                             rematch_checked = true;
-                            restore_rematch(root, &mut session, &reconstructed);
+                            restore_rematch(root, ctx.dex, &mut session, &reconstructed);
                         }
                     }
                 }
@@ -1582,7 +1564,7 @@ where
                             "belief_info": dec.belief_info,
                             "fallback": dec.fallback,
                             "unrecognized_llog_lines": dec.unrecognized_llog_lines,
-                            "ruleset": session.ruleset_id(),
+                            "ruleset": session.ruleset().canonical_id(),
                         }),
                     );
                 }
@@ -1910,24 +1892,88 @@ fn fetch_llog_with_retry<T: CastleTransport>(
     last_identity_ok
 }
 
-fn restore_rematch(root: &Path, session: &mut CastleSession, roster: &PreviewRoster) {
+fn restore_rematch(root: &Path, dex: &Dex, session: &mut CastleSession, roster: &PreviewRoster) {
     let side = detect_my_side(roster, &session.bot_name, &session.own_sets);
-    let (foe, opp_mons) = if side == 0 {
-        (&roster.p2_name, &roster.p2_mons)
-    } else {
-        (&roster.p1_name, &roster.p1_mons)
+    let foe = if side == 0 { &roster.p2_name } else { &roster.p1_name };
+    let Some(current) = preview_observer(dex, side, session.cfg.ruleset, roster) else {
+        return;
     };
-    if let Some(history) = find_latest_rematch_history(root, foe, opp_mons) {
-        session.set_rematch_history(history);
+    if let Some(previous) = load_matching_observer(root, dex, foe, &current) {
+        session.set_rematch_observer(previous);
     }
+}
+
+fn preview_observer(
+    dex: &Dex,
+    side: usize,
+    ruleset: Ruleset,
+    roster: &PreviewRoster,
+) -> Option<Observer> {
+    let lines = castle_wire::preview_protocol_lines(roster);
+    ProtocolTracker::observe_preview_lines(dex, side, ruleset, &lines)
+}
+
+fn load_matching_observer(
+    root: &Path,
+    dex: &Dex,
+    foe_name: &str,
+    current: &Observer,
+) -> Option<Arc<Observer>> {
+    let foe = norm_trainer_compare(foe_name);
+    if foe.is_empty() {
+        return None;
+    }
+    // Keep the roster limit across rotations, opening older files only if needed.
+    let logs = ["matches.jsonl", "matches.jsonl.1", "matches.jsonl.2"].map(|file| {
+        std::cell::LazyCell::new(move || fs::read_to_string(root.join(file)).unwrap_or_default())
+    });
+    let history = logs.iter().flat_map(|raw| raw.lines().rev()).filter_map(|line| {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        if norm_trainer_compare(entry.get("foe")?.as_str()?) != foe {
+            return None;
+        }
+        Some(read_match_preview(root, dex, &foe, &entry))
+    });
+    let (html, preview, side, ruleset) = current.latest_rematch(history)?;
+    let llog = decode_llog(&html, Some(&preview), &LlogOptions::default(), Vocab::shared()).ok()?;
+    let obs = ProtocolTracker::observe_protocol_lines(dex, side, ruleset, &llog.lines)?;
+    (obs.has_set_evidence() && current.shell_matches(&obs)).then(|| Arc::new(obs))
+}
+
+type MatchSource = (String, PreviewRoster, usize, Ruleset);
+
+fn read_match_preview(
+    root: &Path,
+    dex: &Dex,
+    foe: &str,
+    entry: &Value,
+) -> Option<(Observer, MatchSource)> {
+    let rel = entry.get("llog_file")?.as_str()?;
+    if !rel.starts_with("llog/") || rel.contains("..") {
+        return None;
+    }
+    let side = usize::try_from(entry.get("side")?.as_u64()?).ok()?;
+    let ruleset = match entry.get("ruleset").and_then(Value::as_str) {
+        Some("gen2stadium2nc2000") => Ruleset::PsStadium2,
+        _ => Ruleset::castle_free(),
+    };
+    let html = fs::read_to_string(root.join(rel)).ok()?;
+    let preview = decode_preview(&html, Vocab::shared()).ok()?;
+    let opponent = match side {
+        0 => &preview.p2_name,
+        1 => &preview.p1_name,
+        _ => return None,
+    };
+    if norm_trainer_compare(opponent) != foe {
+        return None;
+    }
+    let obs = preview_observer(dex, side, ruleset, &preview)?;
+    Some((obs, (html, preview, side, ruleset)))
 }
 
 #[cfg(test)]
 mod rematch_tests {
     use super::*;
-    use crate::castle::legacy_brain::base_meta_pool;
-    use crate::castle::session::SessionConfig;
-    use std::fs;
 
     const SAMPLE_LLOG_1: &str = r#"
 <table><tr><td>Alice</td><td rowspan=2>vs</td><td>Bob</td></tr>
@@ -1980,11 +2026,16 @@ mod rematch_tests {
         .unwrap();
 
         // First lookup sees m1 (Zapdos revealed Thunderbolt).
-        let roster1 = decode_preview(SAMPLE_LLOG_1, Vocab::shared()).unwrap();
-        let hist1 = find_latest_rematch_history(&dir, "Bob", &roster1.p2_mons).expect("hist from m1");
-        assert!(hist1.llog_lines.iter().any(|l| l.contains("Thunderbolt")));
+        let roster = decode_preview(SAMPLE_LLOG_1, Vocab::shared()).unwrap();
+        let current = preview_observer(&dex, 0, Ruleset::castle_free(), &roster).unwrap();
+        let obs1 = load_matching_observer(&dir, &dex, "Bob", &current).expect("obs from m1");
+        assert_eq!(obs1.mons()[0].species, dex.species.id("zapdos").unwrap());
+        assert_eq!(
+            obs1.mons()[0].revealed_moves,
+            vec![dex.moves.id("thunderbolt").unwrap()]
+        );
         // Unrelated opponent gets None.
-        assert!(find_latest_rematch_history(&dir, "Charlie", &roster1.p2_mons).is_none());
+        assert!(load_matching_observer(&dir, &dex, "Charlie", &current).is_none());
 
         // Append a second match m2 against Bob with a DIFFERENT shell (Raikou instead of Zapdos).
         append_jsonl(
@@ -1999,13 +2050,20 @@ mod rematch_tests {
         )
         .unwrap();
 
-        let roster2 = decode_preview(SAMPLE_LLOG_2_DIFF_SHELL, Vocab::shared()).unwrap();
-        let hist2 = find_latest_rematch_history(&dir, "Bob", &roster2.p2_mons).expect("hist from m2");
-        assert!(hist2.llog_lines.iter().any(|l| l.contains("Thunder")));
+        // Lookup must return ONLY the last match (m2, Raikou) — never fall back to m1.
+        let roster = decode_preview(SAMPLE_LLOG_2_DIFF_SHELL, Vocab::shared()).unwrap();
+        let current = preview_observer(&dex, 0, Ruleset::castle_free(), &roster).unwrap();
+        let obs2 = load_matching_observer(&dir, &dex, "Bob", &current).expect("obs from m2");
+        assert_eq!(obs2.mons()[0].species, dex.species.id("raikou").unwrap());
+        assert_eq!(
+            obs2.mons()[0].revealed_moves,
+            vec![dex.moves.id("thunder").unwrap()]
+        );
+        assert!(!obs2.shell_matches(&obs1));
 
-        // End-to-end check: wiring hist1 into a fresh CastleSession against the same shell
+        // End-to-end check: wiring obs1 into a fresh CastleSession against the same shell
         // activates the rematch belief at Team Preview (`rematch_active == true`), while
-        // hist2 (different shell) stays inactive.
+        // obs2 (different shell) stays inactive.
         let own_txt = "\
 Snorlax (M) @ Leftovers
 Level: 55
@@ -2031,7 +2089,7 @@ Level: 50
         let own_sets = crate::teams::import_showdown_txt(own_txt, &dex).unwrap();
         let preview_same = decode_preview(SAMPLE_LLOG_1, Vocab::shared()).unwrap();
         let make_cfg = || SessionConfig {
-            ruleset: castle_ruleset_for_lturn(0),
+            ruleset: Ruleset::castle_free(),
             search_c: 0.4,
             adaptive_battle: false,
             battle_iters: 64,
@@ -2044,7 +2102,7 @@ Level: 50
             pick_prior: None,
         };
         let mut s_match = CastleSession::new("Alice".into(), own_sets.clone(), make_cfg(), base_meta_pool(), 1);
-        s_match.set_rematch_history(hist1);
+        s_match.set_rematch_observer(obs1);
         let dec_match = s_match.decide_preview_roster(&dex, preview_same.clone()).unwrap();
         assert_eq!(
             dec_match
@@ -2057,7 +2115,7 @@ Level: 50
         );
 
         let mut s_diff = CastleSession::new("Alice".into(), own_sets, make_cfg(), base_meta_pool(), 2);
-        s_diff.set_rematch_history(hist2);
+        s_diff.set_rematch_observer(obs2);
         let dec_diff = s_diff.decide_preview_roster(&dex, preview_same).unwrap();
         assert_eq!(
             dec_diff

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use nc2000_bot::SplitMix64;
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex};
 use nc2000_engine::rules::Ruleset;
@@ -145,51 +146,15 @@ pub fn load_team_dir(
     Ok(TeamPool { teams })
 }
 
-/// Minimal PRNG trait for team selection, allowing engine-independent and legacy RNGs alike.
-pub trait TeamRng {
-    fn next_f64(&mut self) -> f64;
-    fn below(&mut self, bound: usize) -> usize;
-}
-
-impl TeamRng for crate::castle::brain::SplitMix64 {
-    fn next_f64(&mut self) -> f64 {
-        crate::castle::brain::SplitMix64::next_f64(self)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        crate::castle::brain::SplitMix64::below(self, bound)
-    }
-}
-
-impl TeamRng for nc2000_bot::SplitMix64 {
-    fn next_f64(&mut self) -> f64 {
-        nc2000_bot::SplitMix64::next_f64(self)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        nc2000_bot::SplitMix64::below(self, bound)
-    }
-}
-
-/// Smoke-check a custom team directory against `castle-free` rules without leaking
-/// `Ruleset` into supervisor/config orchestration.
-pub fn check_castle_team_dir(
-    dir: &Path,
-    dex: &Dex,
-    learnsets: &Learnsets,
-) -> Result<TeamPool, String> {
-    load_team_dir(dir, dex, learnsets, Ruleset::castle_free(), false)
-}
-
 /// Select a team from `--team SPEC` against a loaded pool and canonicalize it for `ruleset`.
-pub fn pick_team<R: TeamRng>(
+pub fn pick_team(
     spec: &str,
     pool: &TeamPool,
     pool_label: &str,
     dex: &Dex,
     learnsets: &Learnsets,
     ruleset: Ruleset,
-    rng: &mut R,
+    rng: &mut SplitMix64,
 ) -> Result<ChosenTeam, String> {
     let trimmed = spec.trim();
     if matches!(trimmed, "pool:flagship" | "pool:nash" | "flagship" | "nash") {

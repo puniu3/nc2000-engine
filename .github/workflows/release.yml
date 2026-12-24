@@ -60,7 +60,6 @@ jobs:
         run: |
           cargo run --locked --release -p castle-wire --example fuzz_wire -- --iters 25000 --threads 4
           cargo run --locked --release -p nc2000-bot-cli --example castle_twin_fuzz -- --games 40 --threads 4 --chaos
-          cargo run --locked --release -p nc2000-bot-cli --example castle_twin_fuzz -- --games 8 --threads 4 --lturn 0 --search-iters 8000 --chaos
 
   build:
     name: Build Static Musl Binary
@@ -79,18 +78,15 @@ jobs:
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Install Rust toolchain with musl target & llvm-tools (for PGO)
+      - name: Install Rust toolchain with musl target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
-          components: llvm-tools
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build PGO-optimized static x86_64-unknown-linux-musl release
-        env:
-          NC2000_PGO: '1'
+      - name: Build static x86_64-unknown-linux-musl release
         run: bash tools/build-bot-release.sh
 
       - name: Upload built release bundle

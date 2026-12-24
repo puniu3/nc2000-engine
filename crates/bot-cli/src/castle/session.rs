@@ -1,5 +1,5 @@
 //! Pure, I/O-free Gym Leader's Castle game session managing a single persistent
-//! [`CastleBrain`] per match, delegating all wire parsing and incremental sync
+//! `ProtocolAgent` per match, delegating all wire parsing and incremental sync
 //! verification to `castle-wire`.
 
 use std::collections::HashMap;
@@ -11,40 +11,16 @@ use castle_wire::{
     LlogState, MoveOption, OptionKind, PdatState, PreviewMon, PreviewRoster, SyncError, TurnForm,
     Vocab,
 };
+use nc2000_bot::belief::DEFAULT_REMATCH_SAME_PROB;
 use nc2000_bot::preview::MetaPool;
-use nc2000_bot::{BeliefPrior, PickPrior};
+use nc2000_bot::{BeliefPrior, Observer, PickPrior, ProtocolAgent, RmConfig, SplitMix64};
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex};
-use nc2000_engine::rules::Ruleset;
+use nc2000_engine::rules::{CastleOverlayConfig, Ruleset};
 use serde_json::{json, Value};
 
-use crate::assets::os_entropy_u64;
-use crate::castle::brain::{
-    CastleBrain, CastleBrainFactory, CastleMonSpec, OwnTrackerView, RematchHistory, SplitMix64,
-};
+use crate::assets::{os_entropy_u64, EMBEDDED_BELIEF_POOL_V3_JSON};
 use crate::castle::bridge::{build_battle_request, build_preview_request_json, ActionTable};
-use crate::castle::castle_brain::Gen2CastleBrainFactory;
-use crate::castle::legacy_brain::{
-    base_meta_pool as legacy_base_meta_pool, castle_ruleset_for_lturn as legacy_ruleset_for_lturn,
-    lturn_from_ruleset, spec_from_pokemon_set,
-};
-
-/// Engine-agnostic per-session execution options.
-#[derive(Clone, Debug)]
-pub struct SessionOptions {
-    pub lturn: u16,
-    pub adaptive_battle: bool,
-    pub battle_iters: u32,
-    pub preview_iters: u32,
-    pub random_driver: bool,
-    /// Full-pipeline verification driver: executes `decode_llog`, `sync_llog`,
-    /// `build_battle_request`, `CastleBrain::on_request`, and `ActionTable`
-    /// resolution on every turn (including single-option turns) while replacing
-    /// only search with uniform selection over verified `ActionTable` bindings.
-    pub probe_driver: bool,
-    pub seed_pinned: bool,
-    pub base_seed: u64,
-}
 
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -55,9 +31,9 @@ pub struct SessionConfig {
     pub preview_iters: u32,
     pub random_driver: bool,
     /// Full-pipeline verification driver: executes `decode_llog`, `sync_llog`,
-    /// `build_battle_request`, `CastleBrain::on_request`, and `ActionTable`
+    /// `build_battle_request`, `ProtocolAgent::on_request`, and `ActionTable`
     /// resolution on every turn (including single-option turns) while replacing
-    /// only search with uniform selection over verified `ActionTable` bindings.
+    /// only MCTS search with uniform selection over verified `ActionTable` bindings.
     pub probe_driver: bool,
     pub seed_pinned: bool,
     pub base_seed: u64,
@@ -95,27 +71,33 @@ pub struct TurnDecision {
 }
 
 pub fn base_meta_pool() -> MetaPool {
-    legacy_base_meta_pool()
+    serde_json::from_str(EMBEDDED_BELIEF_POOL_V3_JSON).expect("embedded belief-pool-v3")
 }
 
 pub fn castle_ruleset_for_lturn(lturn: u16) -> Ruleset {
-    legacy_ruleset_for_lturn(lturn)
+    if lturn == 0 {
+        Ruleset::castle_free()
+    } else {
+        Ruleset::CastlePbs(CastleOverlayConfig {
+            turn_limit: Some(lturn),
+            ..CastleOverlayConfig::free()
+        })
+    }
 }
 
 pub struct CastleSession {
     pub bot_name: String,
     pub own_sets: Vec<PokemonSet>,
-    own_specs: Vec<CastleMonSpec>,
-    pub opts: SessionOptions,
-    factory: Arc<dyn CastleBrainFactory>,
+    pub cfg: SessionConfig,
+    pub meta_pool: MetaPool,
     pub my_side: usize,
     pub foe_name: Option<String>,
     pub preview: Option<PreviewRoster>,
     pub picked: Option<[usize; 3]>,
     picked_confirmed: bool,
     pub known_max_hp: [HashMap<usize, i32>; 2],
-    rematch_history: Option<RematchHistory>,
-    brain: Option<Box<dyn CastleBrain>>,
+    rematch_observer: Option<Arc<Observer>>,
+    agent: Option<ProtocolAgent>,
     cursor: Option<LlogCursor>,
     agent_seed: u64,
     decision_seq: u64,
@@ -123,34 +105,31 @@ pub struct CastleSession {
 }
 
 impl CastleSession {
-    /// Engine-agnostic constructor accepting any pluggable [`CastleBrainFactory`].
-    pub fn with_factory(
+    pub fn new(
         bot_name: String,
         own_sets: Vec<PokemonSet>,
-        opts: SessionOptions,
-        factory: Arc<dyn CastleBrainFactory>,
+        cfg: SessionConfig,
+        meta_pool: MetaPool,
         game_idx: u64,
     ) -> Self {
-        let game_seed = if opts.seed_pinned {
-            mix_seed(opts.base_seed, game_idx.wrapping_add(1))
+        let game_seed = if cfg.seed_pinned {
+            mix_seed(cfg.base_seed, game_idx.wrapping_add(1))
         } else {
             os_entropy_u64()
         };
-        let own_specs: Vec<CastleMonSpec> = own_sets.iter().map(spec_from_pokemon_set).collect();
         Self {
             bot_name,
             own_sets,
-            own_specs,
-            opts,
-            factory,
+            cfg,
+            meta_pool,
             my_side: 0,
             foe_name: None,
             preview: None,
             picked: None,
             picked_confirmed: false,
             known_max_hp: [HashMap::new(), HashMap::new()],
-            rematch_history: None,
-            brain: None,
+            rematch_observer: None,
+            agent: None,
             cursor: None,
             agent_seed: game_seed,
             decision_seq: 0,
@@ -158,45 +137,15 @@ impl CastleSession {
         }
     }
 
-    /// Default constructor backed by [`Gen2CastleBrainFactory`].
-    pub fn new(
-        bot_name: String,
-        own_sets: Vec<PokemonSet>,
-        cfg: SessionConfig,
-        _meta_pool: MetaPool,
-        game_idx: u64,
-    ) -> Self {
-        let factory = Arc::new(Gen2CastleBrainFactory::new());
-        let opts = SessionOptions {
-            lturn: lturn_from_ruleset(cfg.ruleset),
-            adaptive_battle: cfg.adaptive_battle,
-            battle_iters: cfg.battle_iters,
-            preview_iters: cfg.preview_iters,
-            random_driver: cfg.random_driver,
-            probe_driver: cfg.probe_driver,
-            seed_pinned: cfg.seed_pinned,
-            base_seed: cfg.base_seed,
-        };
-        Self::with_factory(bot_name, own_sets, opts, factory, game_idx)
-    }
-
-    pub fn set_lturn(&mut self, lturn: u16) {
-        self.opts.lturn = lturn;
-        if let Some(b) = self.brain.as_mut() {
-            b.set_lturn(lturn);
+    pub fn set_ruleset(&mut self, ruleset: Ruleset) {
+        self.cfg.ruleset = ruleset;
+        if let Some(a) = self.agent.as_mut() {
+            a.set_ruleset(ruleset);
         }
     }
 
-    pub fn lturn(&self) -> u16 {
-        self.opts.lturn
-    }
-
-    pub fn ruleset_id(&self) -> String {
-        if let Some(b) = self.brain.as_ref() {
-            b.ruleset_id()
-        } else {
-            self.factory.ruleset_id_for_lturn(self.opts.lturn)
-        }
+    pub fn ruleset(&self) -> Ruleset {
+        self.cfg.ruleset
     }
 
     pub fn agent_seed(&self) -> u64 {
@@ -204,22 +153,25 @@ impl CastleSession {
     }
 
     pub fn has_agent(&self) -> bool {
-        self.brain.is_some()
+        self.agent.is_some()
     }
 
-    pub fn tracker_view(&self) -> Option<&dyn OwnTrackerView> {
-        self.brain.as_ref().map(|b| b.tracker_view())
+    pub fn tracker(&self) -> Option<&nc2000_bot::ProtocolTracker> {
+        self.agent.as_ref().map(|a| a.tracker())
     }
 
     pub fn cursor(&self) -> Option<&LlogCursor> {
         self.cursor.as_ref()
     }
 
-    pub fn set_rematch_history(&mut self, history: RematchHistory) {
-        if let Some(b) = self.brain.as_mut() {
-            b.set_rematch_history(&history);
+    pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>) {
+        if !prev_obs.has_set_evidence() {
+            return;
         }
-        self.rematch_history = Some(history);
+        self.rematch_observer = Some(Arc::clone(&prev_obs));
+        if let Some(a) = self.agent.as_mut() {
+            a.set_rematch_observer(prev_obs, DEFAULT_REMATCH_SAME_PROB);
+        }
     }
 
     /// Record a server-confirmed 3-Pokémon preview pick (e.g., after `ACTION=SELECT`
@@ -229,20 +181,36 @@ impl CastleSession {
         self.picked_confirmed = true;
     }
 
-    fn build_fresh_brain(&mut self) -> Box<dyn CastleBrain> {
+    fn build_fresh_agent(&mut self, dex: &Dex) -> ProtocolAgent {
         self.decision_seq = self.decision_seq.wrapping_add(1);
-        let seed = if self.opts.seed_pinned {
+        let seed = if self.cfg.seed_pinned {
             mix_seed(self.agent_seed, self.decision_seq)
         } else {
             os_entropy_u64()
         };
-        self.factory.create_brain(
+        let rm_cfg = RmConfig {
+            c: self.cfg.search_c,
+            ..RmConfig::default()
+        };
+        let mut agent = ProtocolAgent::new_with_ruleset(
+            dex,
             self.my_side,
-            &self.own_specs,
-            self.opts.lturn,
+            self.meta_pool.clone(),
+            rm_cfg,
             seed,
-            self.rematch_history.as_ref(),
-        )
+            self.cfg.ruleset,
+        );
+        agent.set_own_team(self.own_sets.clone());
+        if let Some(p) = &self.cfg.belief_prior {
+            agent.set_belief_prior(Arc::clone(p));
+        }
+        if let Some(p) = &self.cfg.pick_prior {
+            agent.set_pick_prior(Arc::clone(p));
+        }
+        if let Some(prev_obs) = &self.rematch_observer {
+            agent.set_rematch_observer(Arc::clone(prev_obs), DEFAULT_REMATCH_SAME_PROB);
+        }
+        agent
     }
 
     fn validate_own_preview(&self, own_preview: &[PreviewMon]) -> Result<(), String> {
@@ -302,18 +270,18 @@ impl CastleSession {
         self.preview = Some(preview.clone());
 
         let cursor = LlogCursor::from_preview(&preview);
-        let mut brain = self.build_fresh_brain();
+        let mut agent = self.build_fresh_agent(dex);
         for line in &cursor.emitted_lines {
-            brain.push_line(line);
+            agent.push_line(dex, line);
         }
         self.cursor = Some(cursor);
 
         let t0 = Instant::now();
-        if self.opts.random_driver {
+        if self.cfg.random_driver {
             let picked = random_legal_pick(&self.own_sets, &mut self.rng)?;
             self.picked = Some(picked);
             self.picked_confirmed = true;
-            self.brain = Some(brain);
+            self.agent = Some(agent);
             return Ok(PreviewDecision {
                 my_side,
                 foe_name,
@@ -334,10 +302,10 @@ impl CastleSession {
         let mut root_policy = None;
         let mut belief_info = None;
 
-        if self.opts.probe_driver {
-            match brain.on_request(&req_json) {
+        if self.cfg.probe_driver {
+            match agent.on_request(dex, &req_json) {
                 Ok(true) => {
-                    belief_info = brain.belief_info();
+                    belief_info = serde_json::from_str(&agent.belief_info()).ok();
                 }
                 Ok(false) => {
                     fallback = Some("preview-no-decision".to_string());
@@ -350,7 +318,7 @@ impl CastleSession {
             let team_choice = format!("team {}{}{}", picked[0] + 1, picked[1] + 1, picked[2] + 1);
             self.picked = Some(picked);
             self.picked_confirmed = true;
-            self.brain = Some(brain);
+            self.agent = Some(agent);
             return Ok(PreviewDecision {
                 my_side,
                 foe_name,
@@ -364,21 +332,17 @@ impl CastleSession {
             });
         }
 
-        match brain.on_request(&req_json) {
-            Ok(true) => match brain.step_preview(self.opts.preview_iters) {
-                Err(e) => {
+        match agent.on_request(dex, &req_json) {
+            Ok(true) => {
+                if let Err(e) = agent.step(dex, self.cfg.preview_iters) {
                     fallback = Some(format!("preview-step-err:{e}"));
+                } else {
+                    iterations = agent.iterations();
+                    agent_choice = agent.best(dex);
+                    root_policy = serde_json::from_str(&agent.root_policy(dex)).ok();
+                    belief_info = serde_json::from_str(&agent.belief_info()).ok();
                 }
-                Ok(dec) => {
-                    iterations = dec.iterations;
-                    agent_choice = dec.choice;
-                    root_policy = dec.root_policy;
-                    belief_info = dec.belief_info;
-                    if dec.fallback.is_some() {
-                        fallback = dec.fallback;
-                    }
-                }
-            },
+            }
             Ok(false) => {
                 fallback = Some("preview-no-decision".to_string());
             }
@@ -402,7 +366,7 @@ impl CastleSession {
 
         self.picked = Some(picked);
         self.picked_confirmed = true;
-        self.brain = Some(brain);
+        self.agent = Some(agent);
         Ok(PreviewDecision {
             my_side,
             foe_name,
@@ -434,7 +398,7 @@ impl CastleSession {
         }
 
         // Fast-path: uniform random driver (no search needed).
-        if self.opts.random_driver {
+        if self.cfg.random_driver {
             let pick = playable[self.rng.below(playable.len())];
             return Ok(TurnDecision {
                 form_value: pick.value.clone(),
@@ -479,27 +443,27 @@ impl CastleSession {
                                 Ok(sync) => {
                                     unrecognized_llog_lines = llog.unknown_lines.clone();
                                     if !sync.rebuilt {
-                                        if let Some(brain) = self.brain.as_mut() {
+                                        if let Some(agent) = self.agent.as_mut() {
                                             for line in &sync.delta_lines {
-                                                brain.push_line(line);
+                                                agent.push_line(dex, line);
                                             }
                                             protocol_delta = sync.delta_lines;
                                         } else {
-                                            let mut fresh = self.build_fresh_brain();
+                                            let mut fresh = self.build_fresh_agent(dex);
                                             for line in &sync.next_cursor.emitted_lines {
-                                                fresh.push_line(line);
+                                                fresh.push_line(dex, line);
                                             }
                                             protocol_delta = sync.next_cursor.emitted_lines.clone();
-                                            self.brain = Some(fresh);
+                                            self.agent = Some(fresh);
                                             protocol_rebuilt = true;
                                         }
                                     } else {
-                                        let mut fresh = self.build_fresh_brain();
+                                        let mut fresh = self.build_fresh_agent(dex);
                                         for line in &sync.next_cursor.emitted_lines {
-                                            fresh.push_line(line);
+                                            fresh.push_line(dex, line);
                                         }
                                         protocol_delta = sync.next_cursor.emitted_lines.clone();
-                                        self.brain = Some(fresh);
+                                        self.agent = Some(fresh);
                                         protocol_rebuilt = true;
                                     }
                                     self.cursor = Some(sync.next_cursor);
@@ -564,13 +528,13 @@ impl CastleSession {
                                                 self.known_max_hp = prospective_max_hp;
                                                 unrecognized_llog_lines = llog.unknown_lines.clone();
 
-                                                let mut fresh = self.build_fresh_brain();
+                                                let mut fresh = self.build_fresh_agent(dex);
                                                 for line in &sync.next_cursor.emitted_lines {
-                                                    fresh.push_line(line);
+                                                    fresh.push_line(dex, line);
                                                 }
                                                 protocol_delta =
                                                     sync.next_cursor.emitted_lines.clone();
-                                                self.brain = Some(fresh);
+                                                self.agent = Some(fresh);
                                                 self.cursor = Some(sync.next_cursor);
                                                 protocol_rebuilt = true;
                                                 llog_opt = Some(llog);
@@ -596,10 +560,10 @@ impl CastleSession {
             sync_err = Some("llog-missing".to_string());
         }
 
-        // Single-option fast path (after syncing LLOG so persistent brain stays completely up to date).
+        // Single-option fast path (after syncing LLOG so persistent agent stays completely up to date).
         // In `probe_driver` mode, intentionally run `build_battle_request` + `on_request` even for
         // single-option turns so `Value="A"` auto-moves and last-survivor forced switches are verified.
-        if playable.len() == 1 && !self.opts.probe_driver {
+        if playable.len() == 1 && !self.cfg.probe_driver {
             return Ok(TurnDecision {
                 form_value: playable[0].value.clone(),
                 resolution: "sole-legal-option".to_string(),
@@ -607,7 +571,10 @@ impl CastleSession {
                 iterations: 0,
                 think_ms: t0.elapsed().as_millis() as u64,
                 root_policy: None,
-                belief_info: self.brain.as_ref().and_then(|b| b.belief_info()),
+                belief_info: self
+                    .agent
+                    .as_ref()
+                    .and_then(|a| serde_json::from_str(&a.belief_info()).ok()),
                 request_json: None,
                 protocol_delta,
                 protocol_rebuilt,
@@ -683,7 +650,7 @@ impl CastleSession {
         };
 
         let (req_json, table) = {
-            let Some(brain) = self.brain.as_ref() else {
+            let Some(agent) = self.agent.as_ref() else {
                 return Ok(fallback_turn_decision(
                     playable[0],
                     "no-agent",
@@ -702,7 +669,7 @@ impl CastleSession {
                 form,
                 pdat,
                 llog_opt.as_ref(),
-                brain.tracker_view(),
+                agent.tracker(),
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -719,8 +686,8 @@ impl CastleSession {
         };
 
         // Install decision point; if incremental `on_request` fails, try one deterministic rebuild.
-        let mut owes = match self.brain.as_mut() {
-            Some(brain) => brain.on_request(&req_json),
+        let mut owes = match self.agent.as_mut() {
+            Some(agent) => agent.on_request(dex, &req_json),
             None => {
                 return Ok(fallback_turn_decision(
                     playable[0],
@@ -739,17 +706,17 @@ impl CastleSession {
                 .map(|c| c.emitted_lines.clone())
                 .filter(|v| !v.is_empty())
             {
-                let mut fresh = self.build_fresh_brain();
+                let mut fresh = self.build_fresh_agent(dex);
                 for line in &lines_snapshot {
-                    fresh.push_line(line);
+                    fresh.push_line(dex, line);
                 }
-                owes = fresh.on_request(&req_json);
-                self.brain = Some(fresh);
+                owes = fresh.on_request(dex, &req_json);
+                self.agent = Some(fresh);
                 protocol_rebuilt = true;
             }
         }
 
-        let Some(brain) = self.brain.as_mut() else {
+        let Some(agent) = self.agent.as_mut() else {
             return Ok(fallback_turn_decision(
                 playable[0],
                 "no-agent",
@@ -779,7 +746,7 @@ impl CastleSession {
                     iterations: 0,
                     think_ms: t0.elapsed().as_millis() as u64,
                     root_policy: None,
-                    belief_info: brain.belief_info(),
+                    belief_info: serde_json::from_str(&agent.belief_info()).ok(),
                     request_json: Some(req_json),
                     protocol_delta,
                     protocol_rebuilt,
@@ -789,8 +756,8 @@ impl CastleSession {
             }
         }
 
-        if self.opts.probe_driver {
-            let belief_info: Option<Value> = brain.belief_info();
+        if self.cfg.probe_driver {
+            let belief_info: Option<Value> = serde_json::from_str(&agent.belief_info()).ok();
             let mut verified_choices: Vec<(String, String)> = Vec::new();
             let mut seen_vals = std::collections::HashSet::new();
             for (choice, form_val) in &table.bindings {
@@ -841,39 +808,39 @@ impl CastleSession {
             });
         }
 
-        let dec = match brain.step_battle(self.opts.adaptive_battle, self.opts.battle_iters) {
-            Ok(d) => d,
-            Err(e) => {
-                return Ok(TurnDecision {
-                    form_value: playable[0].value.clone(),
-                    resolution: "fallback-first-legal".to_string(),
-                    agent_choice: None,
-                    iterations: 0,
-                    think_ms: t0.elapsed().as_millis() as u64,
-                    root_policy: None,
-                    belief_info: brain.belief_info(),
-                    request_json: Some(req_json),
-                    protocol_delta,
-                    protocol_rebuilt,
-                    unrecognized_llog_lines,
-                    fallback: Some(format!("step-err:{e}")),
-                });
-            }
+        let step_res = if self.cfg.adaptive_battle {
+            agent.step_adaptive_battle(dex, self.cfg.battle_iters)
+        } else {
+            agent.step(dex, self.cfg.battle_iters)
         };
+        if let Err(e) = step_res {
+            return Ok(TurnDecision {
+                form_value: playable[0].value.clone(),
+                resolution: "fallback-first-legal".to_string(),
+                agent_choice: None,
+                iterations: agent.iterations(),
+                think_ms: t0.elapsed().as_millis() as u64,
+                root_policy: None,
+                belief_info: serde_json::from_str(&agent.belief_info()).ok(),
+                request_json: Some(req_json),
+                protocol_delta,
+                protocol_rebuilt,
+                unrecognized_llog_lines,
+                fallback: Some(format!("step-err:{e}")),
+            });
+        }
 
-        let iterations = dec.iterations;
-        let agent_choice = dec.choice;
-        let root_policy = dec.root_policy;
-        let belief_info = dec.belief_info;
-        let brain_fallback = dec.fallback;
+        let iterations = agent.iterations();
+        let agent_choice = agent.best(dex);
+        let root_policy: Option<Value> = serde_json::from_str(&agent.root_policy(dex)).ok();
+        let belief_info: Option<Value> = serde_json::from_str(&agent.belief_info()).ok();
 
-        let (form_value, resolution, table_fallback) = resolve_choice_with_table(
+        let (form_value, resolution, fallback) = resolve_choice_with_table(
             &table,
             agent_choice.as_deref(),
             root_policy.as_ref(),
             &playable,
         );
-        let fallback = table_fallback.or(brain_fallback);
 
         Ok(TurnDecision {
             form_value,

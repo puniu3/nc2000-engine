@@ -8,26 +8,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use gen2_castle_bot::{
-    build_preview_opp_rosters_with_rematch, build_worlds_from_obs_full, get_global_vnet_arc,
-    materialize_world, parse_pool_teams_json, search_open_is_duct, BattleShardWorker,
-    BattleSliceSession, BeliefDagBot, BeliefPool as CastleBeliefPool,
-    BotDecision as CastleBotDecision, IsDuctConfig, IsDuctRootDoSession, LeafKind, OwnTeamState,
-    PreviewCellResult, PreviewCellTask, PreviewCellWorker, PreviewConfig, PreviewSliceSession,
-    RootDoConfig, RootDoWaveCmd, ShardWaveExecCmd, ShardWaveExecOut, WorldBuilderConfig,
-    WorldParticle, WorldSet, WorldShardPlan,
-};
-use gen2_castle_engine::dex_data::{
-    hidden_power_from_name, item_from_name, move_from_name, species_from_name, ITEM_NONE,
-    MOVE_HIDDENPOWER, MOVE_KEYS, MOVE_NONE, MOVE_STRUGGLE, SPECIES_KEYS, SPECIES_OBS_META,
-    SPECIES_TABLE, TYPE_FIGHTING,
-};
-use gen2_castle_engine::state::{Status as CastleStatus, Winner as CastleWinner};
-use gen2_castle_engine::step::step_noop;
-use gen2_castle_engine::{Action as CastleAction, FastRng as CastleFastRng, MonStatic as CastleMonStatic};
+use nc2000_bot::belief::DEFAULT_REMATCH_SAME_PROB;
 use nc2000_bot::player::{find_choice, PlayerChannel};
 use nc2000_bot::preview::MetaPool;
-use nc2000_bot::{ProtocolAgent, RmConfig, SplitMix64};
+use nc2000_bot::{Agent, BlindAgent, Observer, ProtocolAgent, ProtocolTracker, RmConfig, SplitMix64};
 use nc2000_engine::battle::{Outcome, PokemonSet, SearchChoice};
 use nc2000_engine::dex::{toid, Dex, MoveId};
 use nc2000_engine::replay::Replay;
@@ -105,7 +89,6 @@ struct SharedAssets {
     learnsets: Learnsets,
     i18n: RawI18nJa,
     meta_pool: Arc<MetaPool>,
-    castle_pool: Arc<CastleBeliefPool>,
     team_pool: Vec<RawPoolTeam>,
     prod_search_c: f64,
     prod_battle_adaptive_cap: u32,
@@ -121,9 +104,6 @@ fn assets() -> &'static SharedAssets {
         let i18n: RawI18nJa = serde_json::from_str(I18N_JA_JSON).expect("embedded i18n-ja.json");
         let meta_pool: MetaPool =
             serde_json::from_str(BELIEF_POOL_JSON).expect("embedded belief-pool-v3.json");
-        let castle_teams = parse_pool_teams_json(BELIEF_POOL_JSON)
-            .expect("parse embedded belief-pool-v3 for gen2-castle-bot");
-        let castle_pool = CastleBeliefPool::with_embedded_priors(castle_teams);
         let raw_pool: RawTeamPool =
             serde_json::from_str(TEAM_POOL_JSON).expect("embedded team-pool-v5.json");
         let live_search: LiveSearchCfg =
@@ -134,7 +114,7 @@ fn assets() -> &'static SharedAssets {
             .battle
             .get("adaptive")
             .copied()
-            .unwrap_or(1_000_000)
+            .unwrap_or(243_000)
             .max(200);
         let prod_preview_iters = live_search.unknown_preview.max(200);
         SharedAssets {
@@ -142,7 +122,6 @@ fn assets() -> &'static SharedAssets {
             learnsets,
             i18n,
             meta_pool: Arc::new(meta_pool),
-            castle_pool: Arc::new(castle_pool),
             team_pool: raw_pool.teams,
             prod_search_c: profiles.blind.c,
             prod_battle_adaptive_cap,
@@ -1389,794 +1368,6 @@ fn build_js_party_sets(
     Ok((sets, ppups_list, item_ids))
 }
 
-fn castle_mon_from_pokemon_set(set: &PokemonSet) -> CastleMonStatic {
-    let species = species_from_name(&set.species).unwrap_or(0);
-    let level = set.level.clamp(1, 100);
-    let item = if set.item.is_empty() {
-        ITEM_NONE
-    } else {
-        item_from_name(&set.item).unwrap_or(ITEM_NONE)
-    };
-    let mut moves = [MOVE_NONE; 4];
-    let mut explicit_hp: Option<(u8, Option<u8>)> = None;
-    let mut has_frustration = false;
-    for (i, mv_str) in set.moves.iter().take(4).enumerate() {
-        if let Some(mid) = move_from_name(mv_str) {
-            moves[i] = mid;
-            if mid == MOVE_HIDDENPOWER {
-                if let Some((ty, pw)) = hidden_power_from_name(mv_str) {
-                    explicit_hp = Some((ty, pw));
-                }
-            }
-            if mv_str.eq_ignore_ascii_case("frustration") {
-                has_frustration = true;
-            }
-        }
-    }
-    let iv_val = |k: &str, fb: Option<&str>| -> u8 {
-        set.ivs
-            .as_ref()
-            .and_then(|m| {
-                m.get(k)
-                    .copied()
-                    .or_else(|| fb.and_then(|fk| m.get(fk).copied()))
-            })
-            .unwrap_or(30)
-    };
-    let ev_lvl = |k: &str, fb: Option<&str>| -> u8 {
-        let raw = set
-            .evs
-            .as_ref()
-            .and_then(|m| {
-                m.get(k)
-                    .copied()
-                    .or_else(|| fb.and_then(|fk| m.get(fk).copied()))
-            })
-            .unwrap_or(255);
-        ((raw / 4).min(63)) as u8
-    };
-    let atk_dv = (iv_val("atk", None) / 2).min(15);
-    let def_dv = (iv_val("def", None) / 2).min(15);
-    let spe_dv = (iv_val("spe", None) / 2).min(15);
-    let spc_dv = (iv_val("spa", Some("spd")) / 2).min(15);
-    let hp_dv = ((atk_dv & 1) << 3) | ((def_dv & 1) << 2) | ((spe_dv & 1) << 1) | (spc_dv & 1);
-    let (hp_type, hp_power) = if let Some((ty, pw)) = explicit_hp {
-        (ty, pw.unwrap_or(70))
-    } else {
-        let ty = TYPE_FIGHTING + (((atk_dv & 3) << 2) | (def_dv & 3));
-        let top = ((atk_dv >> 3) << 3) | ((def_dv >> 3) << 2) | ((spe_dv >> 3) << 1) | (spc_dv >> 3);
-        let pw = ((5 * top + (spc_dv & 3)) / 2 + 31) as u8;
-        (ty, pw)
-    };
-    let gender = match set.gender.as_deref() {
-        Some("M") | Some("m") => 1,
-        Some("F") | Some("f") => 2,
-        _ => {
-            let meta = SPECIES_OBS_META[species as usize];
-            if meta.fixed_gender != 0 {
-                if meta.fixed_gender == 3 { 0 } else { meta.fixed_gender }
-            } else if atk_dv < meta.female_thresh_16 {
-                2
-            } else {
-                1
-            }
-        }
-    };
-    let sp = SPECIES_TABLE[species as usize];
-    let meta = SPECIES_OBS_META[species as usize];
-    let lv = level as u32;
-    let calc_other = |b: u8, dv: u8, eff: u8| -> u16 {
-        (((2 * b as u32 + 2 * dv as u32 + eff as u32) * lv) / 100 + 5) as u16
-    };
-    let max_hp = (((2 * sp.base_hp as u32 + 2 * hp_dv as u32 + ev_lvl("hp", None) as u32) * lv)
-        / 100
-        + lv
-        + 10) as u16;
-    let stats = [
-        calc_other(sp.base_atk, atk_dv, ev_lvl("atk", None)),
-        calc_other(sp.base_def, def_dv, ev_lvl("def", None)),
-        calc_other(meta.base_spa, spc_dv, ev_lvl("spa", Some("spd"))),
-        calc_other(meta.base_spd, spc_dv, ev_lvl("spd", Some("spa"))),
-        calc_other(sp.base_spe, spe_dv, ev_lvl("spe", None)),
-    ];
-    let happiness = set
-        .happiness
-        .unwrap_or(if has_frustration { 0 } else { 255 });
-    CastleMonStatic::new(
-        species, level, max_hp, stats, moves, item, gender, hp_type, hp_power, happiness,
-    )
-}
-
-struct CastleStepStatus {
-    done: bool,
-    iterations: u32,
-    target: u32,
-    is_preview: bool,
-}
-
-enum RefugePendingSession {
-    Active(BattleSliceSession),
-    /// Stage-1-only preview (`stage2_iters == 0`, used by small unit-test budgets) that
-    /// preserves step-wise `ponder_step` progress accounting without delaying Stage-2 preview.
-    Stage1Preview {
-        session: BattleSliceSession,
-        progress: u32,
-        target: u32,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParallelKind {
-    Preview,
-    Battle,
-}
-
-struct ParallelDispatchCtx {
-    kind: ParallelKind,
-    init_bytes: Vec<u8>,
-    battle_plans: Vec<WorldShardPlan>,
-    pending_battle_cmd: Option<RootDoWaveCmd>,
-}
-
-/// Information-symmetric `gen2-castle-bot` adapter for Refuge (`RefugeCore` & `EvalMatch`),
-/// strictly reading only player-visible `PlayerChannel` protocol lines + own private request.
-struct Gen2CastleRefugeAgent {
-    side: usize,
-    channel: PlayerChannel,
-    bot: BeliefDagBot,
-    battle_iters: u32,
-    preview_iters: u32,
-    pending_session: Option<RefugePendingSession>,
-    pending_decision: Option<CastleBotDecision>,
-    pending_is_preview: bool,
-    parallel_ctx: Option<ParallelDispatchCtx>,
-    last_value: f64,
-    last_iters: u32,
-}
-
-impl Gen2CastleRefugeAgent {
-    fn new(
-        side: usize,
-        own_sets: &[PokemonSet],
-        pool: &CastleBeliefPool,
-        seed: u64,
-        battle_iters: u32,
-        preview_iters: u32,
-        adaptive: bool,
-    ) -> Self {
-        let cfg = IsDuctConfig {
-            iterations: battle_iters.max(1),
-            ucb_c: 0.40,
-            max_tt_nodes: (battle_iters as usize).clamp(72_000, 524_288),
-            leaf_kind: LeafKind::CfV8,
-            hp_buckets: 16,
-            use_interior_puct: true,
-            use_root_bayes_lp: true,
-            delegate_1v1_to_dag: true,
-            use_root_do: adaptive,
-            use_endgame_root: true,
-            ..IsDuctConfig::default()
-        };
-        let wb = WorldBuilderConfig {
-            k_worlds: 16,
-            ..WorldBuilderConfig::default()
-        };
-        let mut bot = BeliefDagBot::with_is_duct_configs(side, seed, pool.clone(), cfg, wb);
-        bot.set_exact_hp_feed(true);
-        bot.set_preview_config(Some(PreviewConfig {
-            leaf_kind: LeafKind::CfV8,
-            k_worlds: 6,
-            stage2_iters: 2_400,
-            stage2_top_k: 16,
-            do_guard_rounds: 2,
-            ..PreviewConfig::default()
-        }));
-        bot.set_preview_budget_scaled(preview_iters);
-        bot.set_auto_stage1_preview_belief(true);
-        let roster: Vec<CastleMonStatic> = own_sets.iter().map(castle_mon_from_pokemon_set).collect();
-        if !roster.is_empty() {
-            bot.set_own_roster(&roster);
-        }
-        Self {
-            side,
-            channel: PlayerChannel::new(side),
-            bot,
-            battle_iters: battle_iters.max(1),
-            preview_iters,
-            pending_session: None,
-            pending_decision: None,
-            pending_is_preview: false,
-            parallel_ctx: None,
-            last_value: 0.5,
-            last_iters: 0,
-        }
-    }
-
-    fn sync_channel(&mut self, battle: &mut Battle, dex: &Dex) -> Result<Value, String> {
-        let frame = self.channel.frame(battle, dex)?;
-        for line in &frame.lines {
-            self.bot.push_line(line);
-        }
-        Ok(frame.request)
-    }
-
-    fn set_rematch_history(&mut self, history: &[Vec<String>]) -> bool {
-        let ok = self.bot.set_rematch_history_candidates(history);
-        if ok {
-            self.cancel_decision();
-        }
-        ok
-    }
-
-    fn set_rematch_protocol_lines(&mut self, lines: &[String]) -> bool {
-        let ok = self.bot.set_rematch_protocol_lines(self.side, lines);
-        if ok {
-            self.cancel_decision();
-        }
-        ok
-    }
-
-    fn rematch_active(&self) -> bool {
-        self.bot.rematch_active()
-    }
-
-    fn cancel_decision(&mut self) {
-        self.pending_session = None;
-        self.pending_decision = None;
-        self.pending_is_preview = false;
-        self.parallel_ctx = None;
-    }
-
-    fn prepare_decision(&mut self, battle: &mut Battle, dex: &Dex, legal: &[SearchChoice]) {
-        if self.pending_session.is_some() || self.pending_decision.is_some() || legal.is_empty() {
-            return;
-        }
-        let Ok(req) = self.sync_channel(battle, dex) else {
-            return;
-        };
-        let legal_strings: Vec<String> = legal.iter().map(|c| c.to_input(dex)).collect();
-        let is_preview = req
-            .get("teamPreview")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || legal_strings
-                .first()
-                .is_some_and(|s| s.starts_with("team "));
-        self.pending_is_preview = is_preview;
-        if is_preview {
-            self.bot.set_preview_budget_scaled(self.preview_iters);
-        }
-        match self
-            .bot
-            .begin_root_do_session(&req, &legal_strings, self.battle_iters)
-        {
-            Ok(sess) => {
-                if is_preview && (sess.is_done() || sess.target_iterations() == 0) {
-                    self.pending_session = Some(RefugePendingSession::Stage1Preview {
-                        session: sess,
-                        progress: 0,
-                        target: self.preview_iters.max(1),
-                    });
-                } else {
-                    self.pending_session = Some(RefugePendingSession::Active(sess));
-                }
-            }
-            Err(_) => {
-                self.pending_decision = Some(CastleBotDecision {
-                    choice: legal_strings.first().cloned(),
-                    iters: 0,
-                    fallbacks: 1,
-                    value: 0.5,
-                    root_policy: None,
-                    threads_stats: Default::default(),
-                });
-            }
-        }
-    }
-
-    fn step_decision(&mut self, slice_iters: u32) -> CastleStepStatus {
-        if let Some(ref dec) = self.pending_decision {
-            let iters = if self.pending_is_preview && dec.iters == 0 {
-                self.preview_iters.max(1)
-            } else {
-                dec.iters
-            };
-            return CastleStepStatus {
-                done: true,
-                iterations: iters,
-                target: iters,
-                is_preview: self.pending_is_preview,
-            };
-        }
-        let Some(ref mut pending) = self.pending_session else {
-            return CastleStepStatus {
-                done: true,
-                iterations: 0,
-                target: 0,
-                is_preview: self.pending_is_preview,
-            };
-        };
-        match pending {
-            RefugePendingSession::Stage1Preview {
-                session,
-                progress,
-                target,
-            } => {
-                let target_val = *target;
-                if slice_iters == 0 {
-                    return CastleStepStatus {
-                        done: false,
-                        iterations: *progress,
-                        target: target_val,
-                        is_preview: true,
-                    };
-                }
-                *progress = progress.saturating_add(slice_iters).min(target_val);
-                if *progress < target_val {
-                    return CastleStepStatus {
-                        done: false,
-                        iterations: *progress,
-                        target: target_val,
-                        is_preview: true,
-                    };
-                }
-                let dec = session.step(u32::MAX).unwrap_or(CastleBotDecision {
-                    choice: None,
-                    iters: target_val,
-                    fallbacks: 0,
-                    value: 0.5,
-                    root_policy: None,
-                    threads_stats: Default::default(),
-                });
-                if let Some(ev) = session.take_preview_opp_ev() {
-                    self.bot.set_preview_opp_ev(Some(ev));
-                }
-                self.last_value = dec.value;
-                self.last_iters = dec.iters.max(target_val);
-                self.pending_session = None;
-                self.pending_decision = Some(dec);
-                CastleStepStatus {
-                    done: true,
-                    iterations: target_val,
-                    target: target_val,
-                    is_preview: true,
-                }
-            }
-            RefugePendingSession::Active(bsess) => {
-                let target = bsess.target_iterations();
-                let is_preview = bsess.is_preview();
-                if slice_iters == 0 {
-                    return CastleStepStatus {
-                        done: false,
-                        iterations: bsess.iterations_done(),
-                        target,
-                        is_preview,
-                    };
-                }
-                if let Some(dec) = bsess.step(slice_iters) {
-                    if let Some(ev) = bsess.take_preview_opp_ev() {
-                        self.bot.set_preview_opp_ev(Some(ev));
-                    }
-                    let iters = dec.iters;
-                    self.last_value = dec.value;
-                    self.last_iters = iters;
-                    self.pending_session = None;
-                    self.pending_decision = Some(dec);
-                    CastleStepStatus {
-                        done: true,
-                        iterations: iters,
-                        target: target.max(iters),
-                        is_preview,
-                    }
-                } else {
-                    CastleStepStatus {
-                        done: false,
-                        iterations: bsess.iterations_done(),
-                        target,
-                        is_preview,
-                    }
-                }
-            }
-        }
-    }
-
-    fn choose(&mut self, battle: &mut Battle, dex: &Dex, legal: &[SearchChoice]) -> SearchChoice {
-        self.prepare_decision(battle, dex, legal);
-        while self.pending_decision.is_none() && self.pending_session.is_some() {
-            let _ = self.step_decision(u32::MAX);
-        }
-        let chosen = self
-            .pending_decision
-            .take()
-            .and_then(|d| {
-                self.last_value = d.value;
-                self.last_iters = d.iters;
-                d.choice
-            })
-            .and_then(|s| find_choice(dex, legal, &s));
-        self.pending_session = None;
-        self.pending_is_preview = false;
-        self.parallel_ctx = None;
-        chosen.unwrap_or(legal[0])
-    }
-
-    fn finalize_active_session_if_done(&mut self) -> Option<CastleStepStatus> {
-        let is_done = match self.pending_session.as_ref() {
-            Some(RefugePendingSession::Active(bsess)) => bsess.is_done(),
-            _ => false,
-        };
-        if !is_done {
-            return None;
-        }
-        let Some(RefugePendingSession::Active(mut bsess)) = self.pending_session.take() else {
-            return None;
-        };
-        let target = bsess.target_iterations();
-        let is_preview = bsess.is_preview();
-        let dec = bsess.finalize_if_done()?;
-        if let Some(ev) = bsess.take_preview_opp_ev() {
-            self.bot.set_preview_opp_ev(Some(ev));
-        }
-        let iters = dec.iters;
-        self.last_value = dec.value;
-        self.last_iters = iters;
-        self.pending_decision = Some(dec);
-        self.parallel_ctx = None;
-        Some(CastleStepStatus {
-            done: true,
-            iterations: iters,
-            target: target.max(iters),
-            is_preview,
-        })
-    }
-
-    fn parallel_prepare(
-        &mut self,
-        battle: &mut Battle,
-        dex: &Dex,
-        legal: &[SearchChoice],
-        n_workers: usize,
-    ) -> Value {
-        self.prepare_decision(battle, dex, legal);
-        if let Some(ref dec) = self.pending_decision {
-            let iters = if self.pending_is_preview && dec.iters == 0 {
-                self.preview_iters.max(1)
-            } else {
-                dec.iters
-            };
-            return json!({
-                "kind": "done",
-                "active": true,
-                "done": true,
-                "iterations": iters,
-                "target": iters,
-                "isPreview": self.pending_is_preview,
-            });
-        }
-        if let Some(st) = self.finalize_active_session_if_done() {
-            return json!({
-                "kind": "done",
-                "active": true,
-                "done": true,
-                "iterations": st.iterations,
-                "target": st.target,
-                "isPreview": st.is_preview,
-            });
-        }
-        if let Some(ref ctx) = self.parallel_ctx {
-            let (iters, target, is_preview) = match self.pending_session.as_ref() {
-                Some(RefugePendingSession::Active(bsess)) => (
-                    bsess.iterations_done(),
-                    bsess.target_iterations(),
-                    bsess.is_preview(),
-                ),
-                _ => (0, 0, self.pending_is_preview),
-            };
-            return match ctx.kind {
-                ParallelKind::Preview => json!({
-                    "kind": "preview",
-                    "alreadyInitialized": true,
-                    "active": true,
-                    "done": false,
-                    "iterations": iters,
-                    "target": target,
-                    "isPreview": is_preview,
-                }),
-                ParallelKind::Battle => json!({
-                    "kind": "battle",
-                    "alreadyInitialized": true,
-                    "plans": ctx.battle_plans,
-                    "active": true,
-                    "done": false,
-                    "iterations": iters,
-                    "target": target,
-                    "isPreview": is_preview,
-                }),
-            };
-        }
-        let n_w = n_workers.clamp(1, 32);
-        let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session else {
-            return json!({
-                "kind": "serial",
-                "active": self.pending_session.is_some(),
-                "done": false,
-                "iterations": 0,
-                "target": 0,
-                "isPreview": self.pending_is_preview,
-            });
-        };
-        let iters = bsess.iterations_done();
-        let target = bsess.target_iterations();
-        if let Some(psess) = bsess.preview_session_mut() {
-            let init_bytes = psess.export_parallel_init();
-            self.parallel_ctx = Some(ParallelDispatchCtx {
-                kind: ParallelKind::Preview,
-                init_bytes,
-                battle_plans: Vec::new(),
-                pending_battle_cmd: None,
-            });
-            return json!({
-                "kind": "preview",
-                "alreadyInitialized": false,
-                "active": true,
-                "done": false,
-                "iterations": iters,
-                "target": target,
-                "isPreview": true,
-            });
-        }
-        if let Some(isess) = bsess.battle_session_mut() {
-            if let Some((init_bytes, plans)) = isess.export_parallel_init(n_w) {
-                let plans_json = json!(plans);
-                self.parallel_ctx = Some(ParallelDispatchCtx {
-                    kind: ParallelKind::Battle,
-                    init_bytes,
-                    battle_plans: plans,
-                    pending_battle_cmd: None,
-                });
-                return json!({
-                    "kind": "battle",
-                    "alreadyInitialized": false,
-                    "plans": plans_json,
-                    "active": true,
-                    "done": false,
-                    "iterations": iters,
-                    "target": target,
-                    "isPreview": false,
-                });
-            }
-        }
-        json!({
-            "kind": "serial",
-            "active": true,
-            "done": false,
-            "iterations": iters,
-            "target": target,
-            "isPreview": bsess.is_preview(),
-        })
-    }
-
-    fn parallel_init_bytes(&self) -> Vec<u8> {
-        self.parallel_ctx
-            .as_ref()
-            .map(|c| c.init_bytes.clone())
-            .unwrap_or_default()
-    }
-
-    fn parallel_next_step(&mut self, max_sims: u32) -> Value {
-        if let Some(ref dec) = self.pending_decision {
-            return json!({
-                "done": true,
-                "active": true,
-                "iterations": dec.iters,
-                "target": dec.iters,
-                "isPreview": self.pending_is_preview,
-            });
-        }
-        let Some(kind) = self.parallel_ctx.as_ref().map(|c| c.kind) else {
-            return json!({
-                "done": true,
-                "active": false,
-                "iterations": 0,
-                "target": 0,
-                "isPreview": self.pending_is_preview,
-            });
-        };
-        match kind {
-            ParallelKind::Preview => {
-                let batch_opt = {
-                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
-                    else {
-                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": true });
-                    };
-                    let Some(psess) = bsess.preview_session_mut() else {
-                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": true });
-                    };
-                    let cap = if max_sims == 0 { u32::MAX } else { max_sims };
-                    let batch = psess.next_parallel_batch(cap);
-                    let iters = bsess.iterations_done();
-                    let target = bsess.target_iterations();
-                    (batch, iters, target)
-                };
-                match batch_opt.0 {
-                    Some(tasks) => json!({
-                        "done": false,
-                        "kind": "preview",
-                        "tasks": tasks,
-                        "active": true,
-                        "iterations": batch_opt.1,
-                        "target": batch_opt.2,
-                        "isPreview": true,
-                    }),
-                    None => {
-                        let st = self.finalize_active_session_if_done();
-                        let (iters, target) = st
-                            .map(|s| (s.iterations, s.target))
-                            .unwrap_or((batch_opt.1, batch_opt.2));
-                        json!({
-                            "done": true,
-                            "kind": "preview",
-                            "active": true,
-                            "iterations": iters,
-                            "target": target,
-                            "isPreview": true,
-                        })
-                    }
-                }
-            }
-            ParallelKind::Battle => {
-                let plans = self
-                    .parallel_ctx
-                    .as_ref()
-                    .map(|c| c.battle_plans.clone())
-                    .unwrap_or_default();
-                let n_w = plans.len().max(1) as u32;
-                let (coupled_cap, uncoupled_cap) = if max_sims == 0 {
-                    ((2_048u32.saturating_mul(n_w)).clamp(4_096, 24_576), u32::MAX)
-                } else {
-                    (max_sims.clamp(1_024, 24_576), max_sims.clamp(2_048, 65_536))
-                };
-                let wave_opt = {
-                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
-                    else {
-                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": false });
-                    };
-                    let Some(isess) = bsess.battle_session_mut() else {
-                        return json!({ "done": true, "active": false, "iterations": 0, "target": 0, "isPreview": false });
-                    };
-                    let wave = isess.next_parallel_wave(&plans, coupled_cap, uncoupled_cap);
-                    let iters = bsess.iterations_done();
-                    let target = bsess.target_iterations();
-                    (wave, iters, target)
-                };
-                match wave_opt.0 {
-                    Some((cmd, cmds)) => {
-                        if let Some(ref mut ctx) = self.parallel_ctx {
-                            ctx.pending_battle_cmd = Some(cmd);
-                        }
-                        json!({
-                            "done": false,
-                            "kind": "battle",
-                            "cmds": cmds,
-                            "active": true,
-                            "iterations": wave_opt.1,
-                            "target": wave_opt.2,
-                            "isPreview": false,
-                        })
-                    }
-                    None => {
-                        let st = self.finalize_active_session_if_done();
-                        let (iters, target) = st
-                            .map(|s| (s.iterations, s.target))
-                            .unwrap_or((wave_opt.1, wave_opt.2));
-                        json!({
-                            "done": true,
-                            "kind": "battle",
-                            "active": true,
-                            "iterations": iters,
-                            "target": target,
-                            "isPreview": false,
-                        })
-                    }
-                }
-            }
-        }
-    }
-
-    fn parallel_ingest_step(&mut self, results_json: &str) -> Result<Value, String> {
-        let Some(kind) = self.parallel_ctx.as_ref().map(|c| c.kind) else {
-            return Ok(json!({
-                "active": false,
-                "done": true,
-                "iterations": self.last_iters,
-                "target": self.last_iters,
-                "isPreview": self.pending_is_preview,
-            }));
-        };
-        match kind {
-            ParallelKind::Preview => {
-                let results: Vec<PreviewCellResult> = serde_json::from_str(results_json)
-                    .map_err(|e| format!("preview results json: {e}"))?;
-                let (done, iters, target) = {
-                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
-                    else {
-                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": true }));
-                    };
-                    let Some(psess) = bsess.preview_session_mut() else {
-                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": true }));
-                    };
-                    let done = psess.ingest_parallel_batch(&results);
-                    (done, bsess.iterations_done(), bsess.target_iterations())
-                };
-                if done {
-                    if let Some(st) = self.finalize_active_session_if_done() {
-                        return Ok(json!({
-                            "active": true,
-                            "done": true,
-                            "iterations": st.iterations,
-                            "target": st.target,
-                            "isPreview": true,
-                        }));
-                    }
-                }
-                Ok(json!({
-                    "active": true,
-                    "done": done,
-                    "iterations": iters,
-                    "target": target,
-                    "isPreview": true,
-                }))
-            }
-            ParallelKind::Battle => {
-                let outs: Vec<ShardWaveExecOut> = serde_json::from_str(results_json)
-                    .map_err(|e| format!("battle wave outputs json: {e}"))?;
-                let cmd = self
-                    .parallel_ctx
-                    .as_mut()
-                    .and_then(|c| c.pending_battle_cmd.take())
-                    .ok_or_else(|| "no pending battle wave command".to_string())?;
-                let (done, iters, target) = {
-                    let Some(RefugePendingSession::Active(ref mut bsess)) = self.pending_session
-                    else {
-                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": false }));
-                    };
-                    let Some(isess) = bsess.battle_session_mut() else {
-                        return Ok(json!({ "active": false, "done": true, "iterations": 0, "target": 0, "isPreview": false }));
-                    };
-                    isess.ingest_parallel_wave(&cmd, &outs);
-                    (bsess.is_done(), bsess.iterations_done(), bsess.target_iterations())
-                };
-                if done {
-                    if let Some(st) = self.finalize_active_session_if_done() {
-                        return Ok(json!({
-                            "active": true,
-                            "done": true,
-                            "iterations": st.iterations,
-                            "target": st.target,
-                            "isPreview": false,
-                        }));
-                    }
-                }
-                Ok(json!({
-                    "active": true,
-                    "done": done,
-                    "iterations": iters,
-                    "target": target,
-                    "isPreview": false,
-                }))
-            }
-        }
-    }
-
-    fn last_decision_value(&self) -> f64 {
-        self.last_value
-    }
-
-    fn last_decision_iterations(&self) -> u32 {
-        self.last_iters
-    }
-}
-
 /// Core match controller (shared by WASM export and native Rust unit tests).
 pub struct RefugeCore {
     bot_name: String,
@@ -2186,7 +1377,7 @@ pub struct RefugeCore {
     player_sets: Vec<PokemonSet>,
     player_item_ids: Vec<String>,
     battle: Battle,
-    bot_agent: Gen2CastleRefugeAgent,
+    bot_agent: BlindAgent,
     renderer: CastleLogRenderer,
     turn_logs: Vec<String>,
     last_turn_html: String,
@@ -2281,17 +1472,16 @@ impl RefugeCore {
         } else {
             preview_iters.max(200)
         };
-        let mut bot_agent = Gen2CastleRefugeAgent::new(
-            0,
-            &bot_sets,
-            &a.castle_pool,
-            rng.next(),
-            effective_battle_iters,
-            effective_preview_iters,
-            use_adaptive,
-        );
-        // Prime initial Team Preview `|poke|` lines so `set_rematch_history` can match immediately.
-        let _ = bot_agent.sync_channel(&mut battle, &a.dex);
+        let rm_cfg = RmConfig {
+            c: a.prod_search_c,
+            iterations: effective_battle_iters,
+            ..RmConfig::default()
+        };
+        let mut bot_agent = BlindAgent::new(rm_cfg, Arc::clone(&a.meta_pool), rng.next())
+            .with_preview_iterations(effective_preview_iters);
+        if use_adaptive {
+            bot_agent = bot_agent.with_adaptive_battle_budget();
+        }
 
         let renderer = CastleLogRenderer::new(bot_name.clone(), player_name.clone());
 
@@ -2335,16 +1525,40 @@ impl RefugeCore {
         )
     }
 
+    pub fn set_rematch_observer(&mut self, prev_obs: Arc<Observer>) {
+        self.bot_agent
+            .set_rematch_observer(prev_obs, DEFAULT_REMATCH_SAME_PROB);
+    }
+
     /// The browser supplies only its most recent log per public roster.
     /// Let the same observer as Castle select the prior before any pondering.
     pub fn set_rematch_history(&mut self, history: &[Vec<String>]) -> bool {
-        let _ = self.bot_agent.sync_channel(&mut self.battle, &assets().dex);
-        self.bot_agent.set_rematch_history(history)
+        let dex = &assets().dex;
+        let preview = |lines: &[String]| {
+            ProtocolTracker::observe_preview_lines(dex, 0, Ruleset::castle_free(), lines)
+        };
+        let Some(current) = preview(&self.battle.log) else {
+            return false;
+        };
+        let candidates = history.iter().map(|lines| preview(lines).map(|obs| (obs, lines)));
+        match current.latest_rematch(candidates) {
+            Some(lines) => self.set_rematch_protocol_lines(lines),
+            None => false,
+        }
     }
 
     pub fn set_rematch_protocol_lines(&mut self, lines: &[String]) -> bool {
-        let _ = self.bot_agent.sync_channel(&mut self.battle, &assets().dex);
-        self.bot_agent.set_rematch_protocol_lines(lines)
+        let a = assets();
+        let Some(obs) =
+            ProtocolTracker::observe_protocol_lines(&a.dex, 0, Ruleset::castle_free(), lines)
+        else {
+            return false;
+        };
+        if !obs.has_set_evidence() {
+            return false;
+        }
+        self.set_rematch_observer(Arc::new(obs));
+        true
     }
 
     pub fn export_protocol_log(&self) -> Vec<String> {
@@ -2356,7 +1570,9 @@ impl RefugeCore {
     }
 
     pub fn rematch_active(&self) -> bool {
-        self.bot_agent.rematch_active()
+        self.bot_agent
+            .belief()
+            .is_some_and(|b| b.rematch_active())
     }
 
     /// Incrementally advance background pondering for the bot's current decision point
@@ -2385,8 +1601,8 @@ impl RefugeCore {
             });
         }
         self.bot_agent
-            .prepare_decision(&mut self.battle, &a.dex, &bot_choices);
-        let st = self.bot_agent.step_decision(budget);
+            .prepare_decision(&self.battle, &a.dex, 0, &bot_choices);
+        let st = self.bot_agent.step_decision(&a.dex, budget);
         json!({
             "active": true,
             "done": st.done,
@@ -2394,47 +1610,6 @@ impl RefugeCore {
             "target": st.target,
             "isPreview": st.is_preview,
         })
-    }
-
-    pub fn parallel_prepare(&mut self, n_workers: u32) -> Value {
-        let a = assets();
-        if self.battle.outcome().is_some() {
-            self.bot_agent.cancel_decision();
-            return json!({
-                "kind": "none",
-                "active": false,
-                "done": true,
-                "iterations": 0,
-                "target": 0,
-                "isPreview": false,
-            });
-        }
-        let bot_choices = self.battle.legal_choices(&a.dex, 0);
-        if bot_choices.is_empty() {
-            self.bot_agent.cancel_decision();
-            return json!({
-                "kind": "none",
-                "active": false,
-                "done": true,
-                "iterations": 0,
-                "target": 0,
-                "isPreview": false,
-            });
-        }
-        self.bot_agent
-            .parallel_prepare(&mut self.battle, &a.dex, &bot_choices, n_workers as usize)
-    }
-
-    pub fn parallel_init_bytes(&self) -> Vec<u8> {
-        self.bot_agent.parallel_init_bytes()
-    }
-
-    pub fn parallel_next_step(&mut self, max_sims: u32) -> Value {
-        self.bot_agent.parallel_next_step(max_sims)
-    }
-
-    pub fn parallel_ingest_step(&mut self, results_json: &str) -> Result<Value, String> {
-        self.bot_agent.parallel_ingest_step(results_json)
     }
 
     pub fn select_teams(&mut self, p1_1based: u8, p2_1based: u8, p3_1based: u8) -> Result<Value, String> {
@@ -2482,7 +1657,7 @@ impl RefugeCore {
         if bot_choices.is_empty() {
             return Err("AI側の選出候補がありません。".into());
         }
-        let bot_pick = self.bot_agent.choose(&mut self.battle, &a.dex, &bot_choices);
+        let bot_pick = self.bot_agent.choose(&self.battle, &a.dex, 0, &bot_choices);
         let player_pick = SearchChoice::Team(picks);
 
         self.battle
@@ -2533,7 +1708,7 @@ impl RefugeCore {
         let bot_pick = if bot_choices.is_empty() {
             None
         } else {
-            Some(self.bot_agent.choose(&mut self.battle, &a.dex, &bot_choices))
+            Some(self.bot_agent.choose(&self.battle, &a.dex, 0, &bot_choices))
         };
 
         self.battle
@@ -2551,7 +1726,7 @@ impl RefugeCore {
             if b_choices.is_empty() {
                 break;
             }
-            let b_pick = self.bot_agent.choose(&mut self.battle, &a.dex, &b_choices);
+            let b_pick = self.bot_agent.choose(&self.battle, &a.dex, 0, &b_choices);
             self.battle
                 .apply_choices(&a.dex, [Some(b_pick), None])
                 .map_err(|e| format!("相手の交代処理に失敗しました: {e:?}"))?;
@@ -2953,102 +2128,6 @@ impl RefugeSession {
 
     pub fn ponder_step(&mut self, budget: u32) -> String {
         self.core.ponder_step(budget).to_string()
-    }
-
-    pub fn parallel_prepare(&mut self, n_workers: u32) -> String {
-        self.core.parallel_prepare(n_workers).to_string()
-    }
-
-    pub fn parallel_init_bytes(&self) -> Vec<u8> {
-        self.core.parallel_init_bytes()
-    }
-
-    pub fn parallel_next_step(&mut self, max_sims: u32) -> String {
-        self.core.parallel_next_step(max_sims).to_string()
-    }
-
-    pub fn parallel_ingest_step(&mut self, results_json: String) -> Result<String, JsValue> {
-        self.core
-            .parallel_ingest_step(&results_json)
-            .map(|v| v.to_string())
-            .map_err(|e| JsValue::from_str(&e))
-    }
-}
-
-/// Lightweight warmup for multi-worker WASM search helpers (`search-worker.js`):
-/// initializes only the 38 KB `V9_G` / `CfV8` weights without parsing DEX/learnsets/team pools.
-#[wasm_bindgen]
-pub fn warmup_search_worker() -> String {
-    let _ = get_global_vnet_arc();
-    json!({
-        "ok": true,
-        "schemaVersion": REFUGE_SCHEMA_VERSION,
-    })
-    .to_string()
-}
-
-/// Stateful per-worker WASM search executor for multi-worker Preview & `SteppedRootDo` Battle.
-#[wasm_bindgen]
-pub struct WasmSearchWorker {
-    preview: Option<PreviewCellWorker>,
-    battle: Option<BattleShardWorker>,
-}
-
-#[wasm_bindgen]
-impl WasmSearchWorker {
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> WasmSearchWorker {
-        let _ = get_global_vnet_arc();
-        WasmSearchWorker {
-            preview: None,
-            battle: None,
-        }
-    }
-
-    pub fn init_preview(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
-        self.battle = None;
-        let w = PreviewCellWorker::from_init_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
-        self.preview = Some(w);
-        Ok(())
-    }
-
-    pub fn run_preview_batch(&self, tasks_json: &str) -> Result<String, JsValue> {
-        let w = self
-            .preview
-            .as_ref()
-            .ok_or_else(|| JsValue::from_str("preview worker not initialized"))?;
-        let tasks: Vec<PreviewCellTask> = serde_json::from_str(tasks_json)
-            .map_err(|e| JsValue::from_str(&format!("preview tasks json: {e}")))?;
-        let out = w.eval_batch(&tasks);
-        serde_json::to_string(&out)
-            .map_err(|e| JsValue::from_str(&format!("preview results serialize: {e}")))
-    }
-
-    pub fn init_battle(&mut self, bytes: &[u8], plan_json: &str) -> Result<(), JsValue> {
-        self.preview = None;
-        let plan: WorldShardPlan = serde_json::from_str(plan_json)
-            .map_err(|e| JsValue::from_str(&format!("battle shard plan json: {e}")))?;
-        let w = BattleShardWorker::from_init_bytes(bytes, plan)
-            .map_err(|e| JsValue::from_str(&e))?;
-        self.battle = Some(w);
-        Ok(())
-    }
-
-    pub fn run_battle_wave(&mut self, cmd_json: &str) -> Result<String, JsValue> {
-        let w = self
-            .battle
-            .as_mut()
-            .ok_or_else(|| JsValue::from_str("battle worker not initialized"))?;
-        let cmd: ShardWaveExecCmd = serde_json::from_str(cmd_json)
-            .map_err(|e| JsValue::from_str(&format!("battle wave cmd json: {e}")))?;
-        let out = w.run_wave(&cmd);
-        serde_json::to_string(&out)
-            .map_err(|e| JsValue::from_str(&format!("battle wave out serialize: {e}")))
-    }
-
-    pub fn clear(&mut self) {
-        self.preview = None;
-        self.battle = None;
     }
 }
 
@@ -3581,11 +2660,11 @@ pub fn eval_validate_team(input_json: String, format: String) -> String {
 }
 
 /// Step-by-step bot-vs-bot evaluator match running `Ruleset::castle_free()` and
-/// symmetric `gen2-castle-bot` (`policy-v14`) on both sides inside a Web Worker.
+/// symmetric `BlindAgent` (policy-v13) on both sides inside a Web Worker.
 #[wasm_bindgen]
 pub struct EvalMatch {
     battle: Battle,
-    agents: [Gen2CastleRefugeAgent; 2],
+    agents: [BlindAgent; 2],
     player_side: usize,
     turn_limit: u32,
     pending_side: Option<usize>,
@@ -3698,29 +2777,24 @@ impl EvalMatch {
         } else {
             preview_iters.max(200)
         };
-        let make_agent = |side: usize, own_sets: &[PokemonSet], seed_word: u32| {
+        let make_agent = |seed_word: u32| {
             let mut r = SplitMix64::new((seed_word as u64) ^ 0xbf58476d1ce4e5b9);
-            Gen2CastleRefugeAgent::new(
-                side,
-                own_sets,
-                &a.castle_pool,
-                r.next(),
-                effective_battle_iters,
-                effective_preview_iters,
-                use_adaptive,
-            )
+            let rm_cfg = RmConfig {
+                c: a.prod_search_c,
+                iterations: effective_battle_iters,
+                ..RmConfig::default()
+            };
+            let mut ag = BlindAgent::new(rm_cfg, Arc::clone(&a.meta_pool), r.next())
+                .with_preview_iterations(effective_preview_iters);
+            if use_adaptive {
+                ag = ag.with_adaptive_battle_budget();
+            }
+            ag
         };
-
-        let mut agents = [
-            make_agent(0, &p1_sets, agent0_seed_word),
-            make_agent(1, &p2_sets, agent1_seed_word),
-        ];
-        let _ = agents[0].sync_channel(&mut battle, &a.dex);
-        let _ = agents[1].sync_channel(&mut battle, &a.dex);
 
         Ok(Self {
             battle,
-            agents,
+            agents: [make_agent(agent0_seed_word), make_agent(agent1_seed_word)],
             player_side: player_side as usize,
             turn_limit: turn_limit.max(1),
             pending_side: None,
@@ -3816,12 +2890,12 @@ impl EvalMatch {
                 return Err("対戦の次の行動要求が見つかりません。".into());
             };
             let legal = self.battle.legal_choices(&a.dex, s);
-            self.agents[s].prepare_decision(&mut self.battle, &a.dex, &legal);
+            self.agents[s].prepare_decision(&self.battle, &a.dex, s, &legal);
             self.pending_side = Some(s);
         }
 
         let s = self.pending_side.unwrap();
-        let st = self.agents[s].step_decision(slice_iters.max(1));
+        let st = self.agents[s].step_decision(&a.dex, slice_iters.max(1));
         if !st.done {
             return Ok(json!({
                 "done": false,
@@ -3834,7 +2908,7 @@ impl EvalMatch {
         }
 
         let legal = self.battle.legal_choices(&a.dex, s);
-        let chosen = self.agents[s].choose(&mut self.battle, &a.dex, &legal);
+        let chosen = self.agents[s].choose(&self.battle, &a.dex, s, &legal);
         if let SearchChoice::Team(slots) = chosen {
             let picked: Vec<u8> = slots.into_iter().filter(|&x| x != 0).collect();
             self.selections[s] = Some(picked);
@@ -4350,366 +3424,12 @@ pub fn eval_replay_scenes(spec_json: String) -> Result<String, JsValue> {
         .map_err(|e| JsValue::from_str(&e))
 }
 
-enum EvalAnalyzerBackend {
-    CastlePreview {
-        bot: BeliefDagBot,
-        session: PreviewSliceSession,
-        own_preview_req_pos: [usize; 6],
-        opp_preview_req_pos: [usize; 6],
-    },
-    CastleBattle {
-        bot: BeliefDagBot,
-        session: IsDuctRootDoSession,
-        battle: Battle,
-        own_team: OwnTeamState,
-        active_pi: usize,
-        own_party_req_pos: [usize; 3],
-        legal_strings: Vec<String>,
-        target_iters: u32,
-    },
-    Legacy {
-        agent: ProtocolAgent,
-        target_iters: u32,
-    },
-}
-
-fn castle_status_str(st: CastleStatus) -> &'static str {
-    match st {
-        CastleStatus::None => "",
-        CastleStatus::Brn => "brn",
-        CastleStatus::Par => "par",
-        CastleStatus::Slp => "slp",
-        CastleStatus::Frz => "frz",
-        CastleStatus::Psn => "psn",
-        CastleStatus::Tox => "tox",
-        CastleStatus::Fnt => "fnt",
-    }
-}
-
-fn castle_action_to_showdown(
-    act: CastleAction,
-    own_team: &OwnTeamState,
-    active_pi: usize,
-    own_party_req_pos: [usize; 3],
-    legal_strings: &[String],
-) -> String {
-    if act.is_switch() {
-        let target_pi = act.switch_target();
-        if target_pi < 3 {
-            let pos = own_party_req_pos[target_pi];
-            return format!("switch {pos}");
-        }
-    }
-    if act == CastleAction::FIGHT {
-        if let Some(found) = legal_strings
-            .iter()
-            .find(|s| s.eq_ignore_ascii_case("move struggle"))
-        {
-            return found.clone();
-        }
-        return "move struggle".to_string();
-    }
-    if act.0 < 4 && active_pi < 3 {
-        let mon = own_team.roster[own_team.picked[active_pi]];
-        let mid = mon.moves[act.0 as usize];
-        if mid != MOVE_NONE {
-            if let Some(&key) = MOVE_KEYS.get(mid as usize) {
-                if !key.is_empty() {
-                    return format!("move {key}");
-                }
-            }
-        }
-    }
-    legal_strings
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "move struggle".to_string())
-}
-
-fn castle_action_row_json(
-    act: CastleAction,
-    own_team: &OwnTeamState,
-    active_pi: usize,
-    own_party_req_pos: [usize; 3],
-    legal_strings: &[String],
-) -> Value {
-    let input = castle_action_to_showdown(
-        act,
-        own_team,
-        active_pi,
-        own_party_req_pos,
-        legal_strings,
-    );
-    if act.is_switch() {
-        let target_pi = act.switch_target();
-        let pos = own_party_req_pos.get(target_pi).copied().unwrap_or(target_pi + 1);
-        let sp = own_team
-            .picked
-            .get(target_pi)
-            .and_then(|&r| own_team.roster.get(r))
-            .and_then(|m| SPECIES_KEYS.get(m.species as usize))
-            .copied()
-            .filter(|s| !s.is_empty());
-        json!({
-            "input": input,
-            "kind": "switch",
-            "pos": pos,
-            "species": sp,
-        })
-    } else if let Some(mv) = input.strip_prefix("move ") {
-        json!({
-            "input": input,
-            "kind": "move",
-            "move": mv,
-        })
-    } else {
-        json!({ "input": input, "kind": "pass" })
-    }
-}
-
-fn castle_battle_damage_table(
-    battle: &Battle,
-    dex: &Dex,
-    side: usize,
-    open_info: bool,
-    bot: &BeliefDagBot,
-    top_info: &gen2_castle_engine::BattleStatic,
-    top_state: &gen2_castle_engine::BattleState,
-    top_opp_picked: [usize; 3],
-) -> Value {
-    if open_info {
-        return nc2000_bot::analysis::damage_table(battle, dex, side, None);
-    }
-    // Blind mode: impute the opponent active mon's moves from `gen2-castle-bot`'s top belief
-    // world while tagging each move with whether `Observer` has actually seen it publicly.
-    let opp = 1 - side;
-    let mut b = battle.clone();
-    b.set_log_enabled(false);
-    let opp_act_pi = top_state.active_idx(opp);
-    let imputed = top_info.mon(opp, opp_act_pi);
-    let opp_r_slot = top_opp_picked[opp_act_pi];
-    let revealed_ids: Vec<u8> = bot
-        .observer()
-        .opp()
-        .roster
-        .get(opp_r_slot)
-        .map(|m| m.revealed_moves[..m.n_revealed_moves as usize].to_vec())
-        .unwrap_or_default();
-
-    if let Some(opp_id) = b.active_id(opp) {
-        let mut slots = nc2000_engine::state::MoveSlots::default();
-        for &mid in &imputed.moves {
-            if mid == MOVE_NONE || slots.len() >= 4 {
-                continue;
-            }
-            if let Some(&key) = MOVE_KEYS.get(mid as usize) {
-                if let Some(dex_mid) = dex.moves.id(key) {
-                    let ms = dex.move_static(dex_mid);
-                    let pp = if ms.no_pp_boosts {
-                        ms.pp
-                    } else {
-                        ms.pp * 8 / 5
-                    };
-                    slots.push(nc2000_engine::state::MoveSlot {
-                        id: dex_mid,
-                        pp,
-                        maxpp: pp,
-                        disabled: false,
-                        used: false,
-                        shared: true,
-                    });
-                }
-            }
-        }
-        if !slots.is_empty() {
-            b.poke_mut(opp_id).move_slots = slots;
-        }
-    }
-
-    let mut tbl = nc2000_bot::analysis::damage_table(&b, dex, side, None);
-    if let Some(theirs) = tbl.get_mut("theirs").and_then(Value::as_array_mut) {
-        for row in theirs.iter_mut() {
-            let mv_key = row.get("move").and_then(Value::as_str).unwrap_or("");
-            let cid = move_from_name(mv_key);
-            let is_rev = cid.is_some_and(|id| revealed_ids.contains(&id));
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert("revealed".into(), json!(is_rev));
-            }
-        }
-    }
-    tbl
-}
-
-fn castle_principal_line_json(
-    snap: &gen2_castle_bot::RootAnalysisSnapshot,
-    bot: &BeliefDagBot,
-    side: usize,
-    line_plies: usize,
-    line_seed: u64,
-    root_iters: u32,
-) -> Value {
-    if line_plies == 0 {
-        return Value::Null;
-    }
-    let opp = side ^ 1;
-    let info = snap.top_world_info;
-    let mut st = snap.top_world_state;
-    let obs_opp = bot.observer().opp();
-
-    let assumed: Vec<Value> = (0..3)
-        .map(|pi| {
-            let mon = info.mon(opp, pi);
-            let r_slot = snap.top_opp_picked[pi];
-            let sp = SPECIES_KEYS
-                .get(mon.species as usize)
-                .copied()
-                .unwrap_or("");
-            let moves: Vec<&str> = mon
-                .moves
-                .iter()
-                .copied()
-                .filter(|&m| m != MOVE_NONE)
-                .filter_map(|m| MOVE_KEYS.get(m as usize).copied())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let appeared = obs_opp
-                .roster
-                .get(r_slot)
-                .is_some_and(|m| m.appeared);
-            json!({
-                "slot": r_slot,
-                "species": sp,
-                "moves": moves,
-                "appeared": appeared,
-            })
-        })
-        .collect();
-
-    let ply_iters = (root_iters / 10).clamp(200, 3_000);
-    let ply_cfg = IsDuctConfig {
-        iterations: ply_iters,
-        ucb_c: 0.40,
-        max_tt_nodes: (ply_iters as usize * 2).clamp(4_096, 65_536),
-        leaf_kind: LeafKind::CfV8,
-        hp_buckets: 16,
-        use_interior_puct: true,
-        use_root_bayes_lp: true,
-        delegate_1v1_to_dag: true,
-        use_root_do: false,
-        use_endgame_root: true,
-        ..IsDuctConfig::default()
-    };
-
-    let format_act = |act: CastleAction, actor: usize, cur_st: &gen2_castle_engine::BattleState| -> (String, Option<String>) {
-        if act.is_switch() {
-            let tpi = act.switch_target().min(2);
-            let sp = SPECIES_KEYS
-                .get(info.mon(actor, tpi).species as usize)
-                .copied()
-                .unwrap_or("")
-                .to_string();
-            (format!("switch {}", tpi + 1), Some(sp))
-        } else if act == CastleAction::FIGHT {
-            ("move struggle".to_string(), None)
-        } else {
-            let ap = cur_st.active_idx(actor);
-            let mid = info.mon(actor, ap).moves[(act.0 as usize).min(3)];
-            let mk = MOVE_KEYS
-                .get(mid as usize)
-                .copied()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("struggle");
-            (format!("move {mk}"), None)
-        }
-    };
-
-    let mut rng = CastleFastRng::new(line_seed ^ 0xA24B_AED4_963E_E407);
-    let mut steps = Vec::new();
-    for ply in 0..line_plies {
-        if st.winner() != CastleWinner::Ongoing {
-            break;
-        }
-        let p_seed = line_seed.wrapping_add((ply as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mine_act = if ply == 0 {
-            snap.result.chosen_action
-        } else {
-            search_open_is_duct(&st, &info, side, &ply_cfg, p_seed).chosen_action
-        };
-        let opp_res = search_open_is_duct(&st, &info, opp, &ply_cfg, p_seed ^ 0x5555_AAAA);
-        let opp_act = opp_res.chosen_action;
-
-        let (mine_str, mine_target) = format_act(mine_act, side, &st);
-        let (opp_str, opp_target) = format_act(opp_act, opp, &st);
-
-        let before = st;
-        let acts = if side == 0 {
-            [mine_act, opp_act]
-        } else {
-            [opp_act, mine_act]
-        };
-        step_noop(&mut st, &info, acts, &mut rng);
-
-        let mut effects = Vec::new();
-        for s in 0..2 {
-            let active_after = st.active_idx(s);
-            let active_before = before.active_idx(s);
-            for pi in 0..3 {
-                let mb = before.mons[s][pi];
-                let ma = st.mons[s][pi];
-                let switched_in = pi == active_after && active_after != active_before;
-                if mb.hp() != ma.hp() || mb.status() != ma.status() || switched_in {
-                    let mstat = info.mon(s, pi);
-                    let sp = SPECIES_KEYS
-                        .get(mstat.species as usize)
-                        .copied()
-                        .unwrap_or("");
-                    effects.push(json!({
-                        "side": s,
-                        "mine": s == side,
-                        "species": sp,
-                        "hpBefore": mb.hp(),
-                        "hpAfter": ma.hp(),
-                        "maxhp": mstat.max_hp(),
-                        "statusBefore": castle_status_str(mb.status()),
-                        "statusAfter": castle_status_str(ma.status()),
-                        "active": pi == active_after,
-                        "switchedIn": switched_in,
-                    }));
-                }
-            }
-        }
-
-        let outcome = match st.winner() {
-            CastleWinner::Ongoing => Value::Null,
-            CastleWinner::P1 => json!("p1"),
-            CastleWinner::P2 => json!("p2"),
-            CastleWinner::Tie => json!("tie"),
-        };
-
-        steps.push(json!({
-            "mine": mine_str,
-            "theirs": opp_str,
-            "mineTarget": mine_target,
-            "theirsTarget": opp_target,
-            "iterations": if ply == 0 { root_iters } else { ply_iters },
-            "prob": 1.0,
-            "effects": effects,
-            "outcome": outcome,
-        }));
-    }
-
-    json!({
-        "assumed": assumed,
-        "steps": steps,
-    })
-}
-
-/// Steppable position analyzer producing `nc2000-analysis-v1` reports powered by
-/// `gen2-castle-bot` (`policy-v14`, `CfV8/V9_G`) for standard 3-of-6 Castle positions,
-/// with automatic `ProtocolAgent` fallback for non-6-mon fixtures or out-of-scope moves.
+/// Steppable position analyzer restoring `nc2000_bot::analysis::report` for any round
+/// of an evaluation match or `NC2-...` kifu code (blind or open-sheet mode).
 #[wasm_bindgen]
 pub struct EvalAnalyzer {
-    backend: EvalAnalyzerBackend,
+    agent: ProtocolAgent,
+    target_iters: u32,
     done: bool,
     open_info: bool,
     side: usize,
@@ -4738,9 +3458,22 @@ impl EvalAnalyzer {
 
         let mut battle = prep.init_battle(&a.dex)?;
         let mut channel = PlayerChannel::new(side);
-        let effective_iters = iterations.clamp(200, 300_000);
-        let seed = (seed_word as u64) ^ 0x517cc1b727220a95;
 
+        let effective_iters = iterations.clamp(200, 300_000);
+        let rm_cfg = RmConfig {
+            c: a.prod_search_c,
+            iterations: effective_iters,
+            ..RmConfig::default()
+        };
+        let seed = (seed_word as u64) ^ 0x517cc1b727220a95;
+        let mut agent = ProtocolAgent::new_with_ruleset(
+            &a.dex,
+            side,
+            (*a.meta_pool).clone(),
+            rm_cfg,
+            seed,
+            prep.ruleset,
+        );
         let own_sets = if side == 0 {
             prep.p1_sets.clone()
         } else {
@@ -4751,266 +3484,37 @@ impl EvalAnalyzer {
         } else {
             prep.p1_sets.clone()
         };
+        agent.set_own_team(own_sets);
+        if open_info {
+            agent.pin_opponent_from_sets(&a.dex, opp_sets)?;
+        }
 
-        let mut all_frames: Vec<(Vec<String>, Value)> = Vec::with_capacity(target_round + 1);
         for r in 0..target_round {
             let frame = channel.frame(&mut battle, &a.dex)?;
-            all_frames.push((frame.lines, frame.request));
+            for line in &frame.lines {
+                agent.push_line(&a.dex, line);
+            }
             let choices = prep.resolve_round(&a.dex, &mut battle, r)?;
             battle
                 .apply_choices(&a.dex, choices)
                 .map_err(|e| format!("ラウンド {r} の再生に失敗しました: {e:?}"))?;
         }
-        let final_frame = channel.frame(&mut battle, &a.dex)?;
-        let turn = battle.turn;
-        let legal = battle.legal_choices(&a.dex, side);
-        if legal.is_empty() {
-            return Err("このラウンドでは指定サイドに行動選択がありません（待機ターンです）。".into());
-        }
-        let legal_strings: Vec<String> = legal.iter().map(|c| c.to_input(&a.dex)).collect();
-        let is_preview = final_frame
-            .request
-            .get("teamPreview")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || legal_strings
-                .first()
-                .is_some_and(|s| s.starts_with("team "));
 
-        // Use production `gen2-castle-bot` (`policy-v14`) for standard 3-of-6 Castle games
-        // whenever there is a real decision (`legal.len() > 1`) and the game is in scope.
-        let can_try_castle = prep.ruleset == Ruleset::castle_free()
-            && own_sets.len() == 6
-            && opp_sets.len() == 6
-            && legal.len() > 1;
-
-        if can_try_castle {
-            let duct_cfg = IsDuctConfig {
-                iterations: effective_iters,
-                ucb_c: 0.40,
-                max_tt_nodes: (effective_iters as usize).clamp(72_000, 262_144),
-                leaf_kind: LeafKind::CfV8,
-                hp_buckets: 16,
-                use_interior_puct: true,
-                use_root_bayes_lp: true,
-                delegate_1v1_to_dag: true,
-                use_root_do: false,
-                use_endgame_root: true,
-                ..IsDuctConfig::default()
-            };
-            let wb = WorldBuilderConfig {
-                k_worlds: 16,
-                ..WorldBuilderConfig::default()
-            };
-            let mut bot = BeliefDagBot::with_is_duct_configs(
-                side,
-                seed,
-                (*a.castle_pool).clone(),
-                duct_cfg,
-                wb,
-            );
-            bot.set_exact_hp_feed(true);
-            let own_roster_vec: Vec<CastleMonStatic> =
-                own_sets.iter().map(castle_mon_from_pokemon_set).collect();
-            bot.set_own_roster(&own_roster_vec);
-
-            for (lines, req) in &all_frames {
-                for line in lines {
-                    bot.push_line(line);
-                }
-                bot.ingest_request_only(req);
-            }
-            for line in &final_frame.lines {
-                bot.push_line(line);
-            }
-            bot.ingest_request_only(&final_frame.request);
-
-            if !bot.observer().out_of_scope {
-                let own_r: [CastleMonStatic; 6] = [
-                    own_roster_vec[0],
-                    own_roster_vec[1],
-                    own_roster_vec[2],
-                    own_roster_vec[3],
-                    own_roster_vec[4],
-                    own_roster_vec[5],
-                ];
-                let opp_r_vec: Vec<CastleMonStatic> =
-                    opp_sets.iter().map(castle_mon_from_pokemon_set).collect();
-                let opp_r: [CastleMonStatic; 6] = [
-                    opp_r_vec[0],
-                    opp_r_vec[1],
-                    opp_r_vec[2],
-                    opp_r_vec[3],
-                    opp_r_vec[4],
-                    opp_r_vec[5],
-                ];
-
-                if is_preview {
-                    let pcfg = if effective_iters <= 2_000 {
-                        PreviewConfig {
-                            leaf_kind: LeafKind::CfV8,
-                            k_worlds: if open_info { 1 } else { 4 },
-                            stage2_top_k: 8,
-                            stage2_iters: 0,
-                            do_guard_rounds: 0,
-                            ..PreviewConfig::default()
-                        }
-                    } else {
-                        PreviewConfig {
-                            leaf_kind: LeafKind::CfV8,
-                            k_worlds: if open_info { 1 } else { 6 },
-                            stage2_top_k: 16,
-                            stage2_iters: (effective_iters / 250).clamp(120, 2_400),
-                            do_guard_rounds: 2,
-                            ..PreviewConfig::default()
-                        }
-                    };
-                    let opp_ws = if open_info {
-                        vec![(opp_r, 1.0)]
-                    } else {
-                        build_preview_opp_rosters_with_rematch(
-                            bot.observer(),
-                            None,
-                            bot.belief_pool(),
-                            &own_r,
-                            pcfg.k_worlds,
-                            &bot.world_builder_cfg().belief_cfg,
-                        )
-                    };
-                    if !opp_ws.is_empty() {
-                        let session = PreviewSliceSession::new(&own_r, &opp_ws, &pcfg, seed);
-                        let done = session.is_done();
-                        let own_preview_req_pos = bot.own_preview_req_pos();
-                        return Ok(Self {
-                            backend: EvalAnalyzerBackend::CastlePreview {
-                                bot,
-                                session,
-                                own_preview_req_pos,
-                                opp_preview_req_pos: [1, 2, 3, 4, 5, 6],
-                            },
-                            done,
-                            open_info,
-                            side,
-                            round: target_round,
-                            turn,
-                        });
-                    }
-                } else if let Some(own_team) = bot.own_team_state() {
-                    let opp = side ^ 1;
-                    let worlds_opt: Option<WorldSet> = if open_info {
-                        if battle.sides[opp].party.len() == 3 {
-                            let opp_picked = [
-                                battle.sides[opp].party[0] as usize,
-                                battle.sides[opp].party[1] as usize,
-                                battle.sides[opp].party[2] as usize,
-                            ];
-                            let opp_mons = [
-                                opp_r[opp_picked[0]],
-                                opp_r[opp_picked[1]],
-                                opp_r[opp_picked[2]],
-                            ];
-                            let (st, inf) = materialize_world(
-                                bot.observer(),
-                                &own_team,
-                                opp_picked,
-                                opp_mons,
-                            );
-                            Some(WorldSet {
-                                particles: vec![WorldParticle {
-                                    state: st,
-                                    info: inf,
-                                    weight: 1.0,
-                                    raw_weight: 1.0,
-                                    opp_picked,
-                                    own_picked: own_team.picked,
-                                    threat_mask: 0,
-                                }],
-                                exact_cartesian: true,
-                                legal_picks: 1,
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        let (_bel, ws, _) = build_worlds_from_obs_full(
-                            bot.observer(),
-                            None,
-                            bot.belief_pool(),
-                            &own_team,
-                            bot.preview_opp_ev(),
-                            None,
-                            bot.world_builder_cfg(),
-                        );
-                        (!ws.particles.is_empty()).then_some(ws)
-                    };
-                    if let Some(worlds) = worlds_opt {
-                        let active_pi = worlds.particles[0].state.active_idx(side);
-                        let do_cfg = RootDoConfig::for_budget(duct_cfg.iterations);
-                        let session =
-                            IsDuctRootDoSession::new(&worlds, side, &duct_cfg, seed, do_cfg);
-                        let done = session.is_done();
-                        let own_party_req_pos = bot.own_party_req_pos();
-                        return Ok(Self {
-                            backend: EvalAnalyzerBackend::CastleBattle {
-                                bot,
-                                session,
-                                battle,
-                                own_team,
-                                active_pi,
-                                own_party_req_pos,
-                                legal_strings,
-                                target_iters: effective_iters,
-                            },
-                            done,
-                            open_info,
-                            side,
-                            round: target_round,
-                            turn,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Legacy fallback for non-6-mon fixtures, single forced actions, non-castle-free rulesets,
-        // or out-of-scope moves.
-        let rm_cfg = RmConfig {
-            c: a.prod_search_c,
-            iterations: effective_iters,
-            ..RmConfig::default()
-        };
-        let mut agent = ProtocolAgent::new_with_ruleset(
-            &a.dex,
-            side,
-            (*a.meta_pool).clone(),
-            rm_cfg,
-            seed,
-            prep.ruleset,
-        );
-        agent.set_own_team(own_sets);
-        if open_info {
-            agent.pin_opponent_from_sets(&a.dex, opp_sets)?;
-        }
-        for (lines, _) in &all_frames {
-            for line in lines {
-                agent.push_line(&a.dex, line);
-            }
-        }
-        for line in &final_frame.lines {
+        let frame = channel.frame(&mut battle, &a.dex)?;
+        for line in &frame.lines {
             agent.push_line(&a.dex, line);
         }
-        let req_str = final_frame.request.to_string();
+        let req_str = frame.request.to_string();
         let needs_decision = agent.on_request(&a.dex, &req_str)?;
         if !needs_decision {
             return Err("このラウンドでは指定サイドに行動選択がありません（待機ターンです）。".into());
         }
         let done = agent.search().is_none();
+        let turn = battle.turn;
 
         Ok(Self {
-            backend: EvalAnalyzerBackend::Legacy {
-                agent,
-                target_iters: effective_iters,
-            },
+            agent,
+            target_iters: effective_iters,
             done,
             open_info,
             side,
@@ -5021,53 +3525,23 @@ impl EvalAnalyzer {
 
     fn step_inner(&mut self, slice_iters: u32) -> Result<Value, String> {
         let a = assets();
-        let (iterations, target) = match &mut self.backend {
-            EvalAnalyzerBackend::CastlePreview { session, .. } => {
-                if !self.done {
-                    session.step(slice_iters.max(1));
-                    if session.is_done() {
-                        self.done = true;
-                    }
+        if !self.done {
+            let cur = self.agent.iterations();
+            let rem = self.target_iters.saturating_sub(cur);
+            if rem == 0 {
+                self.done = true;
+            } else {
+                let n = slice_iters.max(1).min(rem);
+                let after = self.agent.step(&a.dex, n)?;
+                if after >= self.target_iters || after == cur {
+                    self.done = true;
                 }
-                (session.sims_done(), session.target_sims())
             }
-            EvalAnalyzerBackend::CastleBattle {
-                session,
-                target_iters,
-                ..
-            } => {
-                if !self.done {
-                    session.step(slice_iters.max(1));
-                    if session.is_done() {
-                        self.done = true;
-                    }
-                }
-                (session.iterations(), *target_iters)
-            }
-            EvalAnalyzerBackend::Legacy {
-                agent,
-                target_iters,
-            } => {
-                if !self.done {
-                    let cur = agent.iterations();
-                    let rem = target_iters.saturating_sub(cur);
-                    if rem == 0 {
-                        self.done = true;
-                    } else {
-                        let n = slice_iters.max(1).min(rem);
-                        let after = agent.step(&a.dex, n)?;
-                        if after >= *target_iters || after == cur {
-                            self.done = true;
-                        }
-                    }
-                }
-                (agent.iterations(), *target_iters)
-            }
-        };
+        }
         Ok(json!({
             "done": self.done,
-            "iterations": iterations,
-            "target": target,
+            "iterations": self.agent.iterations(),
+            "target": self.target_iters,
             "turn": self.turn,
             "round": self.round,
             "side": self.side,
@@ -5075,461 +3549,20 @@ impl EvalAnalyzer {
         }))
     }
 
-    fn report_castle_preview(
-        &self,
-        bot: &BeliefDagBot,
-        session: &PreviewSliceSession,
-        own_preview_req_pos: &[usize; 6],
-        opp_preview_req_pos: &[usize; 6],
-    ) -> Value {
-        let Some(sol) = session.solution() else {
-            return json!({"schema": nc2000_bot::analysis::SCHEMA, "error": "preview search incomplete"});
-        };
-        let m = sol.own_configs.len();
-        let n = sol.opp_configs.len();
-        let mat = session.weighted_payoff_matrix();
-        let total_sims = sol.stage2_sims.max(1) as f64;
-
-        let mut row_order: Vec<usize> = (0..m).collect();
-        row_order.sort_by(|&a, &b| {
-            sol.own_strat[b]
-                .total_cmp(&sol.own_strat[a])
-                .then_with(|| sol.play_strat[b].total_cmp(&sol.play_strat[a]))
-        });
-        row_order.truncate(16);
-
-        let mut col_order: Vec<usize> = (0..n).collect();
-        col_order.sort_by(|&a, &b| sol.opp_strat[b].total_cmp(&sol.opp_strat[a]));
-        col_order.truncate(16);
-
-        let col_sum: f64 = col_order.iter().map(|&j| sol.opp_strat[j].max(0.0)).sum();
-        let mix_theirs: Vec<f64> = if col_sum > 1e-12 {
-            col_order
-                .iter()
-                .map(|&j| sol.opp_strat[j].max(0.0) / col_sum)
-                .collect()
-        } else if !col_order.is_empty() {
-            vec![1.0 / col_order.len() as f64; col_order.len()]
-        } else {
-            Vec::new()
-        };
-
-        let format_team = |picked: [usize; 3], req_pos: &[usize; 6]| -> (String, [u8; 3]) {
-            let s0 = req_pos[picked[0]] as u8;
-            let s1 = req_pos[picked[1]] as u8;
-            let s2 = req_pos[picked[2]] as u8;
-            (format!("team {s0}, {s1}, {s2}"), [s0, s1, s2])
-        };
-
-        let actions: Vec<Value> = row_order
-            .iter()
-            .map(|&i| {
-                let (input, slots) = format_team(sol.own_configs[i].picked, own_preview_req_pos);
-                let frac = sol.own_strat[i].max(0.0);
-                let eq: f64 = col_order
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, &j)| mat[i * n + j] * mix_theirs[ci])
-                    .sum::<f64>()
-                    .clamp(0.0, 1.0);
-                let worst = col_order
-                    .iter()
-                    .map(|&j| mat[i * n + j])
-                    .fold(f64::INFINITY, f64::min);
-                json!({
-                    "input": input,
-                    "kind": "team",
-                    "slots": slots,
-                    "visits": (frac * total_sims).round() as u32,
-                    "mean": eq,
-                    "frac": frac,
-                    "equity": eq,
-                    "worst": if worst.is_finite() { Some(worst.clamp(0.0, 1.0)) } else { None },
-                    "mix": sol.play_strat[i],
-                    "dominated": false,
-                    "reason": Value::Null,
-                })
-            })
-            .collect();
-
-        let cols: Vec<Value> = col_order
-            .iter()
-            .map(|&j| {
-                let (input, slots) = format_team(sol.opp_configs[j].picked, opp_preview_req_pos);
-                json!({
-                    "input": input,
-                    "kind": "team",
-                    "slots": slots,
-                    "available": 1.0,
-                })
-            })
-            .collect();
-
-        let cell_n = (sol.stage2_sims / ((m.max(1) * n.max(1)) as u64)).max(1) as u32;
-        let cells: Vec<Value> = row_order
-            .iter()
-            .map(|&i| {
-                Value::Array(
-                    col_order
-                        .iter()
-                        .map(|&j| json!({"n": cell_n, "mean": mat[i * n + j].clamp(0.0, 1.0)}))
-                        .collect(),
-                )
-            })
-            .collect();
-
-        let (best_input, _) = format_team(sol.chosen_pick.picked, own_preview_req_pos);
-        json!({
-            "schema": nc2000_bot::analysis::SCHEMA,
-            "side": self.side,
-            "turn": self.turn,
-            "iterations": sol.stage2_sims.max(1) as u32,
-            "preview": true,
-            "belief": bot.belief_info_json(),
-            "actions": actions,
-            "equilibrium": {
-                "value": sol.value.clamp(0.0, 1.0),
-                "theirs": mix_theirs,
-            },
-            "matrix": {
-                "cols": cols,
-                "cells": cells,
-            },
-            "damage": { "mine": [], "theirs": [] },
-            "line": Value::Null,
-            "openInfo": self.open_info,
-            "round": self.round,
-            "best": best_input,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn report_castle_battle(
-        &self,
-        bot: &BeliefDagBot,
-        session: &IsDuctRootDoSession,
-        battle: &Battle,
-        own_team: &OwnTeamState,
-        active_pi: usize,
-        own_party_req_pos: [usize; 3],
-        legal_strings: &[String],
-        line_plies: usize,
-        line_seed: u32,
-    ) -> Value {
-        let a = assets();
-        let snap = session.root_analysis_snapshot();
-        let rows = snap.own_actions.len();
-        let total_visits: u32 = snap.own_visits.iter().sum();
-
-        let mut order: Vec<usize> = (0..rows).collect();
-        order.sort_by(|&i, &j| {
-            snap.own_visits[j]
-                .cmp(&snap.own_visits[i])
-                .then_with(|| snap.own_means[j].total_cmp(&snap.own_means[i]))
-        });
-
-        let ncols_all = snap.opp_cols.len();
-        let ordered_cells: Vec<Vec<Option<(u32, f64)>>> = order
-            .iter()
-            .map(|&r| snap.cells[r].clone())
-            .collect();
-
-        // Solve equilibrium over displayed columns with sufficient evidence (min cell >= 20, or >= 1 fallback).
-        const MIN_CELL: u32 = 20;
-        let thick = |c: Option<(u32, f64)>| c.filter(|(n, _)| *n >= MIN_CELL).map(|(_, m)| m);
-        let mut keep: Vec<usize> = (0..ncols_all)
-            .filter(|&c| ordered_cells.iter().any(|row| thick(row[c]).is_some()))
-            .collect();
-        let use_min_cell = !keep.is_empty();
-        if !use_min_cell {
-            keep = (0..ncols_all)
-                .filter(|&c| ordered_cells.iter().any(|row| row[c].is_some()))
-                .collect();
-        }
-        let cell_val = |c: Option<(u32, f64)>| {
-            if use_min_cell {
-                thick(c)
-            } else {
-                c.map(|(_, m)| m)
-            }
-        };
-
-        let (eq_val, equity_vec, worst_vec, mix_mine, mix_theirs): (
-            Option<f64>,
-            Vec<Option<f64>>,
-            Vec<Option<f64>>,
-            Vec<f64>,
-            Option<Vec<f64>>,
-        ) = if rows == 0 || keep.is_empty() {
-            let eqs: Vec<Option<f64>> = order
-                .iter()
-                .map(|&i| (snap.own_visits[i] > 0).then_some(snap.own_means[i]))
-                .collect();
-            let mut mm = vec![0.0; rows];
-            if !mm.is_empty() {
-                mm[0] = 1.0;
-            }
-            let v = if total_visits > 0 {
-                Some(snap.result.value.clamp(0.0, 1.0))
-            } else {
-                None
-            };
-            (v, eqs, vec![None; rows], mm, None)
-        } else {
-            let ncols = keep.len();
-            let mut flat = vec![0.0f64; rows * ncols];
-            for r in 0..rows {
-                let fb = snap.own_means[order[r]].clamp(0.0, 1.0);
-                for (c, &col) in keep.iter().enumerate() {
-                    flat[r * ncols + c] = cell_val(ordered_cells[r][col]).unwrap_or(fb);
-                }
-            }
-            let sol = nc2000_bot::exact::solve_matrix_full(&flat, rows, ncols);
-            let normalize = |v: &[f64]| -> Vec<f64> {
-                let clamped: Vec<f64> = v
-                    .iter()
-                    .map(|&p| if p.is_finite() && p > 0.0 { p } else { 0.0 })
-                    .collect();
-                let s: f64 = clamped.iter().sum();
-                if s > 0.0 {
-                    clamped.into_iter().map(|p| p / s).collect()
-                } else {
-                    vec![1.0 / v.len().max(1) as f64; v.len()]
-                }
-            };
-            let x = normalize(&sol.x);
-            let y_kept = normalize(&sol.y);
-            let eqs: Vec<Option<f64>> = (0..rows)
-                .map(|r| {
-                    Some(
-                        (0..ncols)
-                            .map(|c| flat[r * ncols + c] * y_kept[c])
-                            .sum::<f64>()
-                            .clamp(0.0, 1.0),
-                    )
-                })
-                .collect();
-            let val: f64 = (0..rows)
-                .map(|r| eqs[r].unwrap_or(0.0) * x[r])
-                .sum::<f64>()
-                .clamp(0.0, 1.0);
-            let worsts: Vec<Option<f64>> = (0..rows)
-                .map(|r| {
-                    keep.iter().any(|&c| cell_val(ordered_cells[r][c]).is_some()).then(|| {
-                        (0..ncols)
-                            .map(|c| flat[r * ncols + c])
-                            .fold(f64::INFINITY, f64::min)
-                            .clamp(0.0, 1.0)
-                    })
-                })
-                .collect();
-            let mut mt = vec![0.0; ncols_all];
-            for (c, &col) in keep.iter().enumerate() {
-                mt[col] = y_kept[c];
-            }
-            (Some(val), eqs, worsts, x, Some(mt))
-        };
-
-        let actions: Vec<Value> = order
-            .iter()
-            .enumerate()
-            .map(|(rank, &i)| {
-                let mut row = castle_action_row_json(
-                    snap.own_actions[i],
-                    own_team,
-                    active_pi,
-                    own_party_req_pos,
-                    legal_strings,
-                );
-                let vi = snap.own_visits[i];
-                row["visits"] = json!(vi);
-                row["mean"] = json!(if vi > 0 { Some(snap.own_means[i]) } else { None::<f64> });
-                row["frac"] = json!(if total_visits > 0 {
-                    f64::from(vi) / f64::from(total_visits)
-                } else if rows == 0 {
-                    0.0
-                } else {
-                    1.0 / rows as f64
-                });
-                row["equity"] = json!(equity_vec.get(rank).copied().flatten());
-                row["worst"] = json!(worst_vec.get(rank).copied().flatten());
-                row["mix"] = json!(mix_mine.get(rank).copied());
-                row["dominated"] = json!(false);
-                row["reason"] = Value::Null;
-                row
-            })
-            .collect();
-
-        let obs_opp = bot.observer().opp();
-        let cols: Vec<Value> = snap
-            .opp_cols
-            .iter()
-            .map(|c| {
-                if let Some(r_slot) = c.switch_roster_slot {
-                    let known = self.open_info
-                        || obs_opp
-                            .roster
-                            .get(r_slot)
-                            .is_some_and(|m| m.appeared);
-                    let sp = known
-                        .then(|| {
-                            obs_opp
-                                .roster
-                                .get(r_slot)
-                                .and_then(|m| SPECIES_KEYS.get(m.species as usize))
-                                .copied()
-                                .filter(|s| !s.is_empty())
-                        })
-                        .flatten();
-                    let pos = snap
-                        .top_opp_picked
-                        .iter()
-                        .position(|&s| s == r_slot)
-                        .map(|p| p + 1)
-                        .unwrap_or(r_slot + 1);
-                    json!({
-                        "input": format!("switch {pos}"),
-                        "kind": "switch",
-                        "pos": pos,
-                        "species": sp,
-                        "available": c.available,
-                    })
-                } else {
-                    let mk = c
-                        .move_id
-                        .and_then(|id| {
-                            if id == MOVE_STRUGGLE {
-                                Some("struggle")
-                            } else {
-                                MOVE_KEYS.get(id as usize).copied()
-                            }
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("struggle");
-                    json!({
-                        "input": format!("move {mk}"),
-                        "kind": "move",
-                        "move": mk,
-                        "available": c.available,
-                    })
-                }
-            })
-            .collect();
-
-        let cells: Vec<Value> = ordered_cells
-            .iter()
-            .map(|row| {
-                Value::Array(
-                    row.iter()
-                        .map(|c| match c {
-                            Some((n, mean)) => json!({"n": n, "mean": mean}),
-                            None => Value::Null,
-                        })
-                        .collect(),
-                )
-            })
-            .collect();
-
-        let damage = castle_battle_damage_table(
-            battle,
-            &a.dex,
-            self.side,
-            self.open_info,
-            bot,
-            &snap.top_world_info,
-            &snap.top_world_state,
-            snap.top_opp_picked,
-        );
-        let line = castle_principal_line_json(
-            &snap,
-            bot,
-            self.side,
-            line_plies,
-            line_seed as u64,
-            snap.iterations,
-        );
-        let best = castle_action_to_showdown(
-            snap.result.chosen_action,
-            own_team,
-            active_pi,
-            own_party_req_pos,
-            legal_strings,
-        );
-
-        json!({
-            "schema": nc2000_bot::analysis::SCHEMA,
-            "side": self.side,
-            "turn": self.turn,
-            "iterations": snap.iterations,
-            "preview": false,
-            "belief": bot.belief_info_json(),
-            "actions": actions,
-            "equilibrium": {
-                "value": eq_val,
-                "theirs": mix_theirs,
-            },
-            "matrix": {
-                "cols": cols,
-                "cells": cells,
-            },
-            "damage": damage,
-            "line": line,
-            "openInfo": self.open_info,
-            "round": self.round,
-            "best": best,
-        })
-    }
-
     fn report_inner(&self, line_plies: usize, line_seed: u32) -> Value {
         let a = assets();
-        match &self.backend {
-            EvalAnalyzerBackend::CastlePreview {
-                bot,
-                session,
-                own_preview_req_pos,
-                opp_preview_req_pos,
-            } => self.report_castle_preview(bot, session, own_preview_req_pos, opp_preview_req_pos),
-            EvalAnalyzerBackend::CastleBattle {
-                bot,
-                session,
-                battle,
-                own_team,
-                active_pi,
-                own_party_req_pos,
-                legal_strings,
-                ..
-            } => self.report_castle_battle(
-                bot,
-                session,
-                battle,
-                own_team,
-                *active_pi,
-                *own_party_req_pos,
-                legal_strings,
-                line_plies.min(10),
-                line_seed,
-            ),
-            EvalAnalyzerBackend::Legacy { agent, .. } => {
-                let mut rep = nc2000_bot::analysis::report(
-                    agent,
-                    &a.dex,
-                    line_plies.min(10),
-                    line_seed as u64,
-                );
-                if let Some(obj) = rep.as_object_mut() {
-                    obj.insert("openInfo".into(), json!(self.open_info));
-                    obj.insert("round".into(), json!(self.round));
-                    obj.insert(
-                        "best".into(),
-                        json!(agent
-                            .search()
-                            .and_then(|s| s.best())
-                            .map(|c| c.to_input(&a.dex))),
-                    );
-                }
-                rep
-            }
+        let mut rep = nc2000_bot::analysis::report(
+            &self.agent,
+            &a.dex,
+            line_plies.min(10),
+            line_seed as u64,
+        );
+        if let Some(obj) = rep.as_object_mut() {
+            obj.insert("openInfo".into(), json!(self.open_info));
+            obj.insert("round".into(), json!(self.round));
+            obj.insert("best".into(), json!(self.agent.search().and_then(|s| s.best()).map(|c| c.to_input(&a.dex))));
         }
+        rep
     }
 }
 

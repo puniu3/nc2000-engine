@@ -1,19 +1,18 @@
 //! Thin bridge from pure `castle-wire` decoded states (`TurnForm`, `PdatState`, `LlogState`,
-//! `PreviewMon`) to engine-agnostic `|request|` JSON and bidirectional `ActionTable`.
+//! `PreviewMon`) to `nc2000_bot::ProtocolTracker` `|request|` JSON and bidirectional `ActionTable`.
 //!
-//! Contains ZERO HTML parsing, ZERO `nc2000-bot` dependency, and ZERO Gen 2 / Castle
-//! battle simulation rules.
+//! Contains ZERO HTML parsing and ZERO Gen 2 / Castle battle simulation rules.
 
 use std::collections::BTreeMap;
 
 use castle_wire::{
     LlogState, MoveOption, OptionKind, OptionStatus, PdatState, PreviewMon, TurnForm, TurnPhase,
 };
+use nc2000_bot::ProtocolTracker;
 use nc2000_engine::battle::PokemonSet;
 use nc2000_engine::dex::{toid, Dex};
+use nc2000_engine::state::Status;
 use serde_json::{json, Value};
-
-use crate::castle::brain::OwnTrackerView;
 
 /// Bidirectional map between `ProtocolAgent` choice strings (`"move thunderbolt"`,
 /// `"switch 2"`) and actual Castle `<select Name="MOVE">` form values (`"W1"`, `"C2"`, `"A"`).
@@ -76,19 +75,12 @@ pub fn build_preview_request_json(
                 format!("{sp}, L{lv}, {g}")
             };
             let moves: Vec<String> = s.moves.iter().map(|m| toid(m)).collect();
-            let [max_hp, atk, def, spa, spd, spe] = estimate_set_stats(dex, s, lv);
+            let max_hp = estimate_set_maxhp(dex, s, lv);
             json!({
                 "ident": format!("{side_id}: {sp}"),
                 "details": details,
                 "condition": format!("{max_hp}/{max_hp}"),
                 "active": false,
-                "stats": {
-                    "atk": atk,
-                    "def": def,
-                    "spa": spa,
-                    "spd": spd,
-                    "spe": spe,
-                },
                 "moves": moves,
                 "item": toid(&s.item),
             })
@@ -106,9 +98,9 @@ pub fn build_preview_request_json(
 }
 
 /// Build the authoritative Castle battle / forced-switch `|request|` JSON AND `ActionTable`
-/// directly from `TurnForm`, `PdatState`, `LlogState`, and an [`OwnTrackerView`].
+/// directly from `TurnForm`, `PdatState`, `LlogState`, and `ProtocolTracker`.
 #[allow(clippy::too_many_arguments)]
-pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
+pub fn build_battle_request(
     dex: &Dex,
     my_side: usize,
     own_sets: &[PokemonSet],
@@ -117,11 +109,12 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
     form: &TurnForm,
     pdat: Option<&PdatState>,
     llog: Option<&LlogState>,
-    tracker: &V,
+    tracker: &ProtocolTracker,
 ) -> Result<(String, ActionTable), String> {
     let phase = form.phase;
     let side_id = if my_side == 0 { "p1" } else { "p2" };
     let mut table = ActionTable::default();
+    let (tracker_mons, _) = tracker.snapshot(my_side);
 
     // 1. Determine active roster slot (must be one of `picked`).
     //    On `ACTION=CHANGE`, the active mon is fainted and therefore CANNOT be a
@@ -188,6 +181,7 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
 
     // 3. Validate PDAT freshness against confirmed faints, live form HP/status/PP, and
     //    synced tracker state before trusting it.
+    let tracker_fainted: Vec<bool> = tracker_mons.iter().map(|m| m.fainted).collect();
     let pdat = pdat.filter(|pd| {
         !pdat_contradicts_live_state(
             pd,
@@ -198,6 +192,7 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
             form,
             llog,
             tracker,
+            &tracker_fainted,
         )
     });
 
@@ -260,7 +255,7 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
         let tracked_fainted = llog
             .and_then(|t| t.fainted[my_side].get(slot).copied())
             .unwrap_or(false)
-            || tracker.mon_fainted(my_side, slot);
+            || tracker_mons.get(slot).is_some_and(|m| m.fainted);
         let tracked_hp_pair = llog
             .and_then(|t| t.last_hp[my_side].get(slot).copied())
             .flatten();
@@ -268,7 +263,7 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
             .and_then(|t| t.last_cur_hp[my_side].get(slot).copied())
             .flatten();
 
-        let [fallback_max, atk, def, spa, spd, spe] = estimate_set_stats(dex, set, lv);
+        let fallback_max = estimate_set_maxhp(dex, set, lv);
         let is_known_fainted = (is_active && phase == TurnPhase::Change)
             || tracked_fainted
             || sw_opt.is_some_and(|o| o.hp == Some(0));
@@ -306,7 +301,7 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
             (fallback_max, fallback_max)
         };
 
-        let tracked_st = tracker.mon_status_str(my_side, slot);
+        let tracked_st = tracker.mon_status(my_side, slot);
         let raw_st = if hp <= 0 {
             "fnt".to_string()
         } else if let Some(m) = pdat_mon {
@@ -317,19 +312,25 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
             match &o.status {
                 OptionStatus::Explicit(s) => s.clone(),
                 OptionStatus::MaskedDot => {
-                    // Castle `INPUT` bench options mask any status as `●`; recover exact ailment from tracker.
-                    tracked_st.to_string()
+                    // Castle `INPUT` bench options mask any status as `●`; recover exact ailment from `ProtocolTracker`.
+                    if tracked_st != Status::None {
+                        tracked_st.as_str().to_string()
+                    } else {
+                        String::new()
+                    }
                 }
                 OptionStatus::None => String::new(),
             }
+        } else if tracked_st != Status::None {
+            tracked_st.as_str().to_string()
         } else {
-            tracked_st.to_string()
+            String::new()
         };
 
-        // Preserve `tox` from tracker when Castle top table / PDAT shows generic `毒` (`psn`).
+        // Preserve `tox` from ProtocolTracker when Castle top table / PDAT shows generic `毒` (`psn`).
         let status = if hp <= 0 {
             "fnt".to_string()
-        } else if raw_st == "psn" && is_active && tracked_st == "tox" {
+        } else if raw_st == "psn" && is_active && tracked_st == Status::Tox {
             "tox".to_string()
         } else {
             raw_st
@@ -357,13 +358,6 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
             "details": details,
             "condition": condition,
             "active": is_active,
-            "stats": {
-                "atk": atk,
-                "def": def,
-                "spa": spa,
-                "spd": spd,
-                "spe": spe,
-            },
             "moves": moves,
             "item": item,
         }));
@@ -497,7 +491,7 @@ pub fn build_battle_request<V: OwnTrackerView + ?Sized>(
     } else if let Some(a) = auto_opt {
         // Castle `Value="A"` (no W options): Recharge / 2-turn Charge / Thrash-Rollout lock / Encore / Bide / Struggle.
         let auto_key = tracker
-            .own_active_auto_move()
+            .own_active_auto_move(dex)
             .unwrap_or_else(|| "struggle".to_string());
         let pdat_pp = active_pdat_moves.as_ref().and_then(|ms| {
             ms.iter()
@@ -547,7 +541,7 @@ fn castle_status_compatible(a: &str, b: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pdat_contradicts_live_state<V: OwnTrackerView + ?Sized>(
+fn pdat_contradicts_live_state(
     pdat: &PdatState,
     my_side: usize,
     preview_own: &[PreviewMon],
@@ -555,7 +549,8 @@ fn pdat_contradicts_live_state<V: OwnTrackerView + ?Sized>(
     picked: &[usize; 3],
     form: &TurnForm,
     llog: Option<&LlogState>,
-    tracker: &V,
+    tracker: &ProtocolTracker,
+    tracker_fainted: &[bool],
 ) -> bool {
     let mut used = vec![false; pdat.mons.len()];
     for (pos_idx, &slot) in party_slots.iter().enumerate() {
@@ -583,7 +578,7 @@ fn pdat_contradicts_live_state<V: OwnTrackerView + ?Sized>(
         let tracked_fainted = llog
             .and_then(|t| t.fainted[my_side].get(slot).copied())
             .unwrap_or(false)
-            || tracker.mon_fainted(my_side, slot);
+            || tracker_fainted.get(slot).copied().unwrap_or(false);
         let is_known_fainted = (is_active && form.phase == TurnPhase::Change)
             || tracked_fainted
             || sw_opt.is_some_and(|o| o.hp == Some(0));
@@ -610,7 +605,7 @@ fn pdat_contradicts_live_state<V: OwnTrackerView + ?Sized>(
                 return true;
             }
             if form.phase.is_force_switch() && !is_known_fainted && llog.is_some() {
-                let tracked_st = tracker.mon_status_str(my_side, slot);
+                let tracked_st = tracker.mon_status(my_side, slot).as_str();
                 if !castle_status_compatible(&pdat_mon.status, tracked_st) {
                     return true;
                 }
@@ -690,22 +685,12 @@ fn find_switch_option<'a>(
     None
 }
 
-fn estimate_set_stats(dex: &Dex, set: &PokemonSet, level: u8) -> [i32; 6] {
-    let base = dex
+fn estimate_set_maxhp(dex: &Dex, set: &PokemonSet, level: u8) -> i32 {
+    let base_hp = dex
         .species
         .id(&toid(&set.species))
-        .map(|sid| {
-            let bs = &dex.species.get(sid).base_stats;
-            [
-                bs.hp as i32,
-                bs.atk as i32,
-                bs.def as i32,
-                bs.spa as i32,
-                bs.spd as i32,
-                bs.spe as i32,
-            ]
-        })
-        .unwrap_or([100; 6]);
+        .map(|sid| dex.species.get(sid).base_stats.hp as i32)
+        .unwrap_or(100);
     let iv_val = |k: &str, fallback: Option<&str>| -> i32 {
         set.ivs
             .as_ref()
@@ -716,32 +701,18 @@ fn estimate_set_stats(dex: &Dex, set: &PokemonSet, level: u8) -> [i32; 6] {
             })
             .unwrap_or(31) as i32
     };
-    let ev_val = |k: &str, fallback: Option<&str>| -> i32 {
-        let raw = set
-            .evs
-            .as_ref()
-            .and_then(|m| {
-                m.get(k)
-                    .copied()
-                    .or_else(|| fallback.and_then(|fk| m.get(fk).copied()))
-            })
-            .unwrap_or(255) as i32;
-        (raw / 4).min(63)
-    };
     let atk_dv = (iv_val("atk", None) / 2).min(15);
     let def_dv = (iv_val("def", None) / 2).min(15);
     let spe_dv = (iv_val("spe", None) / 2).min(15);
     let spc_dv = (iv_val("spa", Some("spd")) / 2).min(15);
     let hp_dv = ((atk_dv & 1) << 3) | ((def_dv & 1) << 2) | ((spe_dv & 1) << 1) | (spc_dv & 1);
+    let ev_hp = set
+        .evs
+        .as_ref()
+        .and_then(|m| m.get("hp"))
+        .copied()
+        .unwrap_or(255) as i32;
+    let effort = (ev_hp / 4).min(63);
     let lv = level.max(1) as i32;
-    let calc_other = |b: i32, dv: i32, eff: i32| (((b + dv) * 2 + eff) * lv) / 100 + 5;
-    let max_hp = (((base[0] + hp_dv) * 2 + ev_val("hp", None)) * lv) / 100 + lv + 10;
-    [
-        max_hp,
-        calc_other(base[1], atk_dv, ev_val("atk", None)),
-        calc_other(base[2], def_dv, ev_val("def", None)),
-        calc_other(base[3], spc_dv, ev_val("spa", Some("spd"))),
-        calc_other(base[4], spc_dv, ev_val("spd", Some("spa"))),
-        calc_other(base[5], spe_dv, ev_val("spe", None)),
-    ]
+    (((base_hp + hp_dv) * 2 + effort) * lv) / 100 + lv + 10
 }

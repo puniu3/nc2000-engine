@@ -7,13 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nc2000_bot::compiled_preview;
 use nc2000_engine::dex::Dex;
 use nc2000_engine::validate::Learnsets;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-
-use crate::castle::castle_brain::brain_metadata;
 
 pub const EMBEDDED_DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
 pub const EMBEDDED_LEARNSETS_JSON: &str = include_str!("../../../data/learnsets-gen2.json");
@@ -45,7 +44,7 @@ pub struct LiveSearchConfig {
 
 impl LiveSearchConfig {
     pub fn adaptive_cap(&self) -> u32 {
-        self.battle.get("adaptive").copied().unwrap_or(340_000)
+        self.battle.get("adaptive").copied().unwrap_or(243_000)
     }
 }
 
@@ -149,21 +148,12 @@ pub fn bot_avatar_data_uri() -> &'static str {
     URI.get_or_init(|| format!("data:image/png;base64,{}", base64_encode(EMBEDDED_BOT_AVATAR_PNG)))
 }
 
-pub fn policy_epoch() -> &'static str {
-    brain_metadata().policy_epoch
-}
-
-pub fn castle_policy_epoch() -> &'static str {
-    brain_metadata().castle_policy_epoch
-}
-
 pub fn version_info() -> Value {
-    let meta = brain_metadata();
     json!({
         "binary_version": BINARY_VERSION,
         "engine_git_sha": GIT_SHA,
-        "policy_epoch": meta.policy_epoch,
-        "castle_policy_epoch": meta.castle_policy_epoch,
+        "policy_epoch": compiled_preview::POLICY_EPOCH,
+        "castle_policy_epoch": compiled_preview::CASTLE_POLICY_EPOCH,
         "target": BUILD_TARGET,
         "target_cpu": BUILD_TARGET_CPU,
         "binary_sha256": binary_sha256(),
@@ -176,8 +166,9 @@ pub fn short_git_sha() -> &'static str {
 }
 
 pub fn short_policy_label() -> &'static str {
-    let pe = policy_epoch();
-    pe.strip_prefix("policy-").unwrap_or(pe)
+    compiled_preview::POLICY_EPOCH
+        .strip_prefix("policy-")
+        .unwrap_or(compiled_preview::POLICY_EPOCH)
 }
 
 pub fn presence_label() -> String {
@@ -185,13 +176,12 @@ pub fn presence_label() -> String {
 }
 
 pub fn provenance(client: &str, mode: &str, ruleset: &str) -> Value {
-    let meta = brain_metadata();
     json!({
         "client": client,
         "binary_version": BINARY_VERSION,
         "engine_git_sha": GIT_SHA,
-        "policy_epoch": meta.policy_epoch,
-        "castle_policy_epoch": meta.castle_policy_epoch,
+        "policy_epoch": compiled_preview::POLICY_EPOCH,
+        "castle_policy_epoch": compiled_preview::CASTLE_POLICY_EPOCH,
         "binary_sha256": binary_sha256(),
         "mode": mode,
         "ruleset": ruleset,

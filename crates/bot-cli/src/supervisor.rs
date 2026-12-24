@@ -18,6 +18,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nc2000_engine::rules::Ruleset;
 use serde_json::{json, Value};
 
 use crate::assets::{
@@ -32,7 +33,7 @@ use crate::runtime::{
     install_signal_handlers, prune_logs, signal_stop_requested, InstanceLock, ServiceControl,
 };
 use crate::stats::collect_recent_human_stats;
-use crate::teams::{check_castle_team_dir, embedded_v5_pool};
+use crate::teams::{embedded_v5_pool, load_team_dir};
 use crate::updater::{
     self, apply_staged_update, auto_update_disabled, check_and_stage_update,
     cleanup_stale_staging, exec_self, is_valid_sha256, modify_state, quarantine_sha,
@@ -56,31 +57,6 @@ fn env_u64(key: &str, default: u64) -> u64 {
 
 fn sup_log(msg: &str) {
     safe_eprintln(&format!("[nc2000-bot {}] {msg}", utc_now_iso()));
-}
-
-/// Full-core parallel search thread count for the consumer appliance binary:
-/// saturates all available CPU cores/hardware threads while active, while still honoring
-/// explicit `BARN_THREADS` / `BARN_THREADS_FILE` / `BARN_MAX_THREADS` overrides.
-fn auto_search_threads_for_logical(logical: usize) -> usize {
-    logical.clamp(1, 32)
-}
-
-fn configure_worker_search_threads() -> usize {
-    let env_configured = ["BARN_THREADS_FILE", "BARN_THREADS"].iter().any(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-    });
-    if !env_configured {
-        let logical = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let target = auto_search_threads_for_logical(logical);
-        gen2_castle_bot::threads::set_default_threads(target);
-        nc2000_bot::threads::set_default_threads(target);
-    }
-    gen2_castle_bot::threads::current_threads()
 }
 
 fn emit_ctrl(event: &str) {
@@ -292,7 +268,7 @@ pub fn run_check_config(config_path: &Path) -> Result<(), String> {
 
     if let Some(dir) = &disc.team_dir {
         if dir.exists() {
-            let _ = check_castle_team_dir(dir, &dex, &learnsets);
+            let _ = load_team_dir(dir, &dex, &learnsets, Ruleset::castle_free(), false);
         }
     }
 
@@ -841,9 +817,6 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
     let _ = load_dex();
     let _ = load_learnsets();
 
-    let search_threads = configure_worker_search_threads();
-    sup_log(&format!("worker configured search_threads={search_threads}"));
-
     let control = ServiceControl::new();
 
     // Stdin command listener: also detects parent Supervisor death (EOF) immediately.
@@ -903,7 +876,6 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
                     "ts": utc_now_iso(),
                     "started_at": started_iso,
                     "pid": std::process::id(),
-                    "search_threads": search_threads,
                     "version": version_info(),
                     "discord_enabled": disc_on,
                     "discord_connected": ctrl.is_discord_connected(),
@@ -1002,20 +974,4 @@ pub fn run_worker(config_path: &Path) -> Result<(), String> {
         let _ = h.join();
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::auto_search_threads_for_logical;
-
-    #[test]
-    fn auto_search_threads_uses_all_logical_cores() {
-        assert_eq!(auto_search_threads_for_logical(0), 1);
-        assert_eq!(auto_search_threads_for_logical(1), 1);
-        assert_eq!(auto_search_threads_for_logical(2), 2);
-        assert_eq!(auto_search_threads_for_logical(4), 4);
-        assert_eq!(auto_search_threads_for_logical(8), 8);
-        assert_eq!(auto_search_threads_for_logical(16), 16);
-        assert_eq!(auto_search_threads_for_logical(64), 32);
-    }
 }

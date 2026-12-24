@@ -45,7 +45,7 @@ fi
 
 # Keep panic=unwind (default) so std::panic::catch_unwind isolates per-service threads cleanly.
 export CFLAGS_x86_64_unknown_linux_musl="-O3 -march=${TARGET_CPU} -mtune=${TARGET_CPU}"
-BASE_RUSTFLAGS="-C target-cpu=${TARGET_CPU} -C target-feature=+crt-static"
+export RUSTFLAGS="-C target-cpu=${TARGET_CPU} -C target-feature=+crt-static"
 export CARGO_PROFILE_RELEASE_STRIP="symbols"
 export CARGO_INCREMENTAL=0
 
@@ -53,96 +53,25 @@ t0="$(python3 -c 'import time; print(time.time())')"
 
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
-PGO_MODE="${NC2000_PGO:-auto}"
-PGO_USED="false"
-
-find_llvm_profdata() {
-  local sysroot host cand
-  sysroot="$(rustc --print sysroot 2>/dev/null || true)"
-  host="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}')"
-  if [ -n "$sysroot" ] && [ -n "$host" ]; then
-    cand="${sysroot}/lib/rustlib/${host}/bin/llvm-profdata"
-    if [ -x "$cand" ]; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  fi
-  if command -v llvm-profdata >/dev/null 2>&1; then
-    command -v llvm-profdata
-    return 0
-  fi
-  return 1
-}
-
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nc2000-bot-release.XXXXXX")"
-trap 'rm -rf "$STAGE_DIR"' EXIT
 
 if [ "$HOST_OS" = "Linux" ] && [ "$HOST_ARCH" = "x86_64" ] && command -v musl-gcc >/dev/null 2>&1; then
   export CC_x86_64_unknown_linux_musl="musl-gcc"
   export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="musl-gcc"
-
-  LLVM_PROFDATA=""
-  if [ "$PGO_MODE" != "0" ]; then
-    LLVM_PROFDATA="$(find_llvm_profdata || true)"
-    if [ "$PGO_MODE" = "1" ] && [ -z "$LLVM_PROFDATA" ]; then
-      echo "error: NC2000_PGO=1 requested but llvm-profdata was not found (install rustup component llvm-tools)" >&2
-      exit 1
-    fi
-  fi
-
-  FINAL_RUSTFLAGS="$BASE_RUSTFLAGS"
-  if [ "$PGO_MODE" != "0" ] && [ -n "$LLVM_PROFDATA" ]; then
-    PGO_RAW_DIR="$STAGE_DIR/pgo-raw"
-    PGO_MERGED="$STAGE_DIR/merged.profdata"
-    PGO_TARGET_DIR="$ROOT/target/bot-cli-musl-pgo-gen"
-    mkdir -p "$PGO_RAW_DIR"
-
-    # Pass 1: build instrumented static musl binary + Castle Digital Twin trainer
-    RUSTFLAGS="${BASE_RUSTFLAGS} -C profile-generate=${PGO_RAW_DIR}" \
-      cargo build \
-        --locked \
-        --release \
-        -p nc2000-bot-cli \
-        --target-dir "$PGO_TARGET_DIR" \
-        --target "$TARGET_TRIPLE" \
-        --bin nc2000-bot \
-        --example castle_twin_fuzz >/dev/null
-
-    PGO_BIN="${PGO_TARGET_DIR}/${TARGET_TRIPLE}/release/nc2000-bot"
-    PGO_FUZZ="${PGO_TARGET_DIR}/${TARGET_TRIPLE}/release/examples/castle_twin_fuzz"
-
-    # Collect representative hot-path profiles (Preview + CfV8 opening + V9_G endgame + IS-DUCT + Belief + Wire)
-    LLVM_PROFILE_FILE="${PGO_RAW_DIR}/selftest-%p-%m.profraw" \
-      "$PGO_BIN" --internal-selftest 65536 >/dev/null
-    LLVM_PROFILE_FILE="${PGO_RAW_DIR}/twin-%p-%m.profraw" \
-      "$PGO_FUZZ" --games 4 --threads 2 --lturn 0 --search-iters 24000 >/dev/null
-
-    "$LLVM_PROFDATA" merge -o "$PGO_MERGED" "$PGO_RAW_DIR"
-    FINAL_RUSTFLAGS="${BASE_RUSTFLAGS} -C profile-use=${PGO_MERGED}"
-    PGO_USED="true"
-  fi
-
-  RUSTFLAGS="$FINAL_RUSTFLAGS" \
-    cargo build \
-      --locked \
-      --release \
-      -p nc2000-bot-cli \
-      --target-dir "$ROOT/target/bot-cli-musl" \
-      --target "$TARGET_TRIPLE" \
-      --bin nc2000-bot >/dev/null
+  cargo build \
+    --locked \
+    --release \
+    -p nc2000-bot-cli \
+    --target-dir "$ROOT/target/bot-cli-musl" \
+    --target "$TARGET_TRIPLE" \
+    --bin nc2000-bot >/dev/null
 elif command -v cargo-zigbuild >/dev/null 2>&1; then
-  if [ "$PGO_MODE" = "1" ]; then
-    echo "error: NC2000_PGO=1 requires native Linux x86_64 execution" >&2
-    exit 1
-  fi
-  RUSTFLAGS="$BASE_RUSTFLAGS" \
-    cargo zigbuild \
-      --locked \
-      --release \
-      -p nc2000-bot-cli \
-      --target-dir "$ROOT/target/bot-cli-musl" \
-      --target "$TARGET_TRIPLE" \
-      --bin nc2000-bot >/dev/null
+  cargo zigbuild \
+    --locked \
+    --release \
+    -p nc2000-bot-cli \
+    --target-dir "$ROOT/target/bot-cli-musl" \
+    --target "$TARGET_TRIPLE" \
+    --bin nc2000-bot >/dev/null
 else
   echo "error: need either native Linux musl-gcc or cargo-zigbuild for $TARGET_TRIPLE" >&2
   exit 1
@@ -154,6 +83,9 @@ if [ ! -f "$BIN_SRC" ]; then
   exit 1
 fi
 
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nc2000-bot-release.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
 STAGE_BIN="$STAGE_DIR/nc2000-bot"
 cp "$BIN_SRC" "$STAGE_BIN"
 chmod 0755 "$STAGE_BIN"
@@ -161,11 +93,10 @@ cp "$ROOT/docs/BOT-BINARY-BOUNDARY.md" "$STAGE_DIR/BOT-BINARY-BOUNDARY.md"
 
 # Verify static ELF64 (EM_X86_64, no PT_INTERP, no DT_NEEDED) in staging dir
 # and emit manifest.json + SHA256SUMS before touching OUT_DIR.
-SUMMARY_JSON="$(python3 - "$STAGE_BIN" "$STAGE_DIR/manifest.json" "$t0" "$TARGET_TRIPLE" "$TARGET_CPU" "$OUT_DIR/nc2000-bot" "$PGO_USED" <<'PY'
+SUMMARY_JSON="$(python3 - "$STAGE_BIN" "$STAGE_DIR/manifest.json" "$t0" "$TARGET_TRIPLE" "$TARGET_CPU" "$OUT_DIR/nc2000-bot" <<'PY'
 import hashlib, json, os, re, shutil, struct, subprocess, sys, time
 
-bin_path, manifest_path, t0_s, target, cpu, final_bin_path, pgo_s = sys.argv[1:8]
-pgo_used = (pgo_s == "true")
+bin_path, manifest_path, t0_s, target, cpu, final_bin_path = sys.argv[1:7]
 t0 = float(t0_s)
 with open(bin_path, "rb") as f:
     raw = f.read()
@@ -286,7 +217,6 @@ manifest = {
     "commit_timestamp": commit_ts,
     "target": target,
     "target_cpu": cpu,
-    "pgo": pgo_used,
     "elf_class": "ELF64",
     "static": True,
     "needed_libs": [],
@@ -313,7 +243,6 @@ summary = {
     "commit_timestamp": commit_ts,
     "target": target,
     "target_cpu": cpu,
-    "pgo": pgo_used,
     "static": True,
     "build_s": round(time.time() - t0, 1),
 }

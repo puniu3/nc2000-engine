@@ -12,15 +12,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use nc2000_bot::compiled_preview;
 use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message, WebSocket};
 use url::Url;
 
 use crate::assets::{
-    bot_avatar_data_uri, bot_avatar_sha256, os_entropy_u64, policy_epoch, sha256_hex,
-    short_git_sha, short_policy_label, utc_now_iso, utc_now_unix, BINARY_VERSION,
-    BOT_DISPLAY_NAME,
+    bot_avatar_data_uri, bot_avatar_sha256, os_entropy_u64, sha256_hex, short_git_sha,
+    short_policy_label, utc_now_iso, utc_now_unix, BINARY_VERSION, BOT_DISPLAY_NAME,
 };
 use crate::castle::{self, resolve_room_url, url_with_action, CastleArgs};
 use crate::config::DiscordConfig;
@@ -119,7 +119,7 @@ fn current_presence_state(match_busy: &AtomicBool, control: &ServiceControl) -> 
 /// Render the minimal 3-line Bot Profile ("About Me" / Application `description`) text.
 pub fn format_bot_profile_description(stats: &RecentMatchStats, refuge_url: &str) -> String {
     format_bot_profile_description_with(
-        policy_epoch(),
+        compiled_preview::POLICY_EPOCH,
         short_git_sha(),
         stats,
         refuge_url,
