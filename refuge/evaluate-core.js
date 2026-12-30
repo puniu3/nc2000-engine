@@ -766,15 +766,14 @@
     const hc = Number.isFinite(hardwareConcurrency) && hardwareConcurrency >= 1
       ? Math.floor(hardwareConcurrency)
       : 2;
-    if (hc <= 2) return 1;
-    return Math.min(4, hc - 1);
+    return Math.min(16, Math.max(1, hc));
   }
 
   function maxWorkerCount(hardwareConcurrency) {
     const hc = Number.isFinite(hardwareConcurrency) && hardwareConcurrency >= 1
       ? Math.floor(hardwareConcurrency)
       : 4;
-    return Math.min(8, Math.max(1, hc));
+    return Math.min(16, Math.max(1, hc));
   }
 
   function randomSeed32() {

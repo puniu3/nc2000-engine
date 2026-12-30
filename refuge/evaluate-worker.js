@@ -185,7 +185,7 @@ async function runAnalyzeJob(id, payload, token) {
     (targetRound || 0) >>> 0,
     (side || 0) >>> 0,
     Boolean(openInfo),
-    (iterations || 30000) >>> 0,
+    (iterations || 0) >>> 0,
     effectiveSeed
   );
 

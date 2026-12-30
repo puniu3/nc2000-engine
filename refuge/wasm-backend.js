@@ -348,7 +348,11 @@
             !info ||
             !info.ok ||
             info.schemaVersion !== EXPECTED_SCHEMA_VERSION ||
-            info.workerSchemaVersion !== EXPECTED_SCHEMA_VERSION
+            info.workerSchemaVersion !== EXPECTED_SCHEMA_VERSION ||
+            info.policyEpoch !== "policy-v13" ||
+            info.castlePolicyEpoch !== "castle-policy-v13" ||
+            info.battleAdaptiveCap !== 243000 ||
+            info.previewIters !== 720000
           ) {
             const msg =
               "ブラウザに古いデータが残っているため起動できません。ページの再読み込み（キャッシュ消去・スーパーリロード）を行ってください。";

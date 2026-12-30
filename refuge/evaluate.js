@@ -36,17 +36,24 @@
   const VOCAB = PD0.buildVocab(DATA);
   const STORAGE_PARTIES_KEY = "nc2000_refuge_parties_v1";
   const EXPECTED_SCHEMA_VERSION = 5;
+  const EXPECTED_POLICY_EPOCH = "policy-v13";
+  const EXPECTED_CASTLE_POLICY_EPOCH = "castle-policy-v13";
+  const EXPECTED_BATTLE_ADAPTIVE_CAP = 243000;
+  const EXPECTED_PREVIEW_ITERS = 720000;
+  const EXPECTED_ANALYZE_BATTLE_ITERS = 300000;
   const TURN_LIMIT = 500;
   const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024;
   const MAX_DUMP_IMPORT_BYTES = 50 * 1024 * 1024;
   const PUBLIC_URL = "https://puniu3.github.io/nc2000-engine/?evaluate";
 
-  const BUDGET_PRESETS = {
-    prod: { label: "本番フル（Adaptive 243k / 選出 720k）", battleIters: 0, previewIters: 0 },
-    mid: { label: "高速検証（27k / 選出 72k）", battleIters: 27000, previewIters: 72000 },
-    fast: { label: "超高速テスト（3k / 選出 12k）", battleIters: 3000, previewIters: 12000 },
-    custom: { label: "カスタム指定", battleIters: 27000, previewIters: 72000 },
-  };
+  const FIXED_BUDGETS = Object.freeze({
+    preset: "prod",
+    policyEpoch: EXPECTED_POLICY_EPOCH,
+    battleIters: 0,
+    previewIters: 0,
+    adaptive: true,
+    turnLimit: TURN_LIMIT,
+  });
 
   const STATUS_JA = {
     "": "",
@@ -508,7 +515,12 @@
       if (
         !res ||
         res.schemaVersion !== EXPECTED_SCHEMA_VERSION ||
-        res.workerSchemaVersion !== EXPECTED_SCHEMA_VERSION
+        res.workerSchemaVersion !== EXPECTED_SCHEMA_VERSION ||
+        res.policyEpoch !== EXPECTED_POLICY_EPOCH ||
+        res.castlePolicyEpoch !== EXPECTED_CASTLE_POLICY_EPOCH ||
+        res.battleAdaptiveCap !== EXPECTED_BATTLE_ADAPTIVE_CAP ||
+        res.previewIters !== EXPECTED_PREVIEW_ITERS ||
+        res.analyzeBattleIters !== EXPECTED_ANALYZE_BATTLE_ITERS
       ) {
         const e = new Error(
           "ブラウザに古いプログラムが残っているため起動できませんでした。ページを強制再読み込みしてください。"
@@ -533,8 +545,11 @@
 
   // ---- Application State ----
   const hc = typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 2;
-  const autoWorkerCount = CORE.defaultWorkerCount(hc);
-  const maxWorkers = CORE.maxWorkerCount(hc);
+  const maxWorkers = Math.min(
+    16,
+    Math.max(1, Number.isFinite(hc) && hc >= 1 ? Math.floor(hc) : 2)
+  );
+  const autoWorkerCount = maxWorkers;
 
   const state = {
     screen: "EVAL_MAIN",
@@ -564,13 +579,8 @@
     oppImportToken: 0,
     dumpImportToken: 0,
 
-    // Power-user evaluation settings
+    // Evaluation settings (search budget, parallelism, and seeds are fixed to max/auto)
     gamesInput: "32",
-    workerCount: autoWorkerCount,
-    seedInput: "",
-    budgetPreset: "prod",
-    customBattleIters: "27000",
-    customPreviewIters: "72000",
 
     // Active / latest run + in-tab session history
     running: false,
@@ -600,14 +610,13 @@
     loadedReplaySpec: null, // exact spec bound to the currently displayed replayData
     selectedRound: 0,
 
-    // Position analyzer state (EvalAnalyzer)
+    // Position analyzer state (EvalAnalyzer — fixed to max battle 300k / prod preview 720k)
     analyzeWorker: null,
     analyzeToken: 0,
     analyzing: false,
     analyzeProgress: "",
     analyzeSide: 0,
     analyzeOpenInfo: false,
-    analyzeBudget: "30000",
     analyzeReport: null,
     analyzeError: "",
 
@@ -630,30 +639,7 @@
   }
 
   function parseBudgets() {
-    const preset = BUDGET_PRESETS[state.budgetPreset] || BUDGET_PRESETS.prod;
-    if (state.budgetPreset !== "custom") {
-      return {
-        preset: state.budgetPreset,
-        battleIters: preset.battleIters,
-        previewIters: preset.previewIters,
-        adaptive: preset.battleIters === 0,
-        turnLimit: TURN_LIMIT,
-      };
-    }
-    const bStr = PD0.foldFullwidth(state.customBattleIters).trim();
-    const pStr = PD0.foldFullwidth(state.customPreviewIters).trim();
-    if (!/^\d+$/.test(bStr) || !/^\d+$/.test(pStr)) return null;
-    const b = parseInt(bStr, 10);
-    const p = parseInt(pStr, 10);
-    if (!Number.isSafeInteger(b) || b < 200 || b > 300000) return null;
-    if (!Number.isSafeInteger(p) || p < 200 || p > 720000) return null;
-    return {
-      preset: "custom",
-      battleIters: b,
-      previewIters: p,
-      adaptive: false,
-      turnLimit: TURN_LIMIT,
-    };
+    return { ...FIXED_BUDGETS };
   }
 
   function buildConfigKeyWithBudgets(budgets) {
@@ -692,26 +678,84 @@
     return n;
   }
 
-  function parseOptionalSeed() {
-    const clean = PD0.foldFullwidth(state.seedInput).trim();
-    if (!clean) return { ok: true, seed: null };
-    if (!/^\d+$/.test(clean)) return { ok: false, seed: null };
-    const n = Number(clean);
-    if (!Number.isSafeInteger(n) || n < 0 || n > 4294967295) {
-      return { ok: false, seed: null };
+  function inspectLegacyDumpCompatibility(budgets, games, playerSets) {
+    const prodPreview = !budgets || (budgets.previewIters || 0) === 0;
+    const prodBattle = !budgets || (budgets.battleIters || 0) === 0;
+    const multiPickRoster = Array.isArray(playerSets) && playerSets.length >= 2;
+    const soloMultiMove =
+      Array.isArray(playerSets) &&
+      playerSets.length === 1 &&
+      Array.isArray(playerSets[0] && playerSets[0].moves) &&
+      new Set(playerSets[0].moves.filter(Boolean)).size >= 2;
+    let incompatible = Boolean(
+      budgets && budgets.policyEpoch && budgets.policyEpoch !== EXPECTED_POLICY_EPOCH
+    );
+    let maxPreviewIters = 0;
+    let maxBattleIters = 0;
+    if (Array.isArray(games)) {
+      for (let i = 0; i < games.length; i++) {
+        const trace = games[i] && games[i].winRateTrace;
+        if (!Array.isArray(trace)) continue;
+        let seenBattleDecision = false;
+        for (let j = 0; j < trace.length; j++) {
+          const p = trace[j];
+          if (!p || typeof p.iterations !== "number" || !Number.isFinite(p.iterations)) continue;
+          if (p.isPreview) {
+            if (p.iterations > maxPreviewIters) maxPreviewIters = p.iterations;
+            if (p.iterations > EXPECTED_PREVIEW_ITERS) {
+              incompatible = true;
+            } else if (prodPreview && p.iterations === 0 && multiPickRoster) {
+              incompatible = true;
+            } else if (prodPreview && p.iterations > 0 && p.iterations !== EXPECTED_PREVIEW_ITERS) {
+              incompatible = true;
+            }
+          } else {
+            const isOpeningBattleDecision = !seenBattleDecision;
+            seenBattleDecision = true;
+            if (p.iterations > maxBattleIters) maxBattleIters = p.iterations;
+            if (p.iterations > EXPECTED_BATTLE_ADAPTIVE_CAP) {
+              incompatible = true;
+            } else if (
+              prodBattle &&
+              p.iterations === 0 &&
+              ((p.winRate !== null && p.winRate !== undefined) ||
+                (isOpeningBattleDecision && p.turn === 1 && (multiPickRoster || soloMultiMove)))
+            ) {
+              incompatible = true;
+            }
+          }
+        }
+      }
     }
-    return { ok: true, seed: n >>> 0 };
+    return { incompatible, maxPreviewIters, maxBattleIters };
   }
 
   function completedGameCount(run) {
     return run ? run.games.length : 0;
   }
 
-  function budgetSummaryText(b) {
-    if (!b || b.battleIters === 0) {
+  function budgetSummaryText(b, run) {
+    if (run && run.legacyBudgetIncompatible) {
+      const parts = [];
+      if (b && b.policyEpoch && b.policyEpoch !== EXPECTED_POLICY_EPOCH) {
+        parts.push(String(b.policyEpoch));
+      }
+      if (run.legacyMaxBattleIters > EXPECTED_BATTLE_ADAPTIVE_CAP) {
+        parts.push(`記録対戦 ${run.legacyMaxBattleIters.toLocaleString()}`);
+      }
+      if (run.legacyMaxPreviewIters > EXPECTED_PREVIEW_ITERS) {
+        parts.push(`記録選出 ${run.legacyMaxPreviewIters.toLocaleString()}`);
+      }
+      return parts.length > 0
+        ? `旧バージョンダンプ（${parts.join(" / ")}・v13非互換）`
+        : "旧バージョンダンプ（v13非互換）";
+    }
+    if (!b || ((b.battleIters || 0) === 0 && (b.previewIters || 0) === 0)) {
       return "本番フル（Adaptive 243k / 選出 720k）";
     }
-    return `固定予算（対戦 ${b.battleIters.toLocaleString()} / 選出 ${b.previewIters.toLocaleString()}）`;
+    const bTxt = (b.battleIters || 0) === 0 ? "Adaptive 243k" : b.battleIters.toLocaleString();
+    const pTxt = (b.previewIters || 0) === 0 ? "720k" : b.previewIters.toLocaleString();
+    return `固定予算（対戦 ${bTxt} / 選出 ${pTxt}）`;
   }
 
   async function ensureControlWorker() {
@@ -919,7 +963,7 @@
       return;
     }
 
-    const desiredWorkers = Math.max(1, Math.min(maxWorkers, state.workerCount || autoWorkerCount));
+    const desiredWorkers = Math.max(1, Math.min(maxWorkers, autoWorkerCount));
     const numWorkers = Math.min(desiredWorkers, queue.length);
     state.workerSlots = new Array(numWorkers).fill("準備中...");
     state.activeWorkers = [];
@@ -1043,26 +1087,14 @@
       render();
       return;
     }
-    const seedParsed = parseOptionalSeed();
-    if (!seedParsed.ok) {
-      state.errorMsg = "シードは 0〜4294967295 の整数で入力してください（空欄で自動生成）。";
-      render();
-      return;
-    }
     const budgets = parseBudgets();
-    if (!budgets) {
-      state.errorMsg =
-        "カスタム思考予算は 対戦 200〜300000・選出 200〜720000 の整数で入力してください。";
-      render();
-      return;
-    }
     const configKey = buildConfigKeyWithBudgets(budgets);
     if (!configKey) {
       state.errorMsg = "計測できるパーティと対戦相手を設定してください。";
       render();
       return;
     }
-    const seed = seedParsed.seed !== null ? seedParsed.seed : CORE.randomSeed32();
+    const seed = CORE.randomSeed32();
     const run = {
       id: `${Date.now().toString(36)}-${seed.toString(16)}`,
       createdAt: new Date().toISOString(),
@@ -1256,12 +1288,16 @@
     state.analyzeProgress = "解析ワーカーを起動しています...";
     render();
 
-    const iterations = parseInt(state.analyzeBudget, 10) || 30000;
+    const sc =
+      Array.isArray(state.replayData.scenes) ? state.replayData.scenes[myRound] : null;
+    const expectedTarget =
+      sc && sc.isPreview ? EXPECTED_PREVIEW_ITERS : EXPECTED_ANALYZE_BATTLE_ITERS;
+
     const client = new EvalWorkerClient((prog) => {
       if (state.analyzeWorker !== client || myToken !== state.analyzeToken) return;
-      state.analyzeProgress = `解析中: ${(prog.iterations || 0).toLocaleString()} / ${(
-        prog.target || iterations
-      ).toLocaleString()} 反復`;
+      state.analyzeProgress = prog.target
+        ? `解析中: ${(prog.iterations || 0).toLocaleString()} / ${prog.target.toLocaleString()} 反復`
+        : `解析中: ${(prog.iterations || 0).toLocaleString()} 反復`;
       const el = document.getElementById("eval-analyze-status");
       if (el) el.textContent = state.analyzeProgress;
     });
@@ -1274,12 +1310,24 @@
         targetRound: myRound,
         side: state.analyzeSide,
         openInfo: state.analyzeOpenInfo,
-        iterations,
+        iterations: expectedTarget,
         seedWord: CORE.randomSeed32(),
         linePlies: 6,
         lineSeed: CORE.randomSeed32(),
       });
       if (state.analyzeWorker !== client || myToken !== state.analyzeToken) return;
+      const reportTarget =
+        report && report.preview ? EXPECTED_PREVIEW_ITERS : expectedTarget;
+      if (
+        report &&
+        typeof report.iterations === "number" &&
+        report.iterations > 0 &&
+        report.iterations < reportTarget
+      ) {
+        throw new Error(
+          "ブラウザに古い解析ワーカーが残っているため十分な探索深度で解析できませんでした。ページを強制再読み込みしてください。"
+        );
+      }
       state.analyzeReport = report;
       state.analyzeProgress = "";
     } catch (err) {
@@ -1381,26 +1429,18 @@
       state.usingCustomOpponents =
         validatedOpps.length !== state.defaultOpponents.length ||
         validatedOpps.some((o) => !defaultIds.has(o.id));
-      // Sync budget selector to the imported run's saved budgets
-      const b = loaded.budgets || { battleIters: 0, previewIters: 0, adaptive: true, turnLimit: TURN_LIMIT };
-      const matchedPreset = Object.keys(BUDGET_PRESETS).find(
-        (k) =>
-          k !== "custom" &&
-          BUDGET_PRESETS[k].battleIters === (b.battleIters || 0) &&
-          BUDGET_PRESETS[k].previewIters === (b.previewIters || 0)
-      );
-      if (matchedPreset) {
-        state.budgetPreset = matchedPreset;
-      } else {
-        state.budgetPreset = "custom";
-        state.customBattleIters = String(b.battleIters || 27000);
-        state.customPreviewIters = String(b.previewIters || 72000);
-      }
+      // Keep imported run's recorded budgets for accurate display & resume compatibility checks
+      const b = loaded.budgets || { ...FIXED_BUDGETS };
+      const compat = inspectLegacyDumpCompatibility(b, loaded.games, playerVal.sets);
+      const compatibleConfigKey = compat.incompatible ? null : buildConfigKeyWithBudgets(b);
       const run = {
         id: `dump-${Date.now().toString(36)}`,
         createdAt: loaded.createdAt,
         seed: loaded.seed,
         budgets: b,
+        legacyBudgetIncompatible: compat.incompatible,
+        legacyMaxPreviewIters: compat.maxPreviewIters,
+        legacyMaxBattleIters: compat.maxBattleIters,
         targetGames: loaded.targetGames,
         playerSourceLabel: loaded.playerSourceLabel || file.name,
         opponents: validatedOpps.map((o) => ({ ...o })),
@@ -1411,7 +1451,7 @@
         },
         gameMap: loaded.gameMap,
         games: loaded.games,
-        configKey: buildConfigKeyWithBudgets(b),
+        configKey: compatibleConfigKey,
       };
       state.run = run;
       recordRunInHistory(run);
@@ -1593,15 +1633,13 @@
   function renderSettingsBlock() {
     const disabled = state.running ? " disabled" : "";
     const validGames = parseGameCount();
-    const seedCheck = parseOptionalSeed();
     const configKey = buildConfigKey();
     const canStart = Boolean(
       state.ready &&
         !state.running &&
         !state.validatingParty &&
         configKey &&
-        validGames !== null &&
-        seedCheck.ok
+        validGames !== null
     );
     const compatible = Boolean(state.run && configKey && state.run.configKey === configKey);
     const hasRemaining = Boolean(
@@ -1624,50 +1662,13 @@
       buttons += ` <input type="button" class="eval-btn-danger" id="btn-eval-stop" value="中止">`;
     }
 
-    const workerOpts = [];
-    for (let i = 1; i <= maxWorkers; i++) {
-      workerOpts.push(
-        `<option value="${i}"${state.workerCount === i ? " selected" : ""}>${i} 並列${
-          i === autoWorkerCount ? "（自動推奨）" : ""
-        }</option>`
-      );
-    }
-
-    const budgetOpts = Object.keys(BUDGET_PRESETS)
-      .map(
-        (k) =>
-          `<option value="${k}"${state.budgetPreset === k ? " selected" : ""}>${esc(
-            BUDGET_PRESETS[k].label
-          )}</option>`
-      )
-      .join("");
-
-    const customBudgetFields =
-      state.budgetPreset === "custom"
-        ? `<div class="eval-field"><label>対戦探索反復数 (200〜300000)</label><input type="text" id="inp-eval-battle-iters" value="${esc(
-            state.customBattleIters
-          )}"${disabled}></div>` +
-          `<div class="eval-field"><label>選出探索反復数 (200〜720000)</label><input type="text" id="inp-eval-preview-iters" value="${esc(
-            state.customPreviewIters
-          )}"${disabled}></div>`
-        : "";
-
     const warnings = [];
     if (validGames === null) {
       warnings.push("※対戦数は 1〜10000 の整数を入力してください（例：32）。");
     }
-    if (!parseBudgets()) {
-      warnings.push("※カスタム思考予算は 対戦 200〜300000・選出 200〜720000 の整数を入力してください。");
-    }
-    if (!seedCheck.ok) {
-      warnings.push("※シードは 0〜4294967295 の整数で入力してください（空欄で自動生成）。");
-    }
-    if (state.budgetPreset !== "prod") {
-      warnings.push("※本番以外の思考予算が選択されています（スクリーニング用）。");
-    }
     if (state.run && !compatible && !state.running) {
       warnings.push(
-        "※パーティ・対戦相手・思考予算が変更されたため、前回の続きからは再開できません。「新しく計測開始」を押してください。"
+        "※パーティ・対戦相手・思考予算が現在の固定設定（本番フル）と異なるため、前回の続きからは再開できません。「新しく計測開始」を押してください。"
       );
     }
 
@@ -1678,21 +1679,13 @@
       `<div class="eval-field"><label for="inp-eval-games">対戦数（1〜10000）</label><input type="text" id="inp-eval-games" size="6" maxlength="5" value="${esc(
         state.gamesInput
       )}"${disabled}></div>` +
-      `<div class="eval-field"><label for="sel-eval-workers">並列ワーカー数</label><select id="sel-eval-workers"${disabled}>${workerOpts.join(
-        ""
-      )}</select></div>` +
-      `<div class="eval-field"><label for="sel-eval-budget">思考予算（双方対称）</label><select id="sel-eval-budget"${disabled}>${budgetOpts}</select></div>` +
-      `<div class="eval-field"><label for="inp-eval-seed">再現シード（空欄＝自動）</label><input type="text" id="inp-eval-seed" placeholder="例: 123456789" value="${esc(
-        state.seedInput
-      )}"${disabled}></div>` +
-      customBudgetFields +
       `</div>` +
       `<div class="eval-toolbar">${buttons}</div>` +
       (warnings.length
         ? `<p style="color:#9a3412;margin:6px 0 0;font-size:0.84rem">${warnings
             .map((w) => esc(w))
             .join("<br>")}</p>`
-        : `<p class="eval-muted" style="margin:4px 0 0">ルール：城フリー / 1戦ごとに独立乱数・1P/2P交互均等配分・全試合の生プロトコルログと棋譜・勝率推移を自動記録します。</p>`) +
+        : `<p class="eval-muted" style="margin:4px 0 0">ルール：城フリー（policy-v13 本番フル固定：対戦 Adaptive 243k / 選出 720k）・最大並列（${autoWorkerCount} 並列）・1戦ごとに独立乱数・1P/2P交互均等配分・全試合の生プロトコルログと棋譜・勝率推移を自動記録します。</p>`) +
       `</div>`
     );
   }
@@ -1713,7 +1706,7 @@
       statusLine =
         `<p style="margin:0 0 6px"><b>計測中：完了 ${doneGames} / ${totalGames} 戦</b>` +
         ` <span class="eval-muted">（Seed: <span class="eval-mono">${run.seed}</span> / ${esc(
-          budgetSummaryText(run.budgets)
+          budgetSummaryText(run.budgets, run)
         )}）</span></p>` +
         `<progress class="eval-progress-bar" max="${totalGames}" value="${doneGames}"></progress>` +
         `<ul style="margin:6px 0 10px 18px;font-size:0.84rem">${slotLines}</ul>`;
@@ -1721,7 +1714,7 @@
       statusLine =
         `<p style="margin:0 0 8px"><b>完了：${doneGames} / ${totalGames} 戦</b>` +
         ` <span class="eval-muted">（Seed: <span class="eval-mono">${run.seed}</span> / ${esc(
-          budgetSummaryText(run.budgets)
+          budgetSummaryText(run.budgets, run)
         )}）</span> ` +
         `<input type="button" id="btn-copy-seed" value="Seedコピー" style="padding:2px 7px;font-size:0.78rem"></p>`;
     }
@@ -2576,11 +2569,7 @@
       `<option value="blind"${!state.analyzeOpenInfo ? " selected" : ""}>ブラインド（実戦視点）</option>` +
       `<option value="open"${state.analyzeOpenInfo ? " selected" : ""}>オープン情報（相手型公開）</option>` +
       `</select></label>` +
-      `<label>探索予算：<select id="sel-an-budget"${state.analyzing ? " disabled" : ""}>` +
-      `<option value="10000"${state.analyzeBudget === "10000" ? " selected" : ""}>10,000（速い）</option>` +
-      `<option value="30000"${state.analyzeBudget === "30000" ? " selected" : ""}>30,000（標準）</option>` +
-      `<option value="100000"${state.analyzeBudget === "100000" ? " selected" : ""}>100,000（精密）</option>` +
-      `</select></label>` +
+      `<span class="eval-muted">探索固定：対戦 300,000 / 選出 720,000 反復</span>` +
       `<button type="button" class="eval-btn-primary" id="btn-run-analyze"${
         state.analyzing || !canAnalyzeSide ? " disabled" : ""
       }>この局面をAI解析</button>` +
@@ -2980,44 +2969,6 @@
           state.gamesInput = gamesInp.value;
         });
       }
-      const workersSel = document.getElementById("sel-eval-workers");
-      if (workersSel) {
-        workersSel.addEventListener("change", () => {
-          state.workerCount = parseInt(workersSel.value, 10) || autoWorkerCount;
-          render();
-        });
-      }
-      const budgetSel = document.getElementById("sel-eval-budget");
-      if (budgetSel) {
-        budgetSel.addEventListener("change", () => {
-          state.budgetPreset = budgetSel.value;
-          render();
-        });
-      }
-      const bItersInp = document.getElementById("inp-eval-battle-iters");
-      if (bItersInp) {
-        bItersInp.addEventListener("change", () => {
-          state.customBattleIters = bItersInp.value;
-          render();
-        });
-      }
-      const pItersInp = document.getElementById("inp-eval-preview-iters");
-      if (pItersInp) {
-        pItersInp.addEventListener("change", () => {
-          state.customPreviewIters = pItersInp.value;
-          render();
-        });
-      }
-      const seedInp = document.getElementById("inp-eval-seed");
-      if (seedInp) {
-        seedInp.addEventListener("change", () => {
-          state.seedInput = seedInp.value;
-          render();
-        });
-        seedInp.addEventListener("input", () => {
-          state.seedInput = seedInp.value;
-        });
-      }
 
       bindClick("btn-eval-start", () => startNewEvaluation());
       bindClick("btn-eval-resume", () => resumeEvaluation(false));
@@ -3385,12 +3336,6 @@
         state.analyzeOpenInfo = modeSel.value === "open";
         state.analyzeReport = null;
         render();
-      });
-    }
-    const budSel = document.getElementById("sel-an-budget");
-    if (budSel) {
-      budSel.addEventListener("change", () => {
-        state.analyzeBudget = budSel.value;
       });
     }
     const runAnBtn = document.getElementById("btn-run-analyze");

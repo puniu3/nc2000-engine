@@ -254,6 +254,82 @@ const mirror = {
   rounds: [["team 1, 2, 3", "team 2, 1, 3"], ["move curse", "move spikes"]],
 };
 
+const live = JSON.parse(readFileSync(new URL("../../data/live-search.json", import.meta.url), "utf8"));
+const previewBudget = live.unknownPreview;
+const battleCap = live.battle.adaptive;
+const analysisBudget = 300000;
+
+test("zero-budget evaluation uses live selection and adaptive battle targets on both seats", () => {
+  const sets = JSON.stringify(fullTeam);
+  const match = new EvalMatch(sets, "[]", false, sets, "[]", false, 1, 1, 1, 2, 1, 0, 0);
+  try {
+    const step = n => JSON.parse(match.step(n));
+    for (const side of [0, 1]) {
+      const selection = step(previewBudget + 1);
+      assert.equal(selection.side, side);
+      assert.ok(selection.isPreview);
+      assert.equal(selection.target, previewBudget);
+      assert.equal(selection.iterations, previewBudget);
+    }
+    const first = step(battleCap);
+    assert.equal(first.side, 0);
+    assert.equal(first.isPreview, false);
+    assert.equal(first.target, battleCap);
+    assert.ok(first.iterations > 0 && first.iterations <= battleCap);
+    const second = step(1);
+    assert.equal(second.side, 1);
+    assert.equal(second.isPreview, false);
+    assert.equal(second.target, battleCap);
+    const result = step(battleCap);
+    assert.ok(result.done);
+    assert.equal(result.winRateTrace[0].iterations, previewBudget);
+    const used = result.winRateTrace[1].iterations;
+    assert.ok(used > 0 && used <= battleCap);
+  } finally {
+    match.free();
+  }
+});
+
+test("automatic analysis selects the phase budget across seats and visibility modes", () => {
+  for (const round of [0, 1]) {
+    for (const side of [0, 1]) {
+      for (const open of [false, true]) {
+        const agent = new EvalAnalyzer(JSON.stringify(mirror), round, side, open, 0, 41);
+        try {
+          const state = JSON.parse(agent.step(1));
+          assert.equal(state.done, false);
+          assert.equal(state.iterations, 1);
+          assert.equal(state.target, round ? analysisBudget : previewBudget);
+          assert.equal(JSON.parse(agent.report(0, 31)).preview, round === 0);
+        } finally {
+          agent.free();
+        }
+      }
+    }
+  }
+});
+
+test("explicit analysis iteration limits remain bounded separately for preview and battle", () => {
+  for (const round of [0, 1]) {
+    const cap = round ? analysisBudget : previewBudget;
+    for (const requested of [1, 200, 300001, 720000, 0xffffffff]) {
+      const agent = new EvalAnalyzer(JSON.stringify(mirror), round, 0, true, requested, 41);
+      try {
+        const first = JSON.parse(agent.step(1));
+        assert.equal(first.target, Math.min(cap, Math.max(200, requested)));
+        if (requested <= 200) {
+          const last = JSON.parse(agent.step(1000));
+          assert.equal(last.done, true);
+          assert.equal(last.iterations, 200);
+          assert.deepEqual(JSON.parse(agent.step(1)), last);
+        }
+      } finally {
+        agent.free();
+      }
+    }
+  }
+});
+
 test("open preview reports legality, not sample frequencies, for fixed legal triples", () => {
   const rep = analyze(mirror, { round: 0, open: true });
   assert.ok(rep.preview && rep.matrix.cols.length > 1);
@@ -313,4 +389,29 @@ test("analyzeScene forwards seed zero unchanged to WASM", async t => {
   const expected = analyze(mirror, { open: true, seed: 0 });
   const visits = rep => Object.fromEntries(rep.actions.map(a => [a.input, a.visits]));
   assert.deepEqual(visits(response.result), visits(expected));
+});
+
+test("the evaluator worker advertises v13 and the live production limits", async t => {
+  const call = workerClient(t);
+  const { ok, result } = await call("warmup");
+  assert.ok(ok);
+  assert.equal(result.policyEpoch, "policy-v13");
+  assert.equal(result.castlePolicyEpoch, "castle-policy-v13");
+  assert.equal(result.battleAdaptiveCap, battleCap);
+  assert.equal(result.previewIters, previewBudget);
+  assert.equal(result.analyzeBattleIters, analysisBudget);
+});
+
+test("worker analysis spends the full selection and battle budgets for zero and omitted iterations", async t => {
+  const call = workerClient(t);
+  const battle = { ...duel, p1Sets: team(["Pikachu", ["Thunderbolt", "Growl"]]) };
+  for (const payload of [
+    { spec: mirror, targetRound: 0, iterations: 0 },
+    { spec: battle, targetRound: 1 },
+  ]) {
+    const reply = await call("analyzeScene", { ...payload, side: 0, seedWord: 41, linePlies: 0 });
+    assert.ok(reply.ok, reply.error);
+    assert.equal(reply.result.preview, payload.targetRound === 0);
+    assert.equal(reply.result.iterations, payload.targetRound ? analysisBudget : previewBudget);
+  }
 });

@@ -19,7 +19,15 @@ function harness(initial) {
       requests.push(message);
       const respond = result => queueMicrotask(() => this.onmessage({ data: { id: message.id, ok: true, result } }));
       if (message.type === "warmup") {
-        respond({ ok: true, schemaVersion: api.EXPECTED_SCHEMA_VERSION, workerSchemaVersion: api.EXPECTED_SCHEMA_VERSION });
+        respond({
+          ok: true,
+          schemaVersion: api.EXPECTED_SCHEMA_VERSION,
+          workerSchemaVersion: api.EXPECTED_SCHEMA_VERSION,
+          policyEpoch: "policy-v13",
+          castlePolicyEpoch: "castle-policy-v13",
+          battleAdaptiveCap: 243000,
+          previewIters: 720000,
+        });
       } else if (message.type === "newMatch") {
         respond({ snapshot: { phase: "PREVIEW" }, rematchInstalled: false });
       } else if (message.type === "submitOption") {

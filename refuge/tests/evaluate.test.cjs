@@ -3,16 +3,23 @@ const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
-const { exportRunJson, summarizeGames } = require("../evaluate-core.js");
+const { exportRunJson, exportLogsJsonl, gameSchedule, summarizeGames } = require("../evaluate-core.js");
 
 const read = name => readFileSync(path.join(__dirname, "..", name), "utf8");
 const opponent = { species: "Magikarp", level: 50, moves: ["Splash"] };
 const distribution = id => ({ teams: [{ id, weight: 1, sets: [opponent] }] });
 const settle = () => new Promise(resolve => setImmediate(resolve));
+const currentWarmup = {
+  ok: true, schemaVersion: 5, workerSchemaVersion: 5,
+  policyEpoch: "policy-v13", castlePolicyEpoch: "castle-policy-v13",
+  battleAdaptiveCap: 243000, previewIters: 720000, analyzeBattleIters: 300000,
+};
 
 // Drive the classic scripts through the real entry point. Hold game replies so
 // completion order and the point at which the user presses Stop are controlled.
-async function loadEvaluator({ bypassMissingFormatter = false, validate } = {}) {
+async function loadEvaluator({
+  bypassMissingFormatter = false, validate, hardwareConcurrency = 3, jobWarmup = currentWarmup,
+} = {}) {
   const nodes = new Map();
   const selectors = new Map();
   const jobs = [];
@@ -77,7 +84,8 @@ async function loadEvaluator({ bypassMissingFormatter = false, validate } = {}) 
     postMessage({ id, type, payload }) {
       const reply = result => this.onmessage({ data: { id, ok: true, result } });
       if (["replayScenes", "analyzeScene", "renderLogHtml"].includes(type)) {
-        inspections.push({ type, payload: structuredClone(payload), reply });
+        const progress = data => this.onmessage({ data: { id, type: "progress", ...data } });
+        inspections.push({ type, payload: structuredClone(payload), reply, progress });
         return;
       }
       if (type === "runGame") {
@@ -89,7 +97,7 @@ async function loadEvaluator({ bypassMissingFormatter = false, validate } = {}) 
         return;
       }
       const responses = {
-        warmup: { ok: true, schemaVersion: 5, workerSchemaVersion: 5 },
+        warmup: this === workers[0] ? currentWarmup : jobWarmup,
         defaultOpponents: distribution("default"),
         validateTeam: validate && type === "validateTeam" ? validate(payload) : {
           ok: true, relaxed: false, warnings: [],
@@ -105,7 +113,7 @@ async function loadEvaluator({ bypassMissingFormatter = false, validate } = {}) 
     terminate() { this.terminated = true; }
   }
   const host = vm.createContext({
-    document, Worker, navigator: { hardwareConcurrency: 3 },
+    document, Worker, navigator: { hardwareConcurrency },
     location: { protocol: "https:", search: "?evaluate" },
     crypto: { getRandomValues: buffer => { buffer[0] = 42; } },
     localStorage: { getItem: () => null },
@@ -160,6 +168,22 @@ test("the unmodified ?evaluate entry point renders its default opponents", async
   assert.doesNotMatch(page.root.innerHTML, /ERROR!/);
   assert.ok(page.root.innerHTML.includes("コイキング"), "the default opponent is missing");
   assert.ok(page.nodes.has("btn-eval-rental"));
+});
+
+test("a v13 control worker cannot delegate measurement to a cached schema-5 v14 worker", async () => {
+  const page = await loadEvaluator({
+    hardwareConcurrency: 1,
+    jobWarmup: {
+      ok: true, schemaVersion: 5, workerSchemaVersion: 5,
+      policyEpoch: "policy-v14", castlePolicyEpoch: "castle-policy-v14",
+      battleAdaptiveCap: 1000000, previewIters: 1500000,
+    },
+  });
+  await page.pickRental();
+  page.click("btn-eval-start");
+  await settle();
+  assert.equal(page.jobs.length, 0, "sent a game to a worker advertising v14");
+  assert.match(page.root.innerHTML, /ERROR!/);
 });
 
 test("a resumed evaluation keeps the completed game and replays the missing game with independent seeds", async () => {
@@ -287,17 +311,175 @@ test("a pending dump read cannot replace the run that is receiving worker result
   }
 });
 
-test("selecting the budget actually stored in a partial dump enables resume", async () => {
+function checkProductionJob({ payload }, seed, index) {
+  const expected = gameSchedule(seed, index, distribution(payload.opponentId).teams);
+  assert.equal(payload.gameIndex, index);
+  assert.equal(payload.playerSide, expected.playerSide);
+  assert.equal(payload.battleSeed, expected.battleSeed);
+  assert.equal(payload.agent0Seed, expected.agentSeeds[expected.playerSide]);
+  assert.equal(payload.agent1Seed, expected.agentSeeds[1 - expected.playerSide]);
+  assert.equal(payload.battleIters, 0);
+  assert.equal(payload.previewIters, 0);
+  assert.equal(payload.turnLimit, 500);
+}
+
+for (const [battleIters, previewIters, turnLimit] of [
+  [3000, 12000, 500], [0, 72000, 500], [27000, 0, 500], [0, 0, 100],
+]) {
+  test(`a saved run with limits ${battleIters}/${previewIters}/${turnLimit} stays viewable but cannot supply new jobs`, async () => {
+    const page = await loadEvaluator();
+    const dump = JSON.parse(savedDump("legacy"));
+    // A preset label alone cannot establish compatibility.
+    dump.budgets = { preset: "prod", battleIters, previewIters, turnLimit, adaptive: !battleIters };
+    await page.importDump("old.json", async () => JSON.stringify(dump));
+    const html = page.nodes.get("eval-live-area").innerHTML;
+    assert.match(html, /完了：1 \/ 2 戦/);
+    assert.ok(html.includes(battleIters ? battleIters.toLocaleString() : "Adaptive 243k"));
+    assert.ok(html.includes(previewIters ? previewIters.toLocaleString() : "720k"));
+    assert.match(page.root.innerHTML, /再開できません/);
+    for (const id of ["btn-eval-resume", "btn-eval-extend", "sel-eval-budget"]) {
+      assert.equal(page.nodes.has(id), false, id);
+    }
+    assert.equal(page.jobs.length, 0);
+    page.click("btn-eval-start");
+    await settle();
+    assert.equal(page.jobs.length, 3);
+    page.jobs.forEach((job, i) => checkProductionJob(job, 42, i));
+    page.click("btn-eval-stop");
+  });
+}
+
+test("a production dump recording 1.5M selection iterations cannot be pooled with v13", async () => {
+  // Both releases serialized production as 0/0 without a policy epoch.
+  // The recorded selection work here exceeds the entire v13 budget.
   const page = await loadEvaluator();
-  await page.importDump("fast.json", async () => savedDump("team"));
-  const budget = page.nodes.get("sel-eval-budget");
-  budget.value = "fast";
-  budget.fire("change");
-  assert.ok(page.nodes.has("btn-eval-resume"), "fast was marked incompatible with fast");
+  const dump = JSON.parse(savedDump("legacy"));
+  dump.budgets = { preset: "prod", battleIters: 0, previewIters: 0, turnLimit: 500, adaptive: true };
+  dump.player.sets.push({ species: "Ditto", level: 50, moves: ["Transform"] });
+  dump.games[0].rounds[0][0] = "team 1, 2";
+  dump.games[0].winRateTrace[0] = {
+    turn: 0, isPreview: true, round: 0, winRate: 0.5, choice: "team 1, 2", iterations: 1500000,
+  };
+  await page.importDump("legacy.json", async () => JSON.stringify(dump));
+  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了：1 \/ 2 戦/);
+  const offered = ["btn-eval-resume", "btn-eval-extend"].filter(id => page.nodes.has(id));
+  assert.deepEqual(offered, [], "a 1.5M selection was treated as a compatible 720k run");
+});
+
+test("a legacy two-member fallback cannot be pooled with a searched v13 preview", async () => {
+  // v14 needed six roster slots for preview and three picked slots for battle.
+  // Its fallback recorded zero work even with a choice between two leads.
+  // Only the player's trace is exported, so no opponent cap can disambiguate it.
+  const page = await loadEvaluator();
+  const dump = JSON.parse(savedDump("legacy"));
+  dump.budgets = { preset: "prod", battleIters: 0, previewIters: 0, turnLimit: 500, adaptive: true };
+  dump.player.sets.push({ species: "Raichu", level: 50, moves: ["Thunderbolt"] });
+  dump.opponents[0].sets[0].level = 1;
+  dump.games[0].rounds[0][0] = "team 1, 2";
+  dump.games[0].winRateTrace = [
+    { round: 0, turn: 0, isPreview: true, choice: "team 1, 2", iterations: 0, winRate: 0.5 },
+    { round: 1, turn: 1, isPreview: false, choice: "move thunderbolt", iterations: 0, winRate: 0.5 },
+  ];
+  await page.importDump("legacy.jsonl", async () => exportLogsJsonl(dump));
+  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了：1 \/ 2 戦/);
+  const offered = ["btn-eval-resume", "btn-eval-extend"].filter(id => page.nodes.has(id));
+  assert.deepEqual(offered, [], "accepted zero work for a non-forced preview");
+});
+
+test("a forced solo preview cannot excuse a legacy zero-work choice between two moves", async () => {
+  // The v14 fallback had no three-member pick to search. A solo v13 player
+  // also skips preview, but must search this first turn with two legal moves.
+  const page = await loadEvaluator();
+  const dump = JSON.parse(savedDump("solo"));
+  dump.budgets = { preset: "prod", battleIters: 0, previewIters: 0, turnLimit: 500, adaptive: true };
+  dump.player.sets[0].moves.push("Growl");
+  dump.opponents[0].sets[0].level = 1;
+  dump.games[0].winRateTrace = [
+    { round: 0, turn: 0, isPreview: true, choice: "team 1", iterations: 0, winRate: 0.5 },
+    { round: 1, turn: 1, isPreview: false, choice: "move thunderbolt", iterations: 0, winRate: 0.5 },
+  ];
+  await page.importDump("solo.json", async () => JSON.stringify(dump));
+  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了：1 \/ 2 戦/);
+  const offered = ["btn-eval-resume", "btn-eval-extend"].filter(id => page.nodes.has(id));
+  assert.deepEqual(offered, [], "pooled an unsearched first move with v13 results");
+});
+
+test("the saved result label does not claim 720k for a recorded 1.5M preview", async () => {
+  const page = await loadEvaluator();
+  const dump = JSON.parse(savedDump("legacy"));
+  dump.budgets = { preset: "prod", battleIters: 0, previewIters: 0, turnLimit: 500, adaptive: true };
+  for (const species of ["Raichu", "Jolteon", "Electabuzz", "Zapdos", "Magneton"]) {
+    dump.player.sets.push({ species, level: 50, moves: ["Thunderbolt"] });
+  }
+  dump.games[0].rounds[0][0] = "team 1, 2, 3";
+  dump.games[0].winRateTrace[0] = {
+    turn: 0, isPreview: true, round: 0, winRate: 0.5, choice: "team 1, 2, 3", iterations: 1500000,
+  };
+  await page.importDump("legacy.json", async () => JSON.stringify(dump));
+  const result = page.nodes.get("eval-live-area").innerHTML;
+  assert.match(result, /完了：1 \/ 2 戦/);
+  assert.doesNotMatch(result.split("</p>")[0], /選出 720k/);
+});
+
+test("a forced replacement after a searched turn-1 switch preserves v13 resume", async () => {
+  // EvalMatch with battle seed 1 and agent seeds 1, 2. Both choices say
+  // "switch 2" on turn 1, but only the first had an alternative.
+  const dump = JSON.parse(savedDump("pikachu"));
+  dump.budgets = { preset: "prod", policyEpoch: "policy-v13", battleIters: 0, previewIters: 0,
+    turnLimit: 500, adaptive: true };
+  dump.opponents[0].sets = dump.player.sets;
+  dump.player.sets = ["Magikarp", "Goldeen"].map(species => ({ species, level: 1, moves: ["Splash"] }));
+  const game = dump.games[0];
+  game.outcome = "loss";
+  game.turns = 2;
+  game.log = ["|turn|1", "|turn|2", "|win|P2"];
+  game.rounds = [["team 1, 2", "team 1"], ["switch 2", "move thunderbolt"],
+    ["switch 2", null], ["move splash", "move thunderbolt"]];
+  game.winRateTrace = [
+    { round: 0, turn: 0, isPreview: true, choice: "team 1, 2", iterations: 720000, winRate: 4.28e-6 },
+    { round: 1, turn: 1, isPreview: false, choice: "switch 2", iterations: 81000, winRate: 9.04e-7 },
+    { round: 2, turn: 1, isPreview: false, choice: "switch 2", iterations: 0, winRate: null },
+    { round: 3, turn: 2, isPreview: false, choice: "move splash", iterations: 0, winRate: null },
+  ];
+  const page = await loadEvaluator();
+  await page.importDump("replacement.json", async () => JSON.stringify(dump));
+  assert.doesNotMatch(page.nodes.get("eval-live-area").innerHTML, /v13非互換/);
   page.click("btn-eval-resume");
   await settle();
-  assert.equal(page.jobs[0].payload.battleIters, 3000);
-  assert.equal(page.jobs[0].payload.previewIters, 12000);
+  assert.equal(page.jobs.length, 1);
+  checkProductionJob(page.jobs[0], 0, 1);
+  page.click("btn-eval-stop");
+
+  // An unsearched opening decision still disqualifies an unversioned dump.
+  delete dump.budgets.policyEpoch;
+  Object.assign(game.winRateTrace[1], { iterations: 0, winRate: null });
+  await page.importDump("unsearched.jsonl", async () => exportLogsJsonl(dump));
+  assert.match(page.nodes.get("eval-live-area").innerHTML, /v13非互換/);
+  assert.ok(!page.nodes.has("btn-eval-resume") && !page.nodes.has("btn-eval-extend"));
+});
+
+test("a production JSONL dump resumes and extends with its original zero seed", async () => {
+  const page = await loadEvaluator();
+  const dump = JSON.parse(savedDump("team"));
+  dump.budgets = { battleIters: 0, previewIters: 0, turnLimit: 500, adaptive: true };
+  await page.importDump("prod.jsonl", async () => exportLogsJsonl(dump));
+  page.click("btn-eval-resume");
+  await settle();
+  assert.equal(page.jobs.length, 1);
+  checkProductionJob(page.jobs[0], 0, 1);
+  page.jobs[0].resolve();
+  await settle();
+  assert.equal(page.nodes.has("btn-eval-resume"), false);
+  const count = page.nodes.get("inp-eval-games");
+  count.value = "1";
+  count.fire("change");
+  page.click("btn-eval-extend");
+  await settle();
+  assert.equal(page.jobs.length, 2);
+  checkProductionJob(page.jobs[1], 0, 2);
+  page.jobs[1].resolve();
+  await settle();
+  assert.match(page.nodes.get("eval-live-area").innerHTML, /完了：3 \/ 3 戦/);
 });
 
 test("importing a dump and opening the Logs tab renders its initially selected game", async () => {
@@ -338,6 +520,74 @@ function replayResponse(name) {
   };
 }
 
+async function openSavedReplay(page) {
+  await page.importDump("fast.json", async () => savedDump("team"));
+  page.select("tab", "logs");
+  page.select("gview", "replay");
+  await settle();
+  page.inspections.find(j => j.type === "replayScenes").reply(replayResponse("board"));
+  await settle();
+}
+
+test("a cached worker's 30k fallback cannot silently satisfy a full-depth preview request", async () => {
+  // The previous worker also forwarded the new WASM's complete warmup data,
+  // but replaced zero with 30000 before constructing EvalAnalyzer.
+  const page = await loadEvaluator({
+    jobWarmup: {
+      ok: true, schemaVersion: 5, workerSchemaVersion: 5,
+      policyEpoch: "policy-v13", castlePolicyEpoch: "castle-policy-v13",
+      battleAdaptiveCap: 243000, previewIters: 720000, analyzeBattleIters: 300000,
+    },
+  });
+  await openSavedReplay(page);
+  page.click("btn-round-prev");
+  page.click("btn-run-analyze");
+  await settle();
+  const job = page.inspections.find(j => j.type === "analyzeScene");
+  if (job) {
+    const iterations = job.payload.iterations || 30000;
+    job.reply({ schema: "nc2000-analysis-v1", round: 0, preview: true, turn: 0, side: 0, iterations });
+    await settle();
+    if (iterations === 720000) return;
+  }
+  assert.ok(page.root.innerHTML.includes("eval-banner-err"),
+    "accepted stale worker output: " + page.root.innerHTML.match(/反復数：[^<]+/)?.[0]);
+});
+
+test("analysis of a legacy run requests automatic depth and displays the worker's phase target", async () => {
+  const page = await loadEvaluator();
+  await openSavedReplay(page);
+  for (const [round, target] of [[1, 300000], [0, 720000]]) {
+    if (round === 0) {
+      page.click("btn-round-prev");
+      for (const [id, value] of [["sel-an-mode", "open"], ["sel-an-persp", "1"]]) {
+        const field = page.nodes.get(id);
+        field.value = value;
+        field.fire("change");
+      }
+    }
+    assert.equal(page.nodes.has("sel-an-budget"), false);
+    assert.match(page.root.innerHTML, /対戦 300,000 \/ 選出 720,000/);
+    page.click("btn-run-analyze");
+    await settle();
+    const { type, payload, progress } = page.inspections.at(-1);
+    assert.equal(type, "analyzeScene");
+    assert.equal(payload.targetRound, round);
+    assert.ok(payload.iterations === 0 || payload.iterations === target);
+    assert.equal(payload.side, 1 - round);
+    assert.equal(payload.openInfo, round === 0);
+    const status = page.nodes.get("eval-analyze-status");
+    progress({ iterations: 25 });
+    assert.equal(status.textContent, "解析中: 25 反復");
+    progress({ iterations: 50, target });
+    assert.equal(status.textContent, "解析中: 50 / " + target.toLocaleString() + " 反復");
+    page.click("btn-stop-analyze");
+    await settle();
+    assert.ok(page.workers.at(-1).terminated);
+    assert.equal(page.nodes.get("btn-run-analyze").disabled, false);
+  }
+});
+
 test("editing the kifu input cannot silently analyze a different board", async () => {
   const page = await loadEvaluator();
   page.select("tab", "logs");
@@ -360,12 +610,7 @@ test("editing the kifu input cannot silently analyze a different board", async (
 
 test("a chart jump while searching cannot attach the old turn's report to preview", async () => {
   const page = await loadEvaluator();
-  await page.importDump("first.json", async () => savedDump("team"));
-  page.select("tab", "logs");
-  page.select("gview", "replay");
-  await settle();
-  page.inspections.find(j => j.type === "replayScenes").reply(replayResponse("board"));
-  await settle();
+  await openSavedReplay(page);
   page.click("btn-run-analyze");
   await settle();
   const job = page.inspections.find(j => j.type === "analyzeScene");
@@ -407,20 +652,45 @@ test("editing another member preserves a pasted Return user's effective EVs and 
   assert.deepEqual([first.happiness, Math.floor(first.evs.hp / 4)], [75, 1]);
 });
 
-test("invalid custom iteration counts cannot silently launch a large fallback job", async () => {
+test("the only measurement input is game count and every scheduled job uses production budgets", async () => {
   const page = await loadEvaluator();
   await page.pickRental();
-  const budget = page.nodes.get("sel-eval-budget");
-  budget.value = "custom";
-  budget.fire("change");
-  const iters = page.nodes.get("inp-eval-battle-iters");
-  iters.value = "199";
-  iters.fire("change");
+  for (const id of ["sel-eval-budget", "sel-eval-workers", "inp-eval-seed",
+    "inp-eval-battle-iters", "inp-eval-preview-iters"]) {
+    assert.equal(page.nodes.has(id), false, id);
+  }
+  assert.match(page.root.innerHTML, /policy-v13.*Adaptive 243k.*選出 720k/);
+  for (const value of ["0", "10001", "1.5", "４"]) {
+    const count = page.nodes.get("inp-eval-games");
+    count.value = value;
+    count.fire("change");
+    assert.equal(page.nodes.get("btn-eval-start").disabled, value !== "４");
+  }
   page.click("btn-eval-start");
   await settle();
-  if (page.jobs.length) {
-    assert.equal(page.nodes.get("inp-eval-battle-iters").value,
-      String(page.jobs[0].payload.battleIters), "displayed budget differs from the worker payload");
+  assert.equal(page.jobs.length, 3);
+  page.jobs[1].resolve();
+  await settle();
+  assert.equal(page.jobs.length, 4);
+  page.jobs.forEach((job, i) => checkProductionJob(job, 42, i));
+  page.click("btn-eval-stop");
+});
+
+test("automatic parallelism uses available cores up to 16 and never exceeds the queue", async () => {
+  for (const [hardwareConcurrency, games, slots] of [
+    [1, 5, 1], [2, 5, 2], [8, 10, 8], [12.9, 16, 12], [64, 32, 16], [16, 2, 2], [NaN, 4, 2],
+  ]) {
+    const page = await loadEvaluator({ hardwareConcurrency });
+    await page.pickRental();
+    const count = page.nodes.get("inp-eval-games");
+    count.value = String(games);
+    count.fire("change");
+    page.click("btn-eval-start");
+    await settle();
+    assert.equal(page.jobs.length, slots, String(hardwareConcurrency));
+    assert.equal(page.workers.length, slots + 1, "one control worker plus one per slot");
+    page.click("btn-eval-stop");
+    assert.ok(page.workers.slice(1).every(worker => worker.terminated));
   }
 });
 

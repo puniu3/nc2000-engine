@@ -30,6 +30,10 @@ function backend() {
       ok: true,
       schemaVersion: api.EXPECTED_SCHEMA_VERSION,
       workerSchemaVersion: api.EXPECTED_SCHEMA_VERSION,
+      policyEpoch: "policy-v13",
+      castlePolicyEpoch: "castle-policy-v13",
+      battleAdaptiveCap: 243000,
+      previewIters: 720000,
     },
   };
   return { workers, ready, api };
@@ -43,6 +47,27 @@ test("a cached incompatible WASM schema can be retried", async () => {
   const second = api.retryWarmup();
   workers[1].reply("warmup", ready);
   assert.equal((await second).mode, "wasm");
+});
+
+test("a matching schema cannot mask a missing or stale v13 match setting", async () => {
+  for (const [field, stale] of [
+    ["policyEpoch", "policy-v14"], ["castlePolicyEpoch", "castle-policy-v14"],
+    ["battleAdaptiveCap", 1000000], ["previewIters", 1500000],
+  ]) {
+    for (const value of [undefined, stale]) {
+      const { api, ready, workers } = backend();
+      const result = { ...ready.result, [field]: value };
+      if (value === undefined) delete result[field];
+      const first = api.warmup();
+      workers[0].reply("warmup", { ok: true, result });
+      assert.equal((await first).code, "SCHEMA_MISMATCH", `${field}=${value}`);
+      assert.equal(api.getStatus().mode, "error");
+      assert.ok(workers[0].terminated);
+      const retry = api.retryWarmup();
+      workers[1].reply("warmup", ready);
+      assert.equal((await retry).mode, "wasm");
+    }
+  }
 });
 
 test("retry during warmup cannot be cancelled by the superseded worker", async () => {
@@ -103,6 +128,10 @@ function loadPage(rawParties) {
           ok: true,
           schemaVersion: browser.RefugeBackend.EXPECTED_SCHEMA_VERSION,
           workerSchemaVersion: browser.RefugeBackend.EXPECTED_SCHEMA_VERSION,
+          policyEpoch: "policy-v13",
+          castlePolicyEpoch: "castle-policy-v13",
+          battleAdaptiveCap: 243000,
+          previewIters: 720000,
         },
       } }));
     }

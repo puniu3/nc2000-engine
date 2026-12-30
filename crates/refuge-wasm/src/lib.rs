@@ -26,6 +26,7 @@ use wasm_bindgen::prelude::*;
 pub const REFUGE_SCHEMA_VERSION: u32 = 5;
 
 const MAX_TOTAL_LEVEL_CAP: u32 = 155;
+const ANALYZER_MAX_BATTLE_ITERS: u32 = 300_000;
 
 const DEX_JSON: &str = include_str!("../../../data/gen2stadium2.json");
 const LEARNSETS_JSON: &str = include_str!("../../../data/learnsets-gen2.json");
@@ -2142,6 +2143,7 @@ pub fn warmup_assets() -> String {
         "teamPoolCount": a.team_pool.len(),
         "battleAdaptiveCap": a.prod_battle_adaptive_cap,
         "previewIters": a.prod_preview_iters,
+        "analyzeBattleIters": ANALYZER_MAX_BATTLE_ITERS,
         "searchC": a.prod_search_c,
     })
     .to_string()
@@ -3459,10 +3461,13 @@ impl EvalAnalyzer {
         let mut battle = prep.init_battle(&a.dex)?;
         let mut channel = PlayerChannel::new(side);
 
-        let effective_iters = iterations.clamp(200, 300_000);
         let rm_cfg = RmConfig {
             c: a.prod_search_c,
-            iterations: effective_iters,
+            iterations: if iterations == 0 {
+                ANALYZER_MAX_BATTLE_ITERS
+            } else {
+                iterations.clamp(200, a.prod_preview_iters.max(ANALYZER_MAX_BATTLE_ITERS))
+            },
             ..RmConfig::default()
         };
         let seed = (seed_word as u64) ^ 0x517cc1b727220a95;
@@ -3509,6 +3514,21 @@ impl EvalAnalyzer {
         if !needs_decision {
             return Err("このラウンドでは指定サイドに行動選択がありません（待機ターンです）。".into());
         }
+        let is_preview = agent.search().is_some_and(|s| s.is_preview());
+        let max_iters = if is_preview {
+            a.prod_preview_iters.max(ANALYZER_MAX_BATTLE_ITERS)
+        } else {
+            ANALYZER_MAX_BATTLE_ITERS
+        };
+        let effective_iters = if iterations == 0 {
+            if is_preview {
+                a.prod_preview_iters
+            } else {
+                ANALYZER_MAX_BATTLE_ITERS
+            }
+        } else {
+            iterations.clamp(200, max_iters)
+        };
         let done = agent.search().is_none();
         let turn = battle.turn;
 
