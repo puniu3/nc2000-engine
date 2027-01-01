@@ -7016,7 +7016,10 @@ mod fallback_tests {
         let battle = Battle::from_fixture(&dex, "1,2,3,4", &pool.teams[0].sets, &custom)
             .unwrap();
         let obs = Observer::new(&battle, 0);
-        let belief = Belief::new(&dex, &pool, &obs);
+        let mut belief = Belief::new(&dex, &pool, &obs);
+        // Isolate deterministic off-pool fallback from live observed-meta verified sets.
+        belief.set_observed_meta(None);
+        belief.sync(&dex, &obs);
         assert!(belief.is_fallback());
         let det = belief.determinize(&dex, &battle, &obs, &mut SplitMix64::new(seed));
         det.sides[1]
